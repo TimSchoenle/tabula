@@ -33,8 +33,8 @@ dsr-blob = { path = "../blob" }
 dsr-store-pg = { path = "../store-pg" }
 sqlx = { workspace = true }
 # Same pins as `dsr-store-pg`, whose test harness this crate's test compiles in by path.
-testcontainers-modules = { version = "0.15.0", features = ["postgres"] }
-testcontainers = { version = "0.27.0", features = ["reusable-containers"] }
+testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
+testcontainers = { version = "=0.27.3", features = ["reusable-containers"] }
 
 [lints]
 workspace = true

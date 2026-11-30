@@ -26,8 +26,8 @@ futures = { workspace = true }
 # Postgres for the `integration` tests, started directly rather than through a host test
 # harness, which the boundary rule bans here. `reusable-containers` keeps one container across
 # test binaries.
-testcontainers-modules = { version = "0.15.0", features = ["postgres"] }
-testcontainers = { version = "0.27.0", features = ["reusable-containers"] }
+testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
+testcontainers = { version = "=0.27.3", features = ["reusable-containers"] }
 
 [lints]
 workspace = true
