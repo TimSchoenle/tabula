@@ -1,0 +1,1008 @@
+//! Integration tests for the Postgres job store. Needs Docker.
+#![cfg(feature = "integration")]
+
+mod support;
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dsr_core::{
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
+    JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError, SubjectRef,
+    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+};
+use dsr_store_pg::{PgJobStore, PgStoreConfig};
+use sqlx::PgPool;
+use time::OffsetDateTime;
+
+const LEASE: Duration = Duration::from_secs(30);
+
+fn t0() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid timestamp")
+}
+
+fn class(name: &str) -> TaskClass {
+    TaskClass::new(name).expect("valid class")
+}
+
+fn worker(name: &str) -> WorkerId {
+    WorkerId::new(name).expect("valid worker id")
+}
+
+fn profile(classes: &[&str], max_task_cost: u64) -> WorkerProfile {
+    WorkerProfile {
+        classes: classes.iter().map(|c| class(c)).collect(),
+        concurrency: NonZeroU32::MIN,
+        max_task_cost,
+        lease: LEASE,
+    }
+}
+
+fn control() -> WorkerProfile {
+    profile(&["control"], u64::MAX >> 1)
+}
+
+fn new_job(kind: JobKind, max_attempts: u32) -> NewJob {
+    NewJob {
+        id: JobId::new(),
+        kind,
+        subject: Some(SubjectRef::new("subject-1").expect("valid subject")),
+        external_ref: "request-1".to_owned(),
+        priority: 0,
+        deadline: None,
+        as_of: t0(),
+        options: serde_json::json!({}),
+        max_attempts,
+        singleton_class: class("control"),
+    }
+}
+
+fn store(pool: PgPool, cap: u32) -> PgJobStore {
+    PgJobStore::new(
+        pool,
+        PgStoreConfig {
+            max_in_flight_per_job: NonZeroU32::new(cap).expect("nonzero cap"),
+            ..PgStoreConfig::default()
+        },
+    )
+}
+
+fn fan_out(phase: TaskPhase, costs: &[u64], task_class: &str) -> Vec<NewTask> {
+    costs
+        .iter()
+        .enumerate()
+        .map(|(i, cost)| NewTask {
+            id: TaskId::new(),
+            phase,
+            class: class(task_class),
+            section: Some("orders".to_owned()),
+            partition: Some(Partition {
+                bounds: serde_json::json!({ "n": i }),
+                cost: *cost,
+            }),
+            seq: u32::try_from(i).expect("small index"),
+        })
+        .collect()
+}
+
+async fn claim_plan(store: &PgJobStore, job: JobId) -> ClaimedTask {
+    let plan = store
+        .claim(&worker("planner"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("plan task is queued");
+    assert_eq!(plan.phase, TaskPhase::Plan);
+    assert_eq!(plan.job_id, job);
+    plan
+}
+
+/// Creates a job of `kind` and completes its plan with one fan-out task per cost.
+async fn job_with_tasks(
+    store: &PgJobStore,
+    kind: JobKind,
+    max_attempts: u32,
+    costs: &[u64],
+    task_class: &str,
+) -> JobId {
+    let job = new_job(kind, max_attempts);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(store, id).await;
+    let phase = match kind {
+        JobKind::Export => TaskPhase::Extract,
+        JobKind::Erase => TaskPhase::Erase,
+    };
+    let next = fan_out(phase, costs, task_class);
+    let settled = store
+        .complete(plan.id, plan.lease, Completion { part: None, next }, t0())
+        .await
+        .expect("complete plan");
+    assert_eq!(settled, Settle::Applied);
+    id
+}
+
+async fn job_with_extracts(store: &PgJobStore, costs: &[u64], extract_class: &str) -> JobId {
+    job_with_tasks(store, JobKind::Export, 3, costs, extract_class).await
+}
+
+async fn leased_count(pool: &PgPool, job: JobId) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM dsr.tasks WHERE job_id = $1 AND status = 'leased'"#,
+        job.as_uuid(),
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count leased")
+}
+
+async fn phase_count(pool: &PgPool, job: JobId, phase: &str) -> i64 {
+    sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM dsr.tasks WHERE job_id = $1 AND phase = $2"#,
+        job.as_uuid(),
+        phase,
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count phase")
+}
+
+async fn task_status(pool: &PgPool, task: TaskId) -> String {
+    sqlx::query_scalar!("SELECT status FROM dsr.tasks WHERE id = $1", task.as_uuid())
+        .fetch_one(pool)
+        .await
+        .expect("task")
+}
+
+/// Checks the job's counters against its task rows. Drift here is how a stranded task shows:
+/// `in_flight` stuck above the leased count blocks the job's claims forever.
+async fn assert_counters(pool: &PgPool, job: JobId) {
+    let row = sqlx::query!(
+        r#"SELECT j.in_flight, j.tasks_total, j.tasks_done,
+                  (SELECT count(*) FROM dsr.tasks t WHERE t.job_id = j.id AND t.status = 'leased') AS "leased!",
+                  (SELECT count(*) FROM dsr.tasks t WHERE t.job_id = j.id) AS "total!",
+                  (SELECT count(*) FROM dsr.tasks t WHERE t.job_id = j.id AND t.status = 'done') AS "done!"
+           FROM dsr.jobs j WHERE j.id = $1"#,
+        job.as_uuid(),
+    )
+    .fetch_one(pool)
+    .await
+    .expect("counters");
+    assert_eq!(
+        i64::from(row.in_flight),
+        row.leased,
+        "in_flight must equal leased tasks"
+    );
+    assert_eq!(
+        row.tasks_total, row.total,
+        "tasks_total must equal task rows"
+    );
+    assert_eq!(row.tasks_done, row.done, "tasks_done must equal done tasks");
+}
+
+#[tokio::test]
+async fn two_workers_race_for_one_task_and_exactly_one_wins() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let (a, b) = (worker("a"), worker("b"));
+    let (pa, pb) = (control(), control());
+    let (ra, rb) = tokio::join!(store.claim(&a, &pa, t0()), store.claim(&b, &pb, t0()));
+    let winners = [ra.expect("claim a"), rb.expect("claim b")]
+        .into_iter()
+        .flatten()
+        .count();
+    assert_eq!(winners, 1);
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn expired_lease_is_reaped_and_the_stale_owner_cannot_complete() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let (stale, fresh) = (worker("stale"), worker("fresh"));
+    let first = store
+        .claim(&stale, &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task available");
+    assert_eq!(first.attempts, 1);
+
+    let early = t0() + Duration::from_secs(10);
+    assert_eq!(
+        store.reap(early).await.expect("reap"),
+        ReapReport::default()
+    );
+    assert!(
+        store
+            .claim(&fresh, &control(), early)
+            .await
+            .expect("claim")
+            .is_none(),
+        "a live lease must not be claimable"
+    );
+
+    let later = t0() + LEASE + Duration::from_secs(1);
+    let reaped = store.reap(later).await.expect("reap");
+    assert_eq!(reaped.requeued, 1);
+    let second = store
+        .claim(&fresh, &control(), later)
+        .await
+        .expect("claim")
+        .expect("expired lease is claimable");
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.attempts, 2);
+
+    let stale_done = store
+        .complete(first.id, first.lease, Completion::default(), later)
+        .await
+        .expect("complete");
+    assert_eq!(stale_done, Settle::LeaseLost);
+    let beat = store
+        .heartbeat(first.id, first.lease, LEASE, later)
+        .await
+        .expect("heartbeat");
+    assert_eq!(beat, Heartbeat::Lost);
+
+    let fresh_done = store
+        .complete(second.id, second.lease, Completion::default(), later)
+        .await
+        .expect("complete");
+    assert_eq!(fresh_done, Settle::Applied);
+    assert_counters(&pool, id).await;
+}
+
+/// Pins the shared-worker-id overwrite: ownership used to be the worker id, and one process runs
+/// several slots under one id. A slot whose lease expired could then complete or fail the task
+/// another slot of the same process had reclaimed, overwriting the newer attempt.
+#[tokio::test]
+async fn a_reclaim_under_the_same_worker_id_fences_the_old_lease() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let w = worker("one-process");
+    let first = store
+        .claim(&w, &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let later = t0() + LEASE + Duration::from_secs(1);
+    store.reap(later).await.expect("reap");
+    let second = store
+        .claim(&w, &control(), later)
+        .await
+        .expect("claim")
+        .expect("task");
+    assert_eq!(second.id, first.id);
+    assert_ne!(second.lease, first.lease);
+
+    for settled in [
+        store
+            .fail(first.id, first.lease, FailureKind::Transient, "late", later)
+            .await,
+        store.release(first.id, first.lease, later).await,
+        store
+            .complete(first.id, first.lease, Completion::default(), later)
+            .await,
+    ] {
+        assert_eq!(settled.expect("settle"), Settle::LeaseLost);
+    }
+    assert_eq!(task_status(&pool, second.id).await, "leased");
+    assert_eq!(
+        store
+            .complete(second.id, second.lease, Completion::default(), later)
+            .await
+            .expect("complete"),
+        Settle::Applied
+    );
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_moves_the_lease_forward() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    store.create_job(job, t0()).await.expect("create job");
+    let task = store
+        .claim(&worker("w"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let beat_at = t0() + Duration::from_secs(20);
+    assert_eq!(
+        store
+            .heartbeat(task.id, task.lease, LEASE, beat_at)
+            .await
+            .expect("beat"),
+        Heartbeat::Extended
+    );
+    // Past the original expiry, inside the extended one.
+    let report = store
+        .reap(t0() + LEASE + Duration::from_secs(5))
+        .await
+        .expect("reap");
+    assert_eq!(report, ReapReport::default());
+    assert_eq!(task_status(&pool, task.id).await, "leased");
+}
+
+#[tokio::test]
+async fn a_worker_never_claims_a_task_above_its_max_cost() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool, 8);
+    job_with_extracts(&store, &[5_000], "extract.heavy").await;
+    let small = profile(&["extract.heavy"], 100);
+    let large = profile(&["extract.heavy"], 10_000);
+    let none = store
+        .claim(&worker("small"), &small, t0())
+        .await
+        .expect("claim");
+    assert!(none.is_none());
+    let some = store
+        .claim(&worker("large"), &large, t0())
+        .await
+        .expect("claim");
+    assert!(some.is_some());
+}
+
+/// Pins the one-claim-per-job bottleneck: the claim used to lock the job row with `SKIP LOCKED`,
+/// so concurrent claims skipped every task of a job another claim was touching, and a large job
+/// was worked one task at a time. Concurrent claims must fill the cap, and never exceed it.
+#[tokio::test]
+async fn concurrent_claims_fill_the_per_job_cap_exactly() {
+    let pool = support::fresh_pool().await;
+    let store = Arc::new(store(pool.clone(), 2));
+    let job = job_with_extracts(&store, &[1; 6], "extract.light").await;
+    let light = profile(&["extract.light"], 100);
+
+    let claims = futures::future::join_all((0..6).map(|i| {
+        let store = Arc::clone(&store);
+        let light = light.clone();
+        async move { store.claim(&worker(&format!("w{i}")), &light, t0()).await }
+    }))
+    .await;
+    let claimed: Vec<ClaimedTask> = claims
+        .into_iter()
+        .filter_map(|r| r.expect("claim"))
+        .collect();
+    assert_eq!(
+        claimed.len(),
+        2,
+        "claimed {} tasks with cap 2",
+        claimed.len()
+    );
+    assert_eq!(leased_count(&pool, job).await, 2);
+    assert_counters(&pool, job).await;
+
+    assert!(
+        store
+            .claim(&worker("filler"), &light, t0())
+            .await
+            .expect("claim")
+            .is_none()
+    );
+    store
+        .complete(claimed[0].id, claimed[0].lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    assert!(
+        store
+            .claim(&worker("next"), &light, t0())
+            .await
+            .expect("claim")
+            .is_some()
+    );
+    assert_eq!(leased_count(&pool, job).await, 2);
+    assert_counters(&pool, job).await;
+}
+
+/// Pins the double-enqueue race: when the last two extract tasks of a job complete at the same
+/// time, each completion can see "no extract left" and enqueue its own assemble task, so the
+/// export would be built twice. Exactly one assemble task must exist afterwards.
+#[tokio::test]
+async fn concurrent_last_completions_enqueue_exactly_one_assemble_task() {
+    for _ in 0..10 {
+        // A fresh database per round, so no round can claim another round's leftovers.
+        let pool = support::fresh_pool().await;
+        let store = store(pool.clone(), 8);
+        let job = job_with_extracts(&store, &[1, 1], "extract.light").await;
+        let light = profile(&["extract.light"], 100);
+        let (a, b) = (worker("a"), worker("b"));
+        let ta = store
+            .claim(&a, &light, t0())
+            .await
+            .expect("claim")
+            .expect("task");
+        let tb = store
+            .claim(&b, &light, t0())
+            .await
+            .expect("claim")
+            .expect("task");
+        assert_eq!(ta.job_id, job);
+        assert_eq!(tb.job_id, job);
+        let (ra, rb) = tokio::join!(
+            store.complete(ta.id, ta.lease, Completion::default(), t0()),
+            store.complete(tb.id, tb.lease, Completion::default(), t0()),
+        );
+        assert_eq!(ra.expect("complete a"), Settle::Applied);
+        assert_eq!(rb.expect("complete b"), Settle::Applied);
+        assert_eq!(phase_count(&pool, job, "assemble").await, 1);
+        let assemble = store
+            .claim(&worker("control"), &control(), t0())
+            .await
+            .expect("claim")
+            .expect("assemble queued");
+        assert_eq!(assemble.phase, TaskPhase::Assemble);
+        store
+            .complete(assemble.id, assemble.lease, Completion::default(), t0())
+            .await
+            .expect("complete assemble");
+        let deliver = store
+            .claim(&worker("control"), &control(), t0())
+            .await
+            .expect("claim")
+            .expect("deliver queued");
+        assert_eq!(deliver.phase, TaskPhase::Deliver);
+        store
+            .complete(deliver.id, deliver.lease, Completion::default(), t0())
+            .await
+            .expect("complete deliver");
+        let record = store.job(job).await.expect("read job").expect("job exists");
+        assert_eq!(record.status, JobStatus::Succeeded);
+        assert_eq!(record.tasks_done, record.tasks_total);
+        assert_counters(&pool, job).await;
+    }
+}
+
+#[tokio::test]
+async fn exhausting_max_attempts_fails_the_task_and_the_job() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Erase, 2);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let w = worker("w");
+
+    let first = store
+        .claim(&w, &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let settled = store
+        .fail(
+            first.id,
+            first.lease,
+            FailureKind::Transient,
+            "boom 1",
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(settled, Settle::Applied);
+    let record = store.job(id).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Running);
+    assert!(
+        store
+            .claim(&w, &control(), t0())
+            .await
+            .expect("claim")
+            .is_none(),
+        "the retry waits out its backoff"
+    );
+
+    let later = t0() + Duration::from_secs(60);
+    let second = store
+        .claim(&w, &control(), later)
+        .await
+        .expect("claim")
+        .expect("retry");
+    assert_eq!(second.attempts, 2);
+    store
+        .fail(
+            second.id,
+            second.lease,
+            FailureKind::Transient,
+            "boom 2",
+            later,
+        )
+        .await
+        .expect("fail");
+
+    let record = store.job(id).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Failed);
+    assert_eq!(record.error.as_deref(), Some("boom 2"));
+    assert_eq!(task_status(&pool, second.id).await, "failed");
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn a_permanent_failure_fails_the_job_on_the_first_attempt() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 5);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let task = store
+        .claim(&worker("w"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Permanent,
+            "bad partition",
+            t0(),
+        )
+        .await
+        .expect("fail");
+    let record = store.job(id).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Failed);
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn a_lease_that_expires_on_its_last_attempt_fails_the_job_at_the_reap() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 1);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    store
+        .claim(&worker("w"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let report = store
+        .reap(t0() + LEASE + Duration::from_secs(1))
+        .await
+        .expect("reap");
+    assert_eq!(report.failed, 1);
+    let record = store.job(id).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Failed);
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn cancelling_a_job_cancels_queued_tasks_and_stops_leased_ones_at_heartbeat() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = job_with_extracts(&store, &[1, 1], "extract.light").await;
+    let light = profile(&["extract.light"], 100);
+    let leased = store
+        .claim(&worker("w"), &light, t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    store.cancel_job(job, t0()).await.expect("cancel");
+
+    assert!(
+        store
+            .claim(&worker("x"), &light, t0())
+            .await
+            .expect("claim")
+            .is_none()
+    );
+    let beat = store
+        .heartbeat(leased.id, leased.lease, LEASE, t0())
+        .await
+        .expect("heartbeat");
+    assert_eq!(beat, Heartbeat::Cancelled);
+    let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Cancelled);
+    let open = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "n!" FROM dsr.tasks
+           WHERE job_id = $1 AND status IN ('queued', 'leased')"#,
+        job.as_uuid(),
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(open, 0);
+    assert_counters(&pool, job).await;
+}
+
+/// Pins the stranded retry: `fail` and `release` used to requeue a task whose job had already
+/// ended. The claim never takes tasks of an ended job, so the task stayed queued forever and the
+/// job's counters drifted.
+#[tokio::test]
+async fn fail_and_release_after_the_job_ended_cancel_the_task() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = job_with_extracts(&store, &[1, 1], "extract.light").await;
+    let light = profile(&["extract.light"], 100);
+    let a = store
+        .claim(&worker("a"), &light, t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let b = store
+        .claim(&worker("b"), &light, t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    store.cancel_job(job, t0()).await.expect("cancel");
+
+    store
+        .fail(a.id, a.lease, FailureKind::Transient, "late", t0())
+        .await
+        .expect("fail");
+    store.release(b.id, b.lease, t0()).await.expect("release");
+    assert_eq!(task_status(&pool, a.id).await, "cancelled");
+    assert_eq!(task_status(&pool, b.id).await, "cancelled");
+    assert_counters(&pool, job).await;
+}
+
+/// Pins the leaked slot: a leased task of an ended job used to stay leased for good once its
+/// worker died, because the reclaim only looked at active jobs; `in_flight` never returned to 0.
+#[tokio::test]
+async fn the_reap_cancels_expired_leases_of_ended_jobs() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = job_with_extracts(&store, &[1], "extract.light").await;
+    let light = profile(&["extract.light"], 100);
+    store
+        .claim(&worker("dead"), &light, t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    store.cancel_job(job, t0()).await.expect("cancel");
+    let report = store
+        .reap(t0() + LEASE + Duration::from_secs(1))
+        .await
+        .expect("reap");
+    assert_eq!(report.cancelled, 1);
+    assert_eq!(leased_count(&pool, job).await, 0);
+    assert_counters(&pool, job).await;
+}
+
+#[tokio::test]
+async fn release_requeues_without_counting_an_attempt() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let first = store
+        .claim(&worker("w"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    store
+        .release(first.id, first.lease, t0())
+        .await
+        .expect("release");
+    let again = store
+        .claim(&worker("w"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.attempts, 1);
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn an_empty_plan_skips_straight_to_assemble() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = job_with_extracts(&store, &[], "extract.light").await;
+    assert_eq!(phase_count(&pool, job, "extract").await, 0);
+    assert_eq!(phase_count(&pool, job, "assemble").await, 1);
+    assert_counters(&pool, job).await;
+}
+
+#[tokio::test]
+async fn an_erase_job_runs_plan_erase_verify_to_success() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = job_with_tasks(&store, JobKind::Erase, 3, &[1, 1], "erase").await;
+    let eraser = profile(&["erase"], 100);
+    for _ in 0..2 {
+        let task = store
+            .claim(&worker("e"), &eraser, t0())
+            .await
+            .expect("claim")
+            .expect("erase");
+        assert_eq!(task.phase, TaskPhase::Erase);
+        store
+            .complete(task.id, task.lease, Completion::default(), t0())
+            .await
+            .expect("complete");
+    }
+    let verify = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("verify");
+    assert_eq!(verify.phase, TaskPhase::Verify);
+    store
+        .complete(verify.id, verify.lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Succeeded);
+    assert_counters(&pool, job).await;
+}
+
+/// Pins plan idempotency: task ids are fresh on every plan run, so only the `(section, seq)`
+/// slot identifies a partition. The same slot enqueued twice must become one task.
+#[tokio::test]
+async fn a_fan_out_slot_is_enqueued_once() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    let mut next = fan_out(TaskPhase::Extract, &[1, 1], "extract.light");
+    next.extend(fan_out(TaskPhase::Extract, &[1, 1], "extract.light"));
+    store
+        .complete(plan.id, plan.lease, Completion { part: None, next }, t0())
+        .await
+        .expect("complete plan");
+    assert_eq!(phase_count(&pool, id, "extract").await, 2);
+    assert_counters(&pool, id).await;
+}
+
+#[tokio::test]
+async fn an_extract_cannot_enqueue_more_extracts() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = job_with_extracts(&store, &[1, 1], "extract.light").await;
+    let light = profile(&["extract.light"], 100);
+    let task = store
+        .claim(&worker("w"), &light, t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let err = store
+        .complete(
+            task.id,
+            task.lease,
+            Completion {
+                part: None,
+                next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
+            },
+            t0(),
+        )
+        .await;
+    assert!(matches!(err, Err(StoreError::Corrupt(_))));
+    assert_eq!(phase_count(&pool, job, "extract").await, 2);
+    assert_counters(&pool, job).await;
+}
+
+#[tokio::test]
+async fn complete_rejects_tasks_for_the_wrong_phase() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    let result = store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                part: None,
+                next: fan_out(TaskPhase::Erase, &[1], "erase"),
+            },
+            t0(),
+        )
+        .await;
+    assert!(matches!(result, Err(StoreError::Corrupt(_))));
+    assert_eq!(
+        task_status(&pool, plan.id).await,
+        "leased",
+        "nothing was written"
+    );
+}
+
+#[tokio::test]
+async fn creating_a_job_wakes_a_waiting_worker() {
+    let pool = support::fresh_pool().await;
+    let store = Arc::new(store(pool, 8));
+    let sleeper = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            store.wait_for_work(Duration::from_secs(20)).await;
+            started.elapsed()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    store
+        .create_job(new_job(JobKind::Export, 3), t0())
+        .await
+        .expect("create job");
+    let waited = sleeper.await.expect("waiter");
+    assert!(waited < Duration::from_secs(10), "woke after {waited:?}");
+}
+
+#[tokio::test]
+async fn migrations_keep_their_history_out_of_the_host_table() {
+    let pool = support::fresh_pool().await;
+    let dsr = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM dsr._sqlx_migrations"#)
+        .fetch_one(&pool)
+        .await
+        .expect("dsr history exists");
+    assert!(dsr >= 1);
+    let public = sqlx::query_scalar!("SELECT to_regclass('public._sqlx_migrations')::text")
+        .fetch_one(&pool)
+        .await
+        .expect("lookup");
+    assert_eq!(public, None);
+    // Running again is a no-op.
+    dsr_store_pg::migrate(&pool)
+        .await
+        .expect("re-run migrations");
+}
+
+async fn lease_state(pool: &PgPool, job: JobId) -> (String, i32, Option<OffsetDateTime>) {
+    let row = sqlx::query!(
+        "SELECT status, attempts, lease_expires_at FROM dsr.tasks WHERE job_id = $1",
+        job.as_uuid(),
+    )
+    .fetch_one(pool)
+    .await
+    .expect("the job's only task");
+    (row.status, row.attempts, row.lease_expires_at)
+}
+
+/// Pins the overflow: an oversized lease or retry backoff overflowed the date arithmetic and
+/// panicked the store; it must be rejected as `Corrupt`, with the lease and task left unchanged.
+#[tokio::test]
+async fn an_unrepresentable_lease_or_backoff_is_rejected_without_a_write() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+
+    let huge = WorkerProfile {
+        lease: Duration::MAX,
+        ..control()
+    };
+    let claimed = store.claim(&worker("w"), &huge, t0()).await;
+    assert!(
+        matches!(claimed, Err(StoreError::Corrupt(_))),
+        "{claimed:?}"
+    );
+    assert_eq!(lease_state(&pool, id).await, ("queued".to_owned(), 0, None));
+
+    // Control: a representable lease expires exactly one lease after `now`.
+    let task = store
+        .claim(&worker("w"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("task");
+    let leased = ("leased".to_owned(), 1, Some(t0() + LEASE));
+    assert_eq!(lease_state(&pool, id).await, leased);
+
+    let beat = store
+        .heartbeat(task.id, task.lease, Duration::MAX, t0())
+        .await;
+    assert!(matches!(beat, Err(StoreError::Corrupt(_))), "{beat:?}");
+    assert_eq!(lease_state(&pool, id).await, leased);
+
+    let slow_retries = PgJobStore::new(
+        pool.clone(),
+        PgStoreConfig {
+            retry_base: Duration::MAX,
+            retry_max: Duration::MAX,
+            ..PgStoreConfig::default()
+        },
+    );
+    let failed = slow_retries
+        .fail(task.id, task.lease, FailureKind::Transient, "boom", t0())
+        .await;
+    assert!(matches!(failed, Err(StoreError::Corrupt(_))), "{failed:?}");
+    assert_eq!(lease_state(&pool, id).await, leased);
+    assert_counters(&pool, id).await;
+}
+
+/// Pins the leaked working files: an ended job is listed for two blob sweeps, one `delay` apart,
+/// so a part a late writer created after the first sweep is still removed by the second.
+#[tokio::test]
+async fn an_ended_job_is_due_for_two_blob_sweeps() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let running = new_job(JobKind::Export, 3);
+    store.create_job(running, t0()).await.expect("create job");
+    let ended = new_job(JobKind::Export, 3);
+    let id = ended.id;
+    store.create_job(ended, t0()).await.expect("create job");
+    store.cancel_job(id, t0()).await.expect("cancel");
+
+    let delay = Duration::from_secs(60);
+    let due = |at: Duration| store.blob_sweeps_due(delay, t0() + at, 10);
+    assert_eq!(due(Duration::from_secs(59)).await.expect("due"), vec![]);
+    let first = BlobSweep { job: id, done: 0 };
+    assert_eq!(due(delay).await.expect("due"), vec![first]);
+
+    store
+        .record_blob_sweep(first, t0() + delay)
+        .await
+        .expect("record");
+    // A second worker that ran the same sweep records nothing more.
+    store
+        .record_blob_sweep(first, t0() + delay)
+        .await
+        .expect("record again");
+    assert_eq!(due(delay).await.expect("due"), vec![]);
+    let second = BlobSweep { job: id, done: 1 };
+    assert_eq!(due(delay * 2).await.expect("due"), vec![second]);
+
+    store
+        .record_blob_sweep(second, t0() + delay * 2)
+        .await
+        .expect("record");
+    assert_eq!(
+        due(Duration::from_hours(24)).await.expect("due"),
+        vec![],
+        "a job is swept {BLOB_SWEEPS} times, then never listed again"
+    );
+}
+
+/// Pins the starved sweep: the oldest due jobs were listed first on every pass, so jobs whose
+/// delete kept failing filled each batch and later jobs were never swept.
+#[tokio::test]
+async fn a_deferred_blob_sweep_lets_later_jobs_through() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let stuck = new_job(JobKind::Export, 3);
+    let stuck_id = stuck.id;
+    store.create_job(stuck, t0()).await.expect("create job");
+    store.cancel_job(stuck_id, t0()).await.expect("cancel");
+    let later = new_job(JobKind::Export, 3);
+    let later_id = later.id;
+    store.create_job(later, t0()).await.expect("create job");
+    store
+        .cancel_job(later_id, t0() + Duration::from_secs(1))
+        .await
+        .expect("cancel");
+
+    let delay = Duration::from_secs(60);
+    let at = t0() + Duration::from_secs(120);
+    let due = |now| store.blob_sweeps_due(delay, now, 1);
+    let first = BlobSweep {
+        job: stuck_id,
+        done: 0,
+    };
+    assert_eq!(due(at).await.expect("due"), vec![first]);
+
+    store
+        .defer_blob_sweep(first, delay, at)
+        .await
+        .expect("defer");
+    assert_eq!(
+        due(at).await.expect("due"),
+        vec![BlobSweep {
+            job: later_id,
+            done: 0
+        }],
+        "the deferred job must not hold the batch"
+    );
+    // Still retryable once its retry time has come.
+    let retry = at + delay;
+    store
+        .record_blob_sweep(
+            BlobSweep {
+                job: later_id,
+                done: 0,
+            },
+            at,
+        )
+        .await
+        .expect("record");
+    assert_eq!(due(retry).await.expect("due"), vec![first]);
+}

@@ -1,0 +1,194 @@
+//! The contract a host implements for each data area it can export or erase.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::id::SubjectRef;
+use crate::model::Partition;
+
+/// Plain-language description of a section, shown in an export's index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SectionInfo {
+    /// What the data is for.
+    pub purpose: String,
+    /// The legal basis for holding it.
+    pub legal_basis: String,
+    /// How long it is kept.
+    pub retention: String,
+    /// Who receives it.
+    pub recipients: String,
+}
+
+impl SectionInfo {
+    /// Describes a section.
+    pub fn new(
+        purpose: impl Into<String>,
+        legal_basis: impl Into<String>,
+        retention: impl Into<String>,
+        recipients: impl Into<String>,
+    ) -> Self {
+        Self {
+            purpose: purpose.into(),
+            legal_basis: legal_basis.into(),
+            retention: retention.into(),
+            recipients: recipients.into(),
+        }
+    }
+}
+
+/// Whether a section's rows appear in an export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExportPolicy {
+    /// Rows are written to the export.
+    Exported,
+    /// Rows are left out, for the stated reason.
+    Excluded {
+        /// Why the data is not exported.
+        reason: String,
+    },
+    /// The data is computed from other sections, so it is not exported on its own.
+    Derived {
+        /// Where the data is derived from.
+        reason: String,
+    },
+}
+
+/// What erasure does to a section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErasePolicy {
+    /// Removed by a foreign-key cascade from another section.
+    Cascade,
+    /// Removed by this section's own erase task.
+    Explicit,
+    /// Kept, but with identifiers replaced.
+    RetainedPseudonymised {
+        /// Why the data is kept.
+        reason: String,
+    },
+    /// Held outside the host's database and not erased by the engine.
+    External {
+        /// Where the data is held and who handles it.
+        reason: String,
+    },
+}
+
+/// Whether a section failure may succeed on retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionErrorKind {
+    /// Retrying may succeed, for example after a network error.
+    Transient,
+    /// Retrying cannot succeed, for example a missing subject or a bad partition.
+    Permanent,
+}
+
+/// Failure raised by a section. The message is stored on the task and the job, so it must not
+/// contain subject data.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+#[non_exhaustive]
+pub struct SectionError {
+    /// Whether the failure is worth retrying.
+    pub kind: SectionErrorKind,
+    /// Human-readable description of the failure. Must not contain subject data.
+    pub message: String,
+}
+
+impl SectionError {
+    /// A failure that may succeed on retry.
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            kind: SectionErrorKind::Transient,
+            message: message.into(),
+        }
+    }
+
+    /// A failure that retrying cannot fix.
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            kind: SectionErrorKind::Permanent,
+            message: message.into(),
+        }
+    }
+}
+
+/// Receives rows produced by [`Section::extract`].
+#[async_trait]
+pub trait RowSink: Send {
+    /// Appends one row. Rows are written in call order.
+    ///
+    /// # Errors
+    /// A transient error when the writer behind the sink has stopped; the section must return it.
+    async fn push(&mut self, row: serde_json::Value) -> Result<(), SectionError>;
+}
+
+/// A host-defined data area that the engine plans, extracts, erases and verifies.
+///
+/// `plan` must be deterministic for a given subject and `as_of`: a retried plan must return the
+/// same partitions in the same order, because part numbers and blob keys depend on it.
+#[async_trait]
+pub trait Section: Send + Sync {
+    /// Stable name, matching [`crate::SectionName`]. Used in blob keys and metrics labels, so it
+    /// must not change.
+    fn name(&self) -> &str;
+
+    /// Describes the section for the export index.
+    fn describe(&self) -> SectionInfo;
+
+    /// Whether the section is exported.
+    fn export_policy(&self) -> ExportPolicy;
+
+    /// What erasure does to the section.
+    fn erase_policy(&self) -> ErasePolicy;
+
+    /// Splits the subject's data into partitions. Each partition becomes one task.
+    ///
+    /// # Errors
+    /// The section's own failure; a permanent one fails the job without a retry.
+    async fn plan(
+        &self,
+        subject: &SubjectRef,
+        as_of: OffsetDateTime,
+    ) -> Result<Vec<Partition>, SectionError>;
+
+    /// Streams one partition's rows into `sink`. A retry starts the partition over.
+    ///
+    /// # Errors
+    /// The section's own failure, or the error `sink` returned.
+    async fn extract(
+        &self,
+        subject: &SubjectRef,
+        partition: &Partition,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), SectionError>;
+
+    /// Erases one partition's rows and returns how many were removed.
+    ///
+    /// A lost lease or a failed settle replays the call after it may already have run, so it
+    /// must be idempotent: a replay finds nothing left and returns `Ok(0)`, not an error.
+    ///
+    /// # Errors
+    /// The section's own failure.
+    async fn erase(&self, subject: &SubjectRef, batch: &Partition) -> Result<u64, SectionError>;
+
+    /// Returns `true` when no row of the subject remains in the section.
+    ///
+    /// # Errors
+    /// The section's own failure; `Ok(false)` is not an error but fails the verify attempt.
+    async fn verify_erased(&self, subject: &SubjectRef) -> Result<bool, SectionError>;
+}
+
+impl fmt::Debug for dyn Section {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Section")
+            .field("name", &self.name())
+            .finish()
+    }
+}

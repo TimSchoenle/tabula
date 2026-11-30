@@ -1,0 +1,20 @@
+[package]
+name = "dsr-blob"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Filesystem blob store for the data-subject-request engine."
+# Not published yet. Depends only on `dsr-core`; never on a crate of the host application.
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+dsr-core = { path = "../core" }
+futures = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

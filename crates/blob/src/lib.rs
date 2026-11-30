@@ -1,0 +1,716 @@
+//! Filesystem blob store: atomic writes, and no access through symlinks or outside the root.
+//!
+//! The root must be owned by the engine alone. Paths are checked for symlinks before each
+//! operation, so a process that can write under the root could swap a directory for a link
+//! between the check and the open.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream};
+use futures::{StreamExt, stream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+const READ_CHUNK: usize = 64 * 1024;
+/// Holds in-flight writes. Keys cannot start with `.`, so no key can name it, and
+/// `delete_prefix` never has to tell a temporary file from a blob.
+const TEMP_DIR: &str = ".tmp";
+/// Temporary files older than this are left by a crash and swept when a store opens.
+const STALE_TEMP: Duration = Duration::from_secs(3600);
+
+/// Blob store that keeps each key as a file under a fixed root directory.
+#[derive(Clone, Debug)]
+pub struct FsBlobStore {
+    root: PathBuf,
+}
+
+impl FsBlobStore {
+    /// Opens a store rooted at `root`, creating the directory if it is missing, and deletes
+    /// temporary files a crash left behind more than an hour ago.
+    ///
+    /// # Errors
+    /// Returns the I/O error when the directory cannot be created or resolved.
+    pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        private_dirs(root.as_ref())?;
+        let store = Self {
+            root: fs::canonicalize(root)?,
+        };
+        // Checked before anything is created there, so a planted link is never written through.
+        if fs::symlink_metadata(store.temp_dir()).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "temporary directory is a symlink",
+            ));
+        }
+        private_dirs(&store.temp_dir())?;
+        if fs::symlink_metadata(store.temp_dir())?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "temporary directory is a symlink",
+            ));
+        }
+        store.sweep_temp(STALE_TEMP)?;
+        Ok(store)
+    }
+
+    /// Deletes temporary files older than `max_age` and returns how many were removed. They hold
+    /// subject data from writes that never finished, so erasure depends on this running. Age is
+    /// the last write, so a live writer stays fresh while it streams; a writer stalled for longer
+    /// than `max_age` loses its file and fails at the rename. A zero `max_age` removes every
+    /// write in flight, so pass it only when none can be running.
+    ///
+    /// # Errors
+    /// Returns the first I/O error when the temporary directory cannot be read or a stale file
+    /// cannot be removed; the rest are still swept.
+    pub fn sweep_temp(&self, max_age: Duration) -> io::Result<u64> {
+        let now = SystemTime::now();
+        let mut removed = 0;
+        let mut first_error = None;
+        for entry in fs::read_dir(self.temp_dir())? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+            };
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map_or(true, |at| {
+                    now.duration_since(at).unwrap_or_default() >= max_age
+                });
+            // Symlinks stay excluded: `DirEntry::file_type` does not follow them.
+            let is_file = match entry.file_type() {
+                Ok(kind) => kind.is_file(),
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+            };
+            if stale && is_file {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed += 1,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(removed),
+        }
+    }
+
+    fn temp_dir(&self) -> PathBuf {
+        self.root.join(TEMP_DIR)
+    }
+
+    async fn path_for(&self, key: &BlobKey) -> Result<PathBuf, BlobError> {
+        let mut path = self.root.clone();
+        for segment in key.as_str().split('/') {
+            path.push(segment);
+        }
+        let root = self.root.clone();
+        let checked = path.clone();
+        tokio::task::spawn_blocking(move || confine(&root, &checked))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(path)
+    }
+}
+
+fn escape() -> BlobError {
+    BlobError::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "blob path leaves the store root or crosses a symlink",
+    ))
+}
+
+/// Rejects a path that crosses a symlink below `root`, or that resolves outside `root`.
+///
+/// Only the part that exists is checked; a missing component cannot be a link.
+fn confine(root: &Path, path: &Path) -> Result<(), BlobError> {
+    let relative = path.strip_prefix(root).map_err(|_| escape())?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(escape()),
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if let Ok(real) = fs::canonicalize(path)
+        && !real.starts_with(root)
+    {
+        return Err(escape());
+    }
+    Ok(())
+}
+
+fn not_found(key: &BlobKey, err: io::Error) -> BlobError {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) {
+        BlobError::NotFound(key.as_str().to_owned())
+    } else {
+        err.into()
+    }
+}
+
+#[async_trait]
+impl BlobStore for FsBlobStore {
+    async fn put_stream(&self, key: &BlobKey, body: ByteStream) -> Result<BlobMeta, BlobError> {
+        let target = self.path_for(key).await?;
+        let parent = target.parent().ok_or_else(escape)?;
+        let dirs = parent.to_path_buf();
+        tokio::task::spawn_blocking(move || private_dirs(&dirs))
+            .await
+            .map_err(io::Error::other)??;
+        let temp = self.temp_dir().join(format!("{}.tmp", Uuid::new_v4()));
+        // Removes the temporary file on every exit but success, including the future being
+        // dropped mid-write when the runtime aborts a task whose lease was lost.
+        let mut guard = TempGuard(Some(temp.clone()));
+        let bytes = match write_then_rename(&temp, &target, body).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // The file handle is closed by now, so the removal can finish before returning.
+                // Any other failure leaves the guard armed to retry, and the write error wins.
+                match tokio::fs::remove_file(&temp).await {
+                    Ok(()) => guard.0 = None,
+                    Err(rm) if rm.kind() == io::ErrorKind::NotFound => guard.0 = None,
+                    Err(_) => {}
+                }
+                return Err(err);
+            }
+        };
+        guard.0 = None;
+        sync_dirs(&self.root, parent).await;
+        Ok(BlobMeta::new(bytes))
+    }
+
+    async fn get_stream(&self, key: &BlobKey) -> Result<ByteStream, BlobError> {
+        let path = self.path_for(key).await?;
+        // Checked before opening: Windows refuses to open a directory with `PermissionDenied`.
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return Err(BlobError::NotFound(key.as_str().to_owned()));
+        }
+        let file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|e| not_found(key, e))?;
+        if !file.metadata().await?.is_file() {
+            return Err(BlobError::NotFound(key.as_str().to_owned()));
+        }
+        let chunks = stream::unfold(file, |mut file| async move {
+            let mut buf = vec![0u8; READ_CHUNK];
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(read) => {
+                    buf.truncate(read);
+                    Some((Ok(Bytes::from(buf)), file))
+                }
+                Err(err) => Some((Err(err), file)),
+            }
+        });
+        let boxed: ByteStream = Box::pin(chunks);
+        Ok(boxed)
+    }
+
+    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+        let path = self.path_for(key).await?;
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_file() => Ok(Some(BlobMeta::new(meta.len()))),
+            Ok(_) => Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        let path = self.path_for(key).await?;
+        // A key that names a directory holds no blob, so there is nothing to delete.
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return Ok(());
+        }
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn delete_prefix(&self, prefix: &BlobKey) -> Result<u64, BlobError> {
+        // A key prefix is a whole path, so its blobs are the file at that path or everything in
+        // the directory there; nothing outside that subtree is visited.
+        let base = self.path_for(prefix).await?;
+        let removed = tokio::task::spawn_blocking(move || remove_tree(&base))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(removed)
+    }
+}
+
+/// Creates `dir` and any missing parents, readable by the owner only where the platform allows.
+fn private_dirs(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Deletes `path` and everything below it without following symlinks, and returns how many
+/// files were removed. Keeps going past a failure, then reports the first one.
+fn remove_tree(path: &Path) -> io::Result<u64> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "blob prefix is a symlink",
+        ));
+    }
+    if meta.is_file() {
+        fs::remove_file(path)?;
+        return Ok(1);
+    }
+    let mut removed = 0;
+    let mut first_error = None;
+    for entry in fs::read_dir(path)? {
+        let result = entry.and_then(|entry| {
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                // Never followed; the link itself is not a blob, but it must not survive erasure.
+                fs::remove_file(entry.path()).map(|()| 0)
+            } else if file_type.is_dir() {
+                remove_tree(&entry.path())
+            } else {
+                fs::remove_file(entry.path()).map(|()| 1)
+            }
+        });
+        match result {
+            Ok(n) => removed += n,
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    fs::remove_dir(path)?;
+    Ok(removed)
+}
+
+/// Deletes the held path on drop, unless disarmed by taking it.
+struct TempGuard(Option<PathBuf>);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        // Asynchronous, so a blocking remove never stalls a runtime worker thread.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                // On Windows a write still in flight holds the handle, so the delete can fail
+                // until it finishes. Retry briefly; the startup sweep catches the rest.
+                for _ in 0..10 {
+                    match tokio::fs::remove_file(&path).await {
+                        Ok(()) => return,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
+            });
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+async fn write_then_rename(
+    temp: &Path,
+    target: &Path,
+    mut body: ByteStream,
+) -> Result<u64, BlobError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Subject data stays readable by its owner only.
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(temp).await?;
+    let mut written = 0u64;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        file.write_all(&chunk).await?;
+        written += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(temp, target).await?;
+    Ok(written)
+}
+
+/// Flushes `dir` and each directory above it up to `root`, so the rename and any directories
+/// `create_dir_all` made survive a crash. Best effort: the blob is already in place.
+async fn sync_dirs(root: &Path, dir: &Path) {
+    let root = root.to_path_buf();
+    let dir = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut current = Some(dir.as_path());
+        while let Some(path) = current {
+            let _ = sync_dir(path);
+            if path == root {
+                break;
+            }
+            current = path.parent();
+        }
+    })
+    .await;
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // FILE_FLAG_BACKUP_SEMANTICS: required to open a directory handle at all.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(dir)?
+        .sync_all()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use futures::stream;
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("dsr-blob-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key(value: &str) -> BlobKey {
+        BlobKey::new(value).expect("test key is valid")
+    }
+
+    fn body(chunks: Vec<&'static [u8]>) -> ByteStream {
+        Box::pin(stream::iter(
+            chunks
+                .into_iter()
+                .map(|c| Ok(Bytes::from_static(c)))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn temp_files(root: &Path) -> usize {
+        fs::read_dir(root.join(TEMP_DIR)).expect("temp dir").count()
+    }
+
+    #[test]
+    fn key_rejects_parent_segments_absolute_paths_and_backslashes() {
+        for bad in [
+            "../escape",
+            "a/../b",
+            "/abs/path",
+            "a\\b",
+            "",
+            "a//b",
+            "./a",
+            "C:/x",
+        ] {
+            assert!(BlobKey::new(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(BlobKey::new("jobs/abc/sections/orders/part-00001.ndjson").is_ok());
+    }
+
+    #[test]
+    fn key_rejects_names_unsafe_on_some_platform() {
+        let long = "a".repeat(129);
+        for bad in [
+            "a/con",
+            "nul.txt",
+            "jobs/com1",
+            "lpt9.log",
+            "a\0b",
+            "Upper",
+            "a.",
+            ".tmp/x",
+            "a b",
+            long.as_str(),
+        ] {
+            assert!(BlobKey::new(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(
+            BlobKey::new("jobs/console/x").is_ok(),
+            "only exact device names are reserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_then_get_round_trips_the_bytes() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let meta = store
+            .put_stream(&key("jobs/j1/part.ndjson"), body(vec![b"hello ", b"world"]))
+            .await
+            .expect("put");
+        assert_eq!(meta.bytes, 11);
+        let mut read = store
+            .get_stream(&key("jobs/j1/part.ndjson"))
+            .await
+            .expect("get");
+        let mut out = Vec::new();
+        while let Some(chunk) = read.next().await {
+            out.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(out, b"hello world");
+        assert_eq!(
+            store.head(&key("jobs/j1/part.ndjson")).await.expect("head"),
+            Some(BlobMeta::new(11))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_blob_is_not_found() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let missing = key("jobs/none");
+        assert!(matches!(
+            store.get_stream(&missing).await,
+            Err(BlobError::NotFound(_))
+        ));
+        assert_eq!(store.head(&missing).await.expect("head"), None);
+    }
+
+    #[tokio::test]
+    async fn put_replaces_an_existing_blob() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let k = key("jobs/j1/part");
+        store
+            .put_stream(&k, body(vec![b"first"]))
+            .await
+            .expect("put");
+        store.put_stream(&k, body(vec![b"2nd"])).await.expect("put");
+        assert_eq!(store.head(&k).await.expect("head"), Some(BlobMeta::new(3)));
+    }
+
+    /// Pins the atomic-write guarantee: a stream that fails partway must not leave a partial blob
+    /// under the final key, nor a temporary file behind.
+    #[tokio::test]
+    async fn failed_stream_leaves_no_partial_blob_behind() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let failing: ByteStream = Box::pin(stream::iter(vec![
+            Ok(Bytes::from_static(b"partial")),
+            Err(io::Error::other("connection dropped")),
+        ]));
+        let result = store.put_stream(&key("jobs/j1/part.ndjson"), failing).await;
+        assert!(result.is_err());
+        assert!(!scratch.0.join("jobs/j1/part.ndjson").exists());
+        assert_eq!(temp_files(&scratch.0), 0, "temporary file was not removed");
+    }
+
+    /// Pins the cancelled-write leak: when the runtime aborts a task mid-write, dropping
+    /// `put_stream` must not leave the partial temporary file, which holds subject data, behind.
+    #[tokio::test]
+    async fn a_write_dropped_midway_leaves_no_temporary_file() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let stalled: ByteStream = Box::pin(
+            stream::iter(vec![Ok(Bytes::from_static(b"partial"))]).chain(stream::pending()),
+        );
+        let target = key("jobs/j1/part");
+        let put = store.put_stream(&target, stalled);
+        let timed_out = tokio::time::timeout(Duration::from_millis(200), put).await;
+        assert!(
+            timed_out.is_err(),
+            "the stalled write must still be running"
+        );
+        for _ in 0..30 {
+            if temp_files(&scratch.0) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(temp_files(&scratch.0), 0);
+        assert!(!scratch.0.join("jobs/j1/part").exists());
+    }
+
+    /// Pins the crash leftover: a temporary file older than the cutoff holds subject data and must
+    /// go when a store opens, while a fresh one may belong to a live writer and must stay.
+    #[tokio::test]
+    async fn opening_a_store_sweeps_stale_temporary_files() {
+        let scratch = Scratch::new();
+        drop(FsBlobStore::new(&scratch.0).expect("store"));
+        let temp = scratch.0.join(TEMP_DIR);
+        let orphan = fs::File::create(temp.join("orphan.tmp")).expect("orphan");
+        orphan
+            .set_modified(SystemTime::now() - STALE_TEMP - Duration::from_secs(60))
+            .expect("age the orphan");
+        drop(orphan);
+        fs::write(temp.join("live.tmp"), b"in flight").expect("live");
+        FsBlobStore::new(&scratch.0).expect("reopen");
+        assert!(!temp.join("orphan.tmp").exists());
+        assert!(temp.join("live.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_below_a_blob_or_naming_a_directory_holds_nothing() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        store
+            .put_stream(&key("jobs/j1/part"), body(vec![b"1"]))
+            .await
+            .expect("put");
+        let below = key("jobs/j1/part/x");
+        assert!(matches!(
+            store.get_stream(&below).await,
+            Err(BlobError::NotFound(_))
+        ));
+        assert_eq!(store.head(&below).await.expect("head"), None);
+        store.delete(&below).await.expect("delete below a blob");
+        let dir = key("jobs/j1");
+        assert!(matches!(
+            store.get_stream(&dir).await,
+            Err(BlobError::NotFound(_))
+        ));
+        store.delete(&dir).await.expect("delete a directory key");
+        assert!(scratch.0.join("jobs/j1/part").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_removes_only_matching_keys_under_the_root() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        for (k, v) in [
+            ("jobs/abc/x", b"1"),
+            ("jobs/abc/s/y", b"2"),
+            ("jobs/abcd/x", b"3"),
+        ] {
+            store
+                .put_stream(&key(k), body(vec![v.as_slice()]))
+                .await
+                .expect("put");
+        }
+        let removed = store.delete_prefix(&key("jobs/abc")).await.expect("delete");
+        assert_eq!(removed, 2);
+        assert!(scratch.0.join("jobs/abcd/x").exists());
+        assert!(!scratch.0.join("jobs/abc").exists());
+        assert_eq!(
+            store.delete_prefix(&key("jobs/abc")).await.expect("again"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_naming_a_single_blob_removes_it() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        store
+            .put_stream(&key("a/b"), body(vec![b"1"]))
+            .await
+            .expect("put");
+        assert_eq!(store.delete_prefix(&key("a/b")).await.expect("delete"), 1);
+        assert_eq!(store.head(&key("a/b")).await.expect("head"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_out_of_the_root_is_rejected() {
+        let scratch = Scratch::new();
+        let outside = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        std::os::unix::fs::symlink(&outside.0, scratch.0.join("link")).expect("symlink");
+        let result = store.put_stream(&key("link/x"), body(vec![b"x"])).await;
+        assert!(result.is_err());
+        assert!(!outside.0.join("x").exists());
+        assert!(store.delete_prefix(&key("link")).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_final_component_is_rejected() {
+        let scratch = Scratch::new();
+        let outside = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        fs::write(outside.0.join("secret"), b"host data").expect("outside file");
+        fs::create_dir_all(scratch.0.join("jobs")).expect("dir");
+        std::os::unix::fs::symlink(outside.0.join("secret"), scratch.0.join("jobs/x"))
+            .expect("symlink");
+        assert!(store.get_stream(&key("jobs/x")).await.is_err());
+        assert!(store.delete(&key("jobs/x")).await.is_err());
+        assert!(outside.0.join("secret").exists());
+    }
+}

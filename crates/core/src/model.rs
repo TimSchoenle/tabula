@@ -1,0 +1,267 @@
+//! Enums and value types that describe jobs and tasks.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// What a job does to a subject's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    /// Collects the subject's data into a deliverable bundle.
+    Export,
+    /// Removes or pseudonymises the subject's data.
+    Erase,
+}
+
+impl JobKind {
+    /// Returns the stored text form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Export => "export",
+            Self::Erase => "erase",
+        }
+    }
+
+    /// Parses the stored text form.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "export" => Some(Self::Export),
+            "erase" => Some(Self::Erase),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle of a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// Accepted, no task has started.
+    Queued,
+    /// At least one task has been claimed.
+    Running,
+    /// Every task finished.
+    Succeeded,
+    /// A task exhausted its attempts.
+    Failed,
+    /// Cancelled by the host.
+    Cancelled,
+}
+
+impl JobStatus {
+    /// Returns the stored text form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses the stored text form.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Whether no further transition is possible.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// The stage of a job a task belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPhase {
+    /// Asks each section for its partitions.
+    Plan,
+    /// Streams a partition into the blob store.
+    Extract,
+    /// Combines extracted parts into the deliverable.
+    Assemble,
+    /// Removes a partition of the subject's data.
+    Erase,
+    /// Checks that erasure left nothing behind.
+    Verify,
+    /// Hands the deliverable to the host.
+    Deliver,
+}
+
+impl TaskPhase {
+    /// Returns the stored text form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Extract => "extract",
+            Self::Assemble => "assemble",
+            Self::Erase => "erase",
+            Self::Verify => "verify",
+            Self::Deliver => "deliver",
+        }
+    }
+
+    /// Parses the stored text form.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "plan" => Some(Self::Plan),
+            "extract" => Some(Self::Extract),
+            "assemble" => Some(Self::Assemble),
+            "erase" => Some(Self::Erase),
+            "verify" => Some(Self::Verify),
+            "deliver" => Some(Self::Deliver),
+            _ => None,
+        }
+    }
+
+    /// Whether the phase has at most one task per job. Such a task is enqueued once, which is
+    /// what the store's unique index enforces.
+    #[must_use]
+    pub const fn is_singleton(self) -> bool {
+        matches!(
+            self,
+            Self::Plan | Self::Assemble | Self::Verify | Self::Deliver
+        )
+    }
+}
+
+/// Lifecycle of a task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Waiting to be claimed.
+    Queued,
+    /// Claimed by a worker holding a lease.
+    Leased,
+    /// Finished successfully.
+    Done,
+    /// Exhausted its attempts.
+    Failed,
+    /// Its job was cancelled or failed first.
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Returns the stored text form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Leased => "leased",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses the stored text form.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "leased" => Some(Self::Leased),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Whether no further transition is possible.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Error returned for a [`TaskClass`] that is not a valid class name.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid task class {0:?}: expected dot-separated lowercase segments of [a-z0-9_]")]
+pub struct InvalidTaskClass(pub String);
+
+/// A named scheduling class, such as `extract.light`. Hosts choose their own names; workers
+/// claim only the classes in their profile.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TaskClass(String);
+
+impl TaskClass {
+    /// Maximum length in bytes.
+    pub const MAX_LEN: usize = 64;
+
+    /// Validates a class name.
+    ///
+    /// # Errors
+    /// Returns [`InvalidTaskClass`] if the name is empty, too long, or has an empty segment or a
+    /// character outside `[a-z0-9_.]`.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidTaskClass> {
+        let value = value.into();
+        let valid = !value.is_empty()
+            && value.len() <= Self::MAX_LEN
+            && value.split('.').all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(InvalidTaskClass(value))
+        }
+    }
+
+    /// Returns the class name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TaskClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for TaskClass {
+    type Error = InvalidTaskClass;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<TaskClass> for String {
+    fn from(value: TaskClass) -> Self {
+        value.0
+    }
+}
+
+/// A slice of a section's data that one extract or erase task works on.
+///
+/// `bounds` are opaque keyset bounds the section interprets; `cost` is an estimated row count
+/// used to pick a task class and to keep large work away from small workers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Partition {
+    /// Keyset bounds, opaque to the engine.
+    pub bounds: serde_json::Value,
+    /// Estimated number of rows.
+    pub cost: u64,
+}

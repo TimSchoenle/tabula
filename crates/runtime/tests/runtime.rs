@@ -1,0 +1,302 @@
+//! End-to-end run of the worker runtime over Postgres and the filesystem blob store. Needs Docker.
+#![cfg(feature = "integration")]
+
+#[path = "../../store-pg/tests/support/mod.rs"]
+mod support;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dsr_blob::FsBlobStore;
+use dsr_core::{
+    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobStatus,
+    JobStore, NewJob, PartRecord, Partition, RowSink, Section, SectionError, SectionInfo,
+    SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
+};
+use dsr_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
+use dsr_store_pg::{PgJobStore, PgStoreConfig};
+use futures::StreamExt as _;
+use sha2::{Digest as _, Sha256};
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+/// A section whose partitions are row counts; row `k` of partition `p` is a fixed JSON object.
+struct MemSection {
+    name: &'static str,
+    partitions: Vec<u64>,
+}
+
+fn row(section: &str, partition: u64, k: u64) -> serde_json::Value {
+    serde_json::json!({ "section": section, "partition": partition, "row": k })
+}
+
+fn ndjson(section: &str, partition: u64, rows: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    for k in 0..rows {
+        out.extend(serde_json::to_vec(&row(section, partition, k)).expect("serialise"));
+        out.push(b'\n');
+    }
+    out
+}
+
+#[async_trait]
+impl Section for MemSection {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn describe(&self) -> SectionInfo {
+        SectionInfo::new("test", "test", "test", "none")
+    }
+
+    fn export_policy(&self) -> ExportPolicy {
+        ExportPolicy::Exported
+    }
+
+    fn erase_policy(&self) -> ErasePolicy {
+        ErasePolicy::Explicit
+    }
+
+    async fn plan(
+        &self,
+        _subject: &SubjectRef,
+        _as_of: OffsetDateTime,
+    ) -> Result<Vec<Partition>, SectionError> {
+        Ok(self
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(p, rows)| Partition {
+                bounds: serde_json::json!({ "p": p }),
+                cost: *rows,
+            })
+            .collect())
+    }
+
+    async fn extract(
+        &self,
+        _subject: &SubjectRef,
+        partition: &Partition,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), SectionError> {
+        let p = partition.bounds["p"].as_u64().expect("partition index");
+        for k in 0..partition.cost {
+            sink.push(row(self.name, p, k)).await?;
+        }
+        Ok(())
+    }
+
+    async fn erase(&self, _subject: &SubjectRef, _batch: &Partition) -> Result<u64, SectionError> {
+        Ok(0)
+    }
+
+    async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
+        Ok(true)
+    }
+}
+
+/// Accepts assemble and deliver without output: this test checks the extracted parts only.
+struct AcceptingFinisher;
+
+#[async_trait]
+impl Finisher for AcceptingFinisher {
+    async fn assemble(
+        &self,
+        _task: &ClaimedTask,
+        _parts: &[PartRecord],
+        _blobs: &dyn BlobStore,
+    ) -> Result<(), SectionError> {
+        Ok(())
+    }
+
+    async fn deliver(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
+        Ok(())
+    }
+}
+
+fn class(name: &str) -> TaskClass {
+    TaskClass::new(name).expect("valid class")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn sections() -> Vec<MemSection> {
+    vec![
+        MemSection {
+            name: "orders",
+            partitions: vec![3, 3, 3, 200],
+        },
+        MemSection {
+            name: "profile",
+            partitions: vec![1],
+        },
+        MemSection {
+            name: "messages",
+            partitions: vec![10, 150, 10, 10, 300],
+        },
+    ]
+}
+
+/// A small worker that also runs the control phases, and a large one for heavy extracts.
+fn profiles() -> [WorkerProfile; 2] {
+    let small = WorkerProfile {
+        classes: vec![class("control"), class("extract.light")],
+        concurrency: NonZeroU32::new(2).expect("nonzero"),
+        max_task_cost: 100,
+        lease: Duration::from_secs(3),
+    };
+    let large = WorkerProfile {
+        classes: vec![class("extract.heavy"), class("extract.light")],
+        concurrency: NonZeroU32::MIN,
+        max_task_cost: 10_000,
+        lease: Duration::from_secs(3),
+    };
+    [small, large]
+}
+
+async fn create_export(store: &dyn JobStore) -> JobId {
+    let job = JobId::new();
+    store
+        .create_job(
+            NewJob {
+                id: job,
+                kind: JobKind::Export,
+                subject: Some(SubjectRef::new("subject-7").expect("subject")),
+                external_ref: "request-7".to_owned(),
+                priority: 0,
+                deadline: None,
+                as_of: OffsetDateTime::now_utc(),
+                options: serde_json::json!({}),
+                max_attempts: 3,
+                singleton_class: class("control"),
+            },
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("create job");
+    job
+}
+
+/// A key is `<part>.<lease>.ndjson`: fixed per partition, plus the claim that wrote it.
+fn part_of(key: &str) -> String {
+    let (base, lease) = key
+        .strip_suffix(".ndjson")
+        .and_then(|stem| stem.rsplit_once('.'))
+        .expect("key has a lease and an extension");
+    uuid::Uuid::parse_str(lease).expect("the lease segment is a uuid");
+    base.to_owned()
+}
+
+#[tokio::test]
+async fn two_differently_sized_workers_complete_an_export() {
+    let pool = support::fresh_pool().await;
+    let store: Arc<dyn JobStore> = Arc::new(PgJobStore::new(
+        pool,
+        PgStoreConfig {
+            max_in_flight_per_job: NonZeroU32::new(3).expect("nonzero"),
+            ..PgStoreConfig::default()
+        },
+    ));
+    let root = std::env::temp_dir().join(format!("dsr-runtime-test-{}", uuid::Uuid::new_v4()));
+    let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root).expect("blob root"));
+    let registry = SectionRegistry::new(
+        sections()
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn Section>)
+            .collect(),
+    )
+    .expect("distinct names");
+    let config = RuntimeConfig {
+        poll_max: Duration::from_millis(250),
+        ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
+    };
+
+    let job = create_export(store.as_ref()).await;
+
+    let shutdown = CancellationToken::new();
+    let mut runners = Vec::new();
+    for profile in profiles() {
+        let worker = Worker::new(
+            Arc::clone(&store),
+            Arc::clone(&blobs),
+            registry.clone(),
+            profile,
+            Arc::new(SystemClock),
+            config.clone(),
+        )
+        .with_finisher(Arc::new(AcceptingFinisher));
+        runners.push(tokio::spawn(worker.run(shutdown.clone())));
+    }
+
+    let finished = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let record = store.job(job).await.expect("read job").expect("job exists");
+            if record.status.is_terminal() {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("job finishes within a minute");
+    shutdown.cancel();
+    for runner in runners {
+        runner.await.expect("worker task").expect("worker run");
+    }
+    assert_eq!(
+        finished.status,
+        JobStatus::Succeeded,
+        "error: {:?}",
+        finished.error
+    );
+
+    let mut expected = BTreeMap::new();
+    for section in sections() {
+        for (p, rows) in section.partitions.iter().enumerate() {
+            let key = format!("jobs/{job}/sections/section-{}/part-{p:05}", section.name);
+            let p = u64::try_from(p).expect("small");
+            expected.insert(key, (ndjson(section.name, p, *rows), *rows));
+        }
+    }
+    let parts = store.parts(job).await.expect("parts");
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| part_of(&p.blob_key))
+            .collect::<Vec<_>>(),
+        expected.keys().cloned().collect::<Vec<_>>(),
+        "every partition has exactly one part, under its partition's key"
+    );
+    for part in &parts {
+        let (bytes, rows) = &expected[&part_of(&part.blob_key)];
+        assert_eq!(
+            part.sha256,
+            hex(Sha256::digest(bytes).as_ref()),
+            "{}",
+            part.blob_key
+        );
+        assert_eq!(part.rows, *rows);
+        assert_eq!(part.bytes, u64::try_from(bytes.len()).expect("small"));
+
+        let mut stored = Vec::new();
+        let mut stream = blobs
+            .get_stream(&BlobKey::new(part.blob_key.clone()).expect("key"))
+            .await
+            .expect("blob exists");
+        while let Some(chunk) = stream.next().await {
+            stored.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(&stored, bytes, "{}", part.blob_key);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
