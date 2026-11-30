@@ -12,7 +12,7 @@ use dsr_core::{
     JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError, SubjectRef,
     TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
-use dsr_store_pg::{PgJobStore, PgStoreConfig};
+use dsr_store_pg::{CreateOutcome, PgJobStore, PgStoreConfig};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
@@ -1005,4 +1005,94 @@ async fn a_deferred_blob_sweep_lets_later_jobs_through() {
         .await
         .expect("record");
     assert_eq!(due(retry).await.expect("due"), vec![first]);
+}
+
+/// Concurrent creators for one subject must not both pass the active-job check: without the
+/// advisory lock two requests in flight each saw no active job and both inserted one.
+#[tokio::test]
+async fn only_one_active_job_per_subject_and_kind_is_created() {
+    let pool = support::fresh_pool().await;
+    let store = Arc::new(store(pool.clone(), 8));
+    let creators: Vec<_> = (0..8)
+        .map(|_| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .create_job_unless_active(new_job(JobKind::Export, 3), t0())
+                    .await
+                    .expect("create")
+            })
+        })
+        .collect();
+    let mut created = 0;
+    for creator in creators {
+        if creator.await.expect("join") == CreateOutcome::Created {
+            created += 1;
+        }
+    }
+    assert_eq!(created, 1);
+
+    // Another kind, or another subject, is not blocked.
+    let erase = new_job(JobKind::Erase, 3);
+    assert_eq!(
+        store
+            .create_job_unless_active(erase, t0())
+            .await
+            .expect("create"),
+        CreateOutcome::Created
+    );
+    let mut other = new_job(JobKind::Export, 3);
+    other.subject = Some(SubjectRef::new("subject-2").expect("valid subject"));
+    assert_eq!(
+        store
+            .create_job_unless_active(other, t0())
+            .await
+            .expect("create"),
+        CreateOutcome::Created
+    );
+
+    // Once the active job ends, a new one may start.
+    let subject = SubjectRef::new("subject-1").expect("valid subject");
+    let jobs = store
+        .jobs_for_subject(JobKind::Export, &subject, 10)
+        .await
+        .expect("list");
+    assert_eq!(jobs.len(), 1);
+    store
+        .cancel_job(jobs[0].record.id, t0())
+        .await
+        .expect("cancel");
+    let next = new_job(JobKind::Export, 3);
+    let next_id = next.id;
+    assert_eq!(
+        store
+            .create_job_unless_active(next, t0() + Duration::from_secs(1))
+            .await
+            .expect("create"),
+        CreateOutcome::Created
+    );
+    let jobs = store
+        .jobs_for_subject(JobKind::Export, &subject, 10)
+        .await
+        .expect("list");
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].record.id, next_id, "newest first");
+    assert_eq!(jobs[1].record.status, JobStatus::Cancelled);
+
+    let summary = store
+        .job_summary(next_id)
+        .await
+        .expect("summary")
+        .expect("exists");
+    assert_eq!(summary.subject, Some(subject));
+    assert_eq!(summary.external_ref, "request-1");
+    assert_eq!(summary.as_of, t0());
+    assert!(summary.finished_at.is_none());
+    assert!(
+        store
+            .job_summary(JobId::new())
+            .await
+            .expect("summary")
+            .is_none()
+    );
 }

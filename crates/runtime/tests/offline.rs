@@ -297,14 +297,6 @@ impl Section for TestSection {
             Behaviour::Permanent => Err(SectionError::permanent("partition bounds are invalid")),
         }
     }
-
-    async fn erase(&self, _subject: &SubjectRef, _batch: &Partition) -> Result<u64, SectionError> {
-        Ok(0)
-    }
-
-    async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
-        Ok(true)
-    }
 }
 
 struct Active<'a>(&'a AtomicUsize);

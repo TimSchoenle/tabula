@@ -36,7 +36,8 @@ const REAP_BATCH: i64 = 64;
 /// Runs this crate's migrations.
 ///
 /// The history lives in `dsr._sqlx_migrations`, not the host's `public._sqlx_migrations`, so the
-/// two migrators never see each other's versions. `xtask sqlx-prepare` repeats this setup.
+/// two migrators never see each other's versions. `xtask sqlx-prepare` and the `bootstrap`
+/// image's `migrate` repeat this setup.
 ///
 /// # Errors
 /// Returns the migration error from sqlx.
@@ -661,47 +662,217 @@ impl ClaimRow {
     }
 }
 
+/// Inserts a job and enqueues its `Plan` task inside `tx`.
+async fn insert_job(
+    tx: &mut Transaction<'_, Postgres>,
+    job: NewJob,
+    now: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let max_attempts = i32::try_from(job.max_attempts.max(1)).unwrap_or(i32::MAX);
+    sqlx::query!(
+        "INSERT INTO dsr.jobs
+             (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
+              tasks_total, singleton_class, max_attempts, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11)",
+        job.id.as_uuid(),
+        job.kind.as_str(),
+        job.subject.as_ref().map(SubjectRef::as_str),
+        job.external_ref,
+        job.priority,
+        job.deadline,
+        job.as_of,
+        job.options,
+        job.singleton_class.as_str(),
+        max_attempts,
+        now,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    let ctx = JobCtx {
+        id: job.id.as_uuid(),
+        priority: job.priority,
+        deadline: job.deadline,
+        max_attempts,
+    };
+    let plan = TaskRow {
+        id: TaskId::new().as_uuid(),
+        phase: TaskPhase::Plan,
+        class: job.singleton_class.as_str(),
+        section: None,
+        partition: None,
+        seq: 0,
+    };
+    insert_task(tx, &ctx, plan, now).await?;
+    notify(tx, ctx.id).await
+}
+
+/// A job as a host reports it: the [`JobRecord`] plus who and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobSummary {
+    /// Status and progress.
+    pub record: JobRecord,
+    /// The data subject, if any.
+    pub subject: Option<SubjectRef>,
+    /// The host's request id.
+    pub external_ref: String,
+    /// The point in time the data is read as of.
+    pub as_of: OffsetDateTime,
+    /// When the job was created.
+    pub created_at: OffsetDateTime,
+    /// When the job ended, if it has.
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// Outcome of [`PgJobStore::create_job_unless_active`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// The job was created.
+    Created,
+    /// A queued or running job of the same kind for the same subject exists; nothing was written.
+    Active(JobId),
+}
+
+struct SummaryRow {
+    id: Uuid,
+    kind: String,
+    status: String,
+    error: Option<String>,
+    tasks_total: i64,
+    tasks_done: i64,
+    subject_ref: Option<String>,
+    external_ref: String,
+    as_of: OffsetDateTime,
+    created_at: OffsetDateTime,
+    finished_at: Option<OffsetDateTime>,
+}
+
+impl SummaryRow {
+    fn into_summary(self) -> Result<JobSummary, StoreError> {
+        Ok(JobSummary {
+            record: JobRecord {
+                id: JobId::from_uuid(self.id),
+                kind: JobKind::parse(&self.kind).ok_or_else(|| corrupt(&self.kind))?,
+                status: JobStatus::parse(&self.status).ok_or_else(|| corrupt(&self.status))?,
+                error: self.error,
+                tasks_total: to_u64(self.tasks_total),
+                tasks_done: to_u64(self.tasks_done),
+            },
+            subject: self
+                .subject_ref
+                .map(SubjectRef::new)
+                .transpose()
+                .map_err(corrupt)?,
+            external_ref: self.external_ref,
+            as_of: self.as_of,
+            created_at: self.created_at,
+            finished_at: self.finished_at,
+        })
+    }
+}
+
+impl PgJobStore {
+    /// Creates `job` unless its subject already has a queued or running job of the same kind.
+    ///
+    /// A transaction-scoped advisory lock on `(kind, subject)` serialises concurrent creators, so
+    /// two requests cannot both pass the existence check.
+    ///
+    /// # Errors
+    /// [`StoreError::Backend`] when the database fails; [`StoreError::Corrupt`] when `job` has
+    /// no subject.
+    pub async fn create_job_unless_active(
+        &self,
+        job: NewJob,
+        now: OffsetDateTime,
+    ) -> Result<CreateOutcome, StoreError> {
+        let subject = job
+            .subject
+            .as_ref()
+            .ok_or_else(|| corrupt("a job without a subject cannot be checked for an active one"))?
+            .as_str()
+            .to_owned();
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let lock_key = format!("dsr.active:{}:{subject}", job.kind.as_str());
+        sqlx::query_scalar!(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS \"locked\"",
+            lock_key,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let active = sqlx::query_scalar!(
+            "SELECT id FROM dsr.jobs
+             WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
+             LIMIT 1",
+            subject,
+            job.kind.as_str(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if let Some(id) = active {
+            return Ok(CreateOutcome::Active(JobId::from_uuid(id)));
+        }
+        insert_job(&mut tx, job, now).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(CreateOutcome::Created)
+    }
+
+    /// The subject's jobs of `kind`, newest first, at most `limit`.
+    ///
+    /// # Errors
+    /// [`StoreError::Backend`] or [`StoreError::Corrupt`].
+    pub async fn jobs_for_subject(
+        &self,
+        kind: JobKind,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<JobSummary>, StoreError> {
+        sqlx::query_as!(
+            SummaryRow,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+                    as_of, created_at, finished_at
+             FROM dsr.jobs
+             WHERE subject_ref = $1 AND kind = $2
+             ORDER BY created_at DESC, id DESC
+             LIMIT $3",
+            subject.as_str(),
+            kind.as_str(),
+            i64::from(limit),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(SummaryRow::into_summary)
+        .collect()
+    }
+
+    /// One job with its subject and timestamps, or `None` when it does not exist.
+    ///
+    /// # Errors
+    /// [`StoreError::Backend`] or [`StoreError::Corrupt`].
+    pub async fn job_summary(&self, job: JobId) -> Result<Option<JobSummary>, StoreError> {
+        sqlx::query_as!(
+            SummaryRow,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+                    as_of, created_at, finished_at
+             FROM dsr.jobs WHERE id = $1",
+            job.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?
+        .map(SummaryRow::into_summary)
+        .transpose()
+    }
+}
+
 #[async_trait]
 impl JobStore for PgJobStore {
     async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError> {
-        let max_attempts = i32::try_from(job.max_attempts.max(1)).unwrap_or(i32::MAX);
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        sqlx::query!(
-            "INSERT INTO dsr.jobs
-                 (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
-                  tasks_total, singleton_class, max_attempts, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11)",
-            job.id.as_uuid(),
-            job.kind.as_str(),
-            job.subject.as_ref().map(SubjectRef::as_str),
-            job.external_ref,
-            job.priority,
-            job.deadline,
-            job.as_of,
-            job.options,
-            job.singleton_class.as_str(),
-            max_attempts,
-            now,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        let ctx = JobCtx {
-            id: job.id.as_uuid(),
-            priority: job.priority,
-            deadline: job.deadline,
-            max_attempts,
-        };
-        let plan = TaskRow {
-            id: TaskId::new().as_uuid(),
-            phase: TaskPhase::Plan,
-            class: job.singleton_class.as_str(),
-            section: None,
-            partition: None,
-            seq: 0,
-        };
-        insert_task(&mut tx, &ctx, plan, now).await?;
-        notify(&mut tx, ctx.id).await?;
+        insert_job(&mut tx, job, now).await?;
         tx.commit().await.map_err(backend)
     }
 

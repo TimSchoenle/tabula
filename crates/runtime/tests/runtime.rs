@@ -89,14 +89,6 @@ impl Section for MemSection {
         }
         Ok(())
     }
-
-    async fn erase(&self, _subject: &SubjectRef, _batch: &Partition) -> Result<u64, SectionError> {
-        Ok(0)
-    }
-
-    async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
-        Ok(true)
-    }
 }
 
 /// Accepts assemble and deliver without output: this test checks the extracted parts only.

@@ -168,6 +168,14 @@ pub trait Section: Send + Sync {
         partition: &Partition,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError>;
+}
+
+/// Erasure for a section. Kept apart from [`Section`] so a section can be exported before its
+/// erasure is implemented; the registry only accepts an eraser for a section it already holds.
+#[async_trait]
+pub trait SectionEraser: Send + Sync {
+    /// Name of the section this eraser acts on. Must equal the section's [`Section::name`].
+    fn name(&self) -> &str;
 
     /// Erases one partition's rows and returns how many were removed.
     ///

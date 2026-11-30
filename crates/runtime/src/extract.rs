@@ -259,12 +259,6 @@ mod tests {
                 Err(_) => Err(SectionError::permanent("partition bounds are invalid")),
             }
         }
-        async fn erase(&self, _: &SubjectRef, _: &Partition) -> Result<u64, SectionError> {
-            Ok(0)
-        }
-        async fn verify_erased(&self, _: &SubjectRef) -> Result<bool, SectionError> {
-            Ok(true)
-        }
     }
 
     /// Pins a misclassification: when the blob writer had stopped, a permanent error the section

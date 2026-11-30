@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::id::SectionName;
-use crate::section::Section;
+use crate::section::{Section, SectionEraser};
 
 /// Error returned when a section cannot be registered.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -17,12 +17,16 @@ pub enum RegistryError {
     /// name. Names go into blob keys and metric labels, so they are kept to a safe alphabet.
     #[error("invalid section name {0:?}: use 1 to 64 characters of [a-z0-9_-], not a device name")]
     InvalidName(String),
+    /// An eraser names a section that is not registered.
+    #[error("eraser for unknown section {0:?}")]
+    UnknownSection(String),
 }
 
 /// Sections by name. Names are unique, so a section is found by the name stored on its tasks.
 #[derive(Clone, Default)]
 pub struct SectionRegistry {
     sections: BTreeMap<String, Arc<dyn Section>>,
+    erasers: BTreeMap<String, Arc<dyn SectionEraser>>,
 }
 
 impl SectionRegistry {
@@ -43,13 +47,50 @@ impl SectionRegistry {
             }
             map.insert(name, section);
         }
-        Ok(Self { sections: map })
+        Ok(Self {
+            sections: map,
+            erasers: BTreeMap::new(),
+        })
+    }
+
+    /// Attaches erasers, one per section name. An eraser for a section that is not registered is
+    /// rejected.
+    ///
+    /// # Errors
+    /// Returns [`RegistryError::UnknownSection`] for an eraser whose name is not registered and
+    /// [`RegistryError::Duplicate`] when two erasers share a name.
+    pub fn with_erasers(
+        mut self,
+        erasers: Vec<Arc<dyn SectionEraser>>,
+    ) -> Result<Self, RegistryError> {
+        for eraser in erasers {
+            let name = eraser.name().to_owned();
+            if !self.sections.contains_key(&name) {
+                return Err(RegistryError::UnknownSection(name));
+            }
+            if self.erasers.contains_key(&name) {
+                return Err(RegistryError::Duplicate(name));
+            }
+            self.erasers.insert(name, eraser);
+        }
+        Ok(self)
     }
 
     /// Looks up a section by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Section>> {
         self.sections.get(name)
+    }
+
+    /// Looks up a section's eraser by name.
+    #[must_use]
+    pub fn eraser(&self, name: &str) -> Option<&Arc<dyn SectionEraser>> {
+        self.erasers.get(name)
+    }
+
+    /// Iterates over erasers in name order.
+    pub fn erasers(&self) -> impl Iterator<Item = &Arc<dyn SectionEraser>> {
+        self.erasers.values()
     }
 
     /// Iterates over sections in name order.
@@ -117,18 +158,6 @@ mod tests {
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())
-        }
-
-        async fn erase(
-            &self,
-            _subject: &SubjectRef,
-            _batch: &Partition,
-        ) -> Result<u64, SectionError> {
-            Ok(0)
-        }
-
-        async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
-            Ok(true)
         }
     }
 

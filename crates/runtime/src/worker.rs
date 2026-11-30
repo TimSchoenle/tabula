@@ -6,9 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dsr_core::{
     BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy, FailureKind, Heartbeat,
-    JobKind, JobStore, LeaseId, NewTask, PartRecord, ProfileError, Section, SectionError,
-    SectionErrorKind, SectionRegistry, Settle, StoreError, SubjectRef, TaskClass, TaskId,
-    TaskPhase, WorkerId, WorkerProfile,
+    JobKind, JobStore, LeaseId, NewTask, PartRecord, ProfileError, Section, SectionEraser,
+    SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, SubjectRef, TaskClass,
+    TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -651,14 +651,26 @@ impl Inner {
                 })
             }
             TaskPhase::Erase => {
-                let (section, subject, partition) = self.scoped(task)?;
-                section.erase(subject, partition).await?;
+                let name = task
+                    .section
+                    .as_deref()
+                    .ok_or_else(|| SectionError::permanent("task names no section"))?;
+                let eraser = self.eraser_for(name)?;
+                let partition = task
+                    .partition
+                    .as_ref()
+                    .ok_or_else(|| SectionError::permanent("task carries no partition"))?;
+                eraser.erase(subject_of(task)?, partition).await?;
                 Ok(Completion::default())
             }
             TaskPhase::Verify => {
                 let subject = subject_of(task)?;
                 for section in self.registry.iter().filter(|s| verifies(s.as_ref())) {
-                    if !section.verify_erased(subject).await? {
+                    if !self
+                        .eraser_for(section.name())?
+                        .verify_erased(subject)
+                        .await?
+                    {
                         return Err(SectionError::transient(format!(
                             "section {} still holds the subject's data",
                             section.name()
@@ -668,11 +680,10 @@ impl Inner {
                 Ok(Completion::default())
             }
             TaskPhase::Assemble => {
-                let parts = self
-                    .store
-                    .parts(task.job_id)
-                    .await
-                    .map_err(|e| SectionError::transient(e.to_string()))?;
+                let parts = self.store.parts(task.job_id).await.map_err(|err| {
+                    tracing::warn!(job = %task.job_id, error = %err, "dsr could not list parts");
+                    SectionError::transient("could not list the job's parts")
+                })?;
                 self.finisher
                     .assemble(task, &parts, self.blobs.as_ref())
                     .await?;
@@ -699,10 +710,23 @@ impl Inner {
         for section in self.registry.iter() {
             let wanted = match task.kind {
                 JobKind::Export => section.export_policy() == ExportPolicy::Exported,
-                JobKind::Erase => matches!(
-                    section.erase_policy(),
-                    ErasePolicy::Explicit | ErasePolicy::RetainedPseudonymised { .. }
-                ),
+                JobKind::Erase => match section.erase_policy() {
+                    ErasePolicy::Explicit | ErasePolicy::RetainedPseudonymised { .. } => {
+                        self.eraser_for(section.name())?;
+                        true
+                    }
+                    ErasePolicy::Cascade => {
+                        self.eraser_for(section.name())?;
+                        false
+                    }
+                    ErasePolicy::External { .. } => false,
+                    _ => {
+                        return Err(SectionError::permanent(format!(
+                            "section {} has an erase policy this engine does not know",
+                            section.name()
+                        )));
+                    }
+                },
             };
             if !wanted {
                 continue;
@@ -722,6 +746,14 @@ impl Inner {
             }
         }
         Ok(Completion { part: None, next })
+    }
+
+    /// The eraser for a section. A section that must be erased but has none registered is a
+    /// permanent failure: skipping it would report the subject as erased while its rows remain.
+    fn eraser_for(&self, name: &str) -> Result<&Arc<dyn SectionEraser>, SectionError> {
+        self.registry.eraser(name).ok_or_else(|| {
+            SectionError::permanent(format!("section {name} has no eraser registered"))
+        })
     }
 
     fn scoped<'t>(
