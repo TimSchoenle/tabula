@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 const IMAGE: &str = "pgvector/pgvector";
 const TAG: &str = "pg18";
+/// Shared memory, where Postgres keeps the statistics of every database: Docker's 64 MB is full
+/// after about a thousand, and then no connection succeeds, not even the sweep's.
+const SHM_BYTES: u64 = 512 * 1024 * 1024;
 // Not the host harness's container: the two suites must not sweep each other's databases.
 const CONTAINER: &str = "dsr-test-postgres-pg18";
 const DB_PREFIX: &str = "dsr_test_";
@@ -54,6 +57,7 @@ async fn shared() -> &'static Shared {
                 .with_name(IMAGE)
                 .with_tag(TAG)
                 .with_container_name(CONTAINER)
+                .with_shm_size(SHM_BYTES)
                 .with_reuse(ReuseDirective::Always)
                 .start()
                 .await;
