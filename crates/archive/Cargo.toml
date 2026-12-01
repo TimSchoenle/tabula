@@ -33,7 +33,7 @@ async-trait = { workspace = true }
 dsr-blob = { path = "../blob" }
 uuid = { workspace = true }
 # Reads archives back in tests only; an independent implementation of the format the writer emits.
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [lints]
 workspace = true
