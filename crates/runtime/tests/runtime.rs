@@ -7,14 +7,14 @@ mod support;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use dsr_blob::FsBlobStore;
 use dsr_core::{
-    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobStatus,
-    JobStore, NewJob, PartRecord, Partition, RowSink, Section, SectionError, SectionInfo,
+    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
+    JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo,
     SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
 use dsr_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
@@ -91,18 +91,32 @@ impl Section for MemSection {
     }
 }
 
-/// Accepts assemble and deliver without output: this test checks the extracted parts only.
-struct AcceptingFinisher;
+/// Keeps what the parts hold when the assembly runs, and writes no volume.
+#[derive(Default)]
+struct ReadingFinisher {
+    parts: Mutex<Vec<(JobPart, Vec<u8>)>>,
+}
 
 #[async_trait]
-impl Finisher for AcceptingFinisher {
+impl Finisher for ReadingFinisher {
     async fn assemble(
         &self,
         _task: &ClaimedTask,
-        _parts: &[PartRecord],
-        _blobs: &dyn BlobStore,
-    ) -> Result<(), SectionError> {
-        Ok(())
+        parts: &[JobPart],
+        blobs: &dyn BlobStore,
+    ) -> Result<Vec<NewArtifact>, SectionError> {
+        let mut read = Vec::new();
+        for part in parts {
+            let key = BlobKey::new(part.record.blob_key.clone()).expect("key");
+            let mut stream = blobs.get_stream(&key).await.expect("blob exists");
+            let mut stored = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                stored.extend_from_slice(&chunk.expect("chunk"));
+            }
+            read.push((part.clone(), stored));
+        }
+        *self.parts.lock().expect("lock") = read;
+        Ok(Vec::new())
     }
 
     async fn deliver(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
@@ -214,6 +228,7 @@ async fn two_differently_sized_workers_complete_an_export() {
     };
 
     let job = create_export(store.as_ref()).await;
+    let finisher = Arc::new(ReadingFinisher::default());
 
     let shutdown = CancellationToken::new();
     let mut runners = Vec::new();
@@ -226,11 +241,11 @@ async fn two_differently_sized_workers_complete_an_export() {
             Arc::new(SystemClock),
             config.clone(),
         )
-        .with_finisher(Arc::new(AcceptingFinisher));
+        .with_finisher(Arc::clone(&finisher) as Arc<dyn Finisher>);
         runners.push(tokio::spawn(worker.run(shutdown.clone())));
     }
 
-    let finished = tokio::time::timeout(Duration::from_secs(60), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let record = store.job(job).await.expect("read job").expect("job exists");
             if record.status.is_terminal() {
@@ -246,10 +261,10 @@ async fn two_differently_sized_workers_complete_an_export() {
         runner.await.expect("worker task").expect("worker run");
     }
     assert_eq!(
-        finished.status,
+        outcome.status,
         JobStatus::Succeeded,
         "error: {:?}",
-        finished.error
+        outcome.error
     );
 
     let mut expected = BTreeMap::new();
@@ -260,16 +275,16 @@ async fn two_differently_sized_workers_complete_an_export() {
             expected.insert(key, (ndjson(section.name, p, *rows), *rows));
         }
     }
-    let parts = store.parts(job).await.expect("parts");
+    let parts = finisher.parts.lock().expect("lock").clone();
     assert_eq!(
         parts
             .iter()
-            .map(|p| part_of(&p.blob_key))
+            .map(|(p, _)| part_of(&p.record.blob_key))
             .collect::<Vec<_>>(),
         expected.keys().cloned().collect::<Vec<_>>(),
         "every partition has exactly one part, under its partition's key"
     );
-    for part in &parts {
+    for (JobPart { record: part, .. }, stored) in &parts {
         let (bytes, rows) = &expected[&part_of(&part.blob_key)];
         assert_eq!(
             part.sha256,
@@ -280,15 +295,14 @@ async fn two_differently_sized_workers_complete_an_export() {
         assert_eq!(part.rows, *rows);
         assert_eq!(part.bytes, u64::try_from(bytes.len()).expect("small"));
 
-        let mut stored = Vec::new();
-        let mut stream = blobs
-            .get_stream(&BlobKey::new(part.blob_key.clone()).expect("key"))
-            .await
-            .expect("blob exists");
-        while let Some(chunk) = stream.next().await {
-            stored.extend_from_slice(&chunk.expect("chunk"));
-        }
-        assert_eq!(&stored, bytes, "{}", part.blob_key);
+        assert_eq!(stored, bytes, "{}", part.blob_key);
+        let key = BlobKey::new(part.blob_key.clone()).expect("key");
+        let left = blobs.head(&key).await.expect("head");
+        assert_eq!(
+            left, None,
+            "a part outlived its assembly: {}",
+            part.blob_key
+        );
     }
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -6,10 +6,15 @@
 //! for a *queued* task: cancelling queued tasks and the reap both use `SKIP LOCKED`. Keep it that
 //! way when adding an operation, or a claim and a cancel deadlock.
 //!
+//! An export's job ends when its artifacts are recorded; its `Deliver` task still runs after that.
+//! Every check of "is this task's job over" therefore exempts a deliver task of a succeeded job.
+//!
 //! Every write that needs ownership compares the claim's `lease_id`, never the worker id: one
 //! worker process runs several slots, and a slot must not settle a task another slot reclaimed.
 //!
 //! Queries are checked at compile time against this crate's own offline cache in `.sqlx/`.
+
+mod artifacts;
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -17,15 +22,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dsr_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
-    JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord, Partition, ReapReport,
-    Settle, StoreError, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
-    next_phase,
+    JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord, Partition,
+    ReapReport, Settle, StoreError, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId,
+    WorkerProfile, next_phase,
 };
 use sqlx::postgres::{PgListener, PgPool};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+pub use artifacts::{ArtifactSummary, DownloadGrant, MintOutcome, ResumeReport};
 
 /// Channel notified whenever tasks are enqueued.
 pub const NOTIFY_CHANNEL: &str = "dsr_tasks";
@@ -114,7 +121,7 @@ impl PgJobStore {
         if !expired {
             return Ok(false);
         }
-        if !locked.job_active() {
+        if !locked.runnable() {
             cancel_leased(&mut tx, task, &locked, now).await?;
             report.cancelled += 1;
         } else if locked.attempts >= locked.max_attempts {
@@ -194,8 +201,13 @@ impl Locked {
         self.status == "leased" && self.lease_id == Some(lease.as_uuid())
     }
 
-    fn job_active(&self) -> bool {
-        matches!(self.job_status.as_str(), "queued" | "running")
+    /// Whether the task may still run. An export's delivery outlives its job.
+    fn runnable(&self) -> bool {
+        match self.job_status.as_str() {
+            "queued" | "running" => true,
+            "succeeded" => self.phase == TaskPhase::Deliver.as_str(),
+            _ => false,
+        }
     }
 }
 
@@ -436,8 +448,9 @@ async fn insert_task(
 }
 
 /// Moves the job on once nothing of it is outstanding: enqueues the next singleton phase, skips
-/// a fan-out phase that planned no tasks, or marks the job succeeded. Runs under the job lock,
-/// so two final completions cannot both enqueue. Returns whether a task was enqueued.
+/// a fan-out phase that planned no tasks, or marks the job succeeded. An export succeeds when its
+/// assembly finishes, in the same transaction that enqueues its delivery. Runs under the job
+/// lock, so two final completions cannot both enqueue. Returns whether a task was enqueued.
 async fn advance(
     tx: &mut Transaction<'_, Postgres>,
     locked: &Locked,
@@ -456,21 +469,13 @@ async fn advance(
         return Ok(false);
     }
     let kind = JobKind::parse(&locked.kind).ok_or_else(|| corrupt(&locked.kind))?;
+    if finished == TaskPhase::Assemble || next_phase(kind, finished).is_none() {
+        succeed(tx, locked.job.id, finished == TaskPhase::Deliver, now).await?;
+    }
     let mut phase = finished;
     loop {
         match next_phase(kind, phase) {
-            None => {
-                sqlx::query!(
-                    "UPDATE dsr.jobs SET status = 'succeeded', finished_at = $2, updated_at = $2
-                     WHERE id = $1",
-                    locked.job.id,
-                    now,
-                )
-                .execute(&mut **tx)
-                .await
-                .map_err(backend)?;
-                return Ok(false);
-            }
+            None => return Ok(false),
             Some(next) if next.is_singleton() => {
                 let row = TaskRow {
                     id: TaskId::new().as_uuid(),
@@ -497,7 +502,30 @@ async fn advance(
     }
 }
 
-/// Fails a leased task for good, fails its job and cancels the job's queued tasks.
+/// Marks a job succeeded, once, and records its delivery when that is what finished.
+async fn succeed(
+    tx: &mut Transaction<'_, Postgres>,
+    job: Uuid,
+    delivered: bool,
+    now: OffsetDateTime,
+) -> Result<(), StoreError> {
+    sqlx::query!(
+        "UPDATE dsr.jobs
+         SET status = 'succeeded', finished_at = COALESCE(finished_at, $2), updated_at = $2,
+             delivered_at = CASE WHEN $3 THEN $2 ELSE delivered_at END
+         WHERE id = $1",
+        job,
+        now,
+        delivered,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
+/// Fails a leased task for good, fails its job and cancels the job's queued tasks. A delivery
+/// that fails leaves its job succeeded: the export exists and can be downloaded.
 async fn fail_final(
     tx: &mut Transaction<'_, Postgres>,
     task: Uuid,
@@ -716,12 +744,31 @@ pub struct JobSummary {
     pub subject: Option<SubjectRef>,
     /// The host's request id.
     pub external_ref: String,
-    /// The point in time the data is read as of.
+    /// When the job was requested. Not a snapshot time.
     pub as_of: OffsetDateTime,
     /// When the job was created.
     pub created_at: OffsetDateTime,
     /// When the job ended, if it has.
     pub finished_at: Option<OffsetDateTime>,
+    /// When the subject was told, for an export.
+    pub delivered_at: Option<OffsetDateTime>,
+}
+
+/// Serialises, until `tx` ends, everything that makes a job of `kind` active for `subject`.
+async fn lock_active(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: JobKind,
+    subject: &str,
+) -> Result<(), StoreError> {
+    let lock_key = format!("dsr.active:{}:{subject}", kind.as_str());
+    sqlx::query_scalar!(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS \"locked\"",
+        lock_key,
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
 }
 
 /// Outcome of [`PgJobStore::create_job_unless_active`].
@@ -745,6 +792,7 @@ struct SummaryRow {
     as_of: OffsetDateTime,
     created_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
+    delivered_at: Option<OffsetDateTime>,
 }
 
 impl SummaryRow {
@@ -767,6 +815,7 @@ impl SummaryRow {
             as_of: self.as_of,
             created_at: self.created_at,
             finished_at: self.finished_at,
+            delivered_at: self.delivered_at,
         })
     }
 }
@@ -792,14 +841,7 @@ impl PgJobStore {
             .as_str()
             .to_owned();
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        let lock_key = format!("dsr.active:{}:{subject}", job.kind.as_str());
-        sqlx::query_scalar!(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS \"locked\"",
-            lock_key,
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(backend)?;
+        lock_active(&mut tx, job.kind, &subject).await?;
         let active = sqlx::query_scalar!(
             "SELECT id FROM dsr.jobs
              WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
@@ -831,7 +873,7 @@ impl PgJobStore {
         sqlx::query_as!(
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
-                    as_of, created_at, finished_at
+                    as_of, created_at, finished_at, delivered_at
              FROM dsr.jobs
              WHERE subject_ref = $1 AND kind = $2
              ORDER BY created_at DESC, id DESC
@@ -856,7 +898,7 @@ impl PgJobStore {
         sqlx::query_as!(
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
-                    as_of, created_at, finished_at
+                    as_of, created_at, finished_at, delivered_at
              FROM dsr.jobs WHERE id = $1",
             job.as_uuid(),
         )
@@ -865,6 +907,33 @@ impl PgJobStore {
         .map_err(backend)?
         .map(SummaryRow::into_summary)
         .transpose()
+    }
+
+    /// The newest job of `kind` started for each of the host's requests, by its request id.
+    ///
+    /// # Errors
+    /// [`StoreError::Backend`] or [`StoreError::Corrupt`].
+    pub async fn latest_jobs_for_refs(
+        &self,
+        kind: JobKind,
+        external_refs: &[String],
+    ) -> Result<Vec<JobSummary>, StoreError> {
+        sqlx::query_as!(
+            SummaryRow,
+            "SELECT DISTINCT ON (external_ref)
+                    id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+                    as_of, created_at, finished_at, delivered_at
+             FROM dsr.jobs WHERE external_ref = ANY($1) AND kind = $2
+             ORDER BY external_ref, created_at DESC, id DESC",
+            external_refs,
+            kind.as_str(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(SummaryRow::into_summary)
+        .collect()
     }
 }
 
@@ -896,7 +965,7 @@ impl JobStore for PgJobStore {
             ClaimRow,
             r#"
 WITH pick AS (
-    SELECT c.id, c.job_id
+    SELECT c.id, c.job_id, c.phase
     FROM dsr.tasks c
     WHERE c.status = 'queued'
       AND c.available_at <= $3
@@ -904,7 +973,9 @@ WITH pick AS (
       AND c.cost <= $5
       AND EXISTS (
           SELECT 1 FROM dsr.jobs j
-          WHERE j.id = c.job_id AND j.status IN ('queued', 'running') AND j.in_flight < $6
+          WHERE j.id = c.job_id AND j.in_flight < $6
+            AND (j.status IN ('queued', 'running')
+                 OR (j.status = 'succeeded' AND c.phase = 'deliver'))
       )
     ORDER BY c.priority, c.deadline NULLS LAST, c.id
     LIMIT 1
@@ -916,7 +987,9 @@ bump AS (
         status = CASE WHEN j.status = 'queued' THEN 'running' ELSE j.status END,
         updated_at = $3
     FROM pick
-    WHERE j.id = pick.job_id AND j.status IN ('queued', 'running') AND j.in_flight < $6
+    WHERE j.id = pick.job_id AND j.in_flight < $6
+      AND (j.status IN ('queued', 'running')
+           OR (j.status = 'succeeded' AND pick.phase = 'deliver'))
     RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options
 )
 UPDATE dsr.tasks t
@@ -954,7 +1027,9 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             "UPDATE dsr.tasks t SET lease_expires_at = $3, updated_at = $4
              FROM dsr.jobs j
              WHERE t.id = $1 AND t.lease_id = $2 AND t.status = 'leased'
-               AND j.id = t.job_id AND j.status IN ('queued', 'running')",
+               AND j.id = t.job_id
+               AND (j.status IN ('queued', 'running')
+                    OR (j.status = 'succeeded' AND t.phase = 'deliver'))",
             task.as_uuid(),
             lease_id.as_uuid(),
             expires(now, lease)?,
@@ -969,7 +1044,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         // Lost the lease, or the job ended: decide under the locks.
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let outcome = match lock_task(&mut tx, task.as_uuid(), Wait::Block).await? {
-            Some(locked) if locked.owned_by(lease_id) && !locked.job_active() => {
+            Some(locked) if locked.owned_by(lease_id) && !locked.runnable() => {
                 cancel_leased(&mut tx, task.as_uuid(), &locked, now).await?;
                 Heartbeat::Cancelled
             }
@@ -1005,6 +1080,13 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         if !locked.owned_by(lease_id) {
             return Ok(Settle::LeaseLost);
         }
+        // A job cancelled while its volumes were written must not end up with artifacts: the
+        // worker is told the lease is gone, so it deletes them.
+        if !locked.runnable() && !done.artifacts.is_empty() {
+            cancel_leased(&mut tx, task.as_uuid(), &locked, now).await?;
+            tx.commit().await.map_err(backend)?;
+            return Ok(Settle::LeaseLost);
+        }
         let phase = TaskPhase::parse(&locked.phase).ok_or_else(|| corrupt(&locked.phase))?;
         let kind = JobKind::parse(&locked.kind).ok_or_else(|| corrupt(&locked.kind))?;
         // Singletons are enqueued by `advance`; a caller may only fan out into the next phase.
@@ -1019,6 +1101,13 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
                 bad.phase.as_str()
             )));
         }
+        if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
+            return Err(corrupt(format!(
+                "a {} task cannot record artifacts",
+                phase.as_str()
+            )));
+        }
+        artifacts::insert_artifacts(&mut tx, locked.job.id, &done.artifacts, now).await?;
         if let Some(part) = &done.part {
             sqlx::query!(
                 "INSERT INTO dsr.parts (task_id, job_id, blob_key, sha256, rows, bytes)
@@ -1049,7 +1138,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         .await
         .map_err(backend)?;
         let mut enqueued = 0i64;
-        if locked.job_active() {
+        if locked.runnable() {
             for next in &done.next {
                 if insert_new_task(&mut tx, next, &locked, now).await? {
                     enqueued += 1;
@@ -1068,7 +1157,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        if locked.job_active() && advance(&mut tx, &locked, phase, now).await? {
+        if locked.runnable() && advance(&mut tx, &locked, phase, now).await? {
             enqueued += 1;
         }
         if enqueued > 0 {
@@ -1093,7 +1182,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         if !locked.owned_by(lease_id) {
             return Ok(Settle::LeaseLost);
         }
-        if !locked.job_active() {
+        if !locked.runnable() {
             // Requeueing would strand the task: the claim never takes tasks of an ended job.
             cancel_leased(&mut tx, task.as_uuid(), &locked, now).await?;
         } else if kind == FailureKind::Permanent || locked.attempts >= locked.max_attempts {
@@ -1127,7 +1216,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         if !locked.owned_by(lease_id) {
             return Ok(Settle::LeaseLost);
         }
-        if locked.job_active() {
+        if locked.runnable() {
             requeue(&mut tx, task.as_uuid(), &locked, None, now, now).await?;
             sqlx::query!(
                 "UPDATE dsr.tasks SET attempts = GREATEST(attempts - 1, 0) WHERE id = $1",
@@ -1151,6 +1240,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
              WHERE id IN (
                  SELECT t.id FROM dsr.tasks t JOIN dsr.jobs j ON j.id = t.job_id
                  WHERE t.status = 'queued' AND j.status NOT IN ('queued', 'running')
+                   AND NOT (j.status = 'succeeded' AND t.phase = 'deliver')
                  FOR UPDATE OF t SKIP LOCKED
              )",
             now,
@@ -1243,23 +1333,33 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         .transpose()
     }
 
-    async fn parts(&self, job: JobId) -> Result<Vec<PartRecord>, StoreError> {
+    async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError> {
         let rows = sqlx::query!(
-            "SELECT blob_key, sha256, rows, bytes FROM dsr.parts WHERE job_id = $1 ORDER BY blob_key",
+            "SELECT t.section, t.seq, p.blob_key, p.sha256, p.rows, p.bytes
+             FROM dsr.parts p JOIN dsr.tasks t ON t.id = p.task_id
+             WHERE p.job_id = $1
+             ORDER BY t.section, t.seq",
             job.as_uuid(),
         )
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| PartRecord {
-                blob_key: r.blob_key,
-                sha256: r.sha256,
-                rows: to_u64(r.rows),
-                bytes: to_u64(r.bytes),
+        rows.into_iter()
+            .map(|r| {
+                Ok(JobPart {
+                    section: r
+                        .section
+                        .ok_or_else(|| corrupt("a part's task names no section"))?,
+                    seq: u32::try_from(r.seq).map_err(corrupt)?,
+                    record: PartRecord {
+                        blob_key: r.blob_key,
+                        sha256: r.sha256,
+                        rows: to_u64(r.rows),
+                        bytes: to_u64(r.bytes),
+                    },
+                })
             })
-            .collect())
+            .collect()
     }
 
     async fn blob_sweeps_due(
@@ -1302,7 +1402,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         sqlx::query!(
             "UPDATE dsr.jobs
              SET blob_sweeps = blob_sweeps + 1, blob_sweep_retry_at = NULL, updated_at = $3
-             WHERE id = $1 AND blob_sweeps = $2",
+             WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL",
             sweep.job.as_uuid(),
             i32::try_from(sweep.done).unwrap_or(i32::MAX),
             now,

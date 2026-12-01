@@ -2,6 +2,8 @@
 
 mod extract;
 pub mod metrics;
+mod sweeper;
 mod worker;
 
+pub use sweeper::{PurgeAudit, SweepError, SweepReport, Sweeper, SweeperConfig};
 pub use worker::{Finisher, RuntimeConfig, SystemClock, Worker, WorkerError};

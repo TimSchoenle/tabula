@@ -8,6 +8,8 @@ pub const TASK_DURATION: &str = "dsr_task_duration_seconds";
 pub const LEASE_LOST: &str = "dsr_lease_lost_total";
 /// Failed task attempts, labelled by `class`.
 pub const TASK_FAILURES: &str = "dsr_task_failures_total";
+/// Export artifacts purged, labelled by `reason`.
+pub const ARTIFACTS_PURGED: &str = "dsr_artifacts_purged_total";
 
 /// Registers descriptions for every series above. Call once after installing a recorder.
 pub fn describe() {
@@ -24,5 +26,9 @@ pub fn describe() {
     ::metrics::describe_counter!(
         TASK_FAILURES,
         "Data-subject-request task attempts that failed."
+    );
+    ::metrics::describe_counter!(
+        ARTIFACTS_PURGED,
+        "Export artifacts whose blob was deleted, by reason."
     );
 }

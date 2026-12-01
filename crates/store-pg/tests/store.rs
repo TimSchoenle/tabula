@@ -115,7 +115,15 @@ async fn job_with_tasks(
     };
     let next = fan_out(phase, costs, task_class);
     let settled = store
-        .complete(plan.id, plan.lease, Completion { part: None, next }, t0())
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                ..Completion::default()
+            },
+            t0(),
+        )
         .await
         .expect("complete plan");
     assert_eq!(settled, Settle::Applied);
@@ -746,7 +754,15 @@ async fn a_fan_out_slot_is_enqueued_once() {
     let mut next = fan_out(TaskPhase::Extract, &[1, 1], "extract.light");
     next.extend(fan_out(TaskPhase::Extract, &[1, 1], "extract.light"));
     store
-        .complete(plan.id, plan.lease, Completion { part: None, next }, t0())
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                ..Completion::default()
+            },
+            t0(),
+        )
         .await
         .expect("complete plan");
     assert_eq!(phase_count(&pool, id, "extract").await, 2);
@@ -769,8 +785,8 @@ async fn an_extract_cannot_enqueue_more_extracts() {
             task.id,
             task.lease,
             Completion {
-                part: None,
                 next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
+                ..Completion::default()
             },
             t0(),
         )
@@ -793,8 +809,8 @@ async fn complete_rejects_tasks_for_the_wrong_phase() {
             plan.id,
             plan.lease,
             Completion {
-                part: None,
                 next: fan_out(TaskPhase::Erase, &[1], "erase"),
+                ..Completion::default()
             },
             t0(),
         )

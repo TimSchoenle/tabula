@@ -1,0 +1,114 @@
+//! `manifest.json`: what an export holds, and the digests to check it against.
+
+use dsr_core::{ExportPolicy, JobId, Section, SectionRegistry};
+use serde::Serialize;
+use time::OffsetDateTime;
+
+/// Version of the manifest's shape. Raised on any change a reader could trip over.
+const SCHEMA_VERSION: u32 = 1;
+
+pub(crate) const MANIFEST_NAME: &str = "manifest.json";
+
+/// The same in every volume, so any one of them says what the others must hold.
+#[derive(Serialize)]
+pub(crate) struct Manifest<'a> {
+    schema_version: u32,
+    job_id: JobId,
+    #[serde(with = "time::serde::rfc3339")]
+    as_of: OffsetDateTime,
+    volumes: Vec<VolumeEntry<'a>>,
+    parts: Vec<PartEntry<'a>>,
+    sections: Vec<SectionEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct VolumeEntry<'a> {
+    number: u32,
+    file_name: String,
+    entries: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PartEntry<'a> {
+    section: &'a str,
+    path: &'a str,
+    volume: u32,
+    rows: u64,
+    bytes: u64,
+    sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct SectionEntry<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    policy: ExportPolicy,
+}
+
+/// A part with its place in the archive.
+#[derive(Clone, Copy)]
+pub(crate) struct Placed<'a> {
+    pub(crate) section: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) volume: u32,
+    pub(crate) rows: u64,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: &'a str,
+}
+
+/// Renders the manifest of an archive of `volumes` volumes.
+pub(crate) fn render(
+    job: JobId,
+    as_of: OffsetDateTime,
+    registry: &SectionRegistry,
+    volumes: u32,
+    file_name: impl Fn(u32) -> String,
+    parts: &[Placed<'_>],
+) -> serde_json::Result<Vec<u8>> {
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        job_id: job,
+        as_of,
+        volumes: volume_entries(volumes, file_name, parts),
+        parts: parts
+            .iter()
+            .map(|part| PartEntry {
+                section: part.section,
+                path: part.path,
+                volume: part.volume,
+                rows: part.rows,
+                bytes: part.bytes,
+                sha256: part.sha256,
+            })
+            .collect(),
+        sections: registry
+            .iter()
+            .map(|section: &std::sync::Arc<dyn Section>| SectionEntry {
+                name: section.name(),
+                policy: section.export_policy(),
+            })
+            .collect(),
+    };
+    serde_json::to_vec_pretty(&manifest)
+}
+
+/// One entry per volume, listing what it holds. `parts` is ordered by volume.
+fn volume_entries<'a>(
+    volumes: u32,
+    file_name: impl Fn(u32) -> String,
+    parts: &[Placed<'a>],
+) -> Vec<VolumeEntry<'a>> {
+    (1..=volumes)
+        .map(|number| {
+            let first = parts.partition_point(|p| p.volume < number);
+            let end = parts.partition_point(|p| p.volume <= number);
+            let mut entries = vec![MANIFEST_NAME, crate::readme::README_NAME];
+            entries.extend(parts[first..end].iter().map(|p| p.path));
+            VolumeEntry {
+                number,
+                file_name: file_name(number),
+                entries,
+            }
+        })
+        .collect()
+}

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use dsr_blob::FsBlobStore;
 use dsr_core::{
     BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, ErasePolicy, ExportPolicy, FailureKind,
-    Heartbeat, JobId, JobKind, JobRecord, JobStore, LeaseId, NewJob, PartRecord, Partition,
+    Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStore, LeaseId, NewJob, Partition,
     ReapReport, RowSink, Section, SectionError, SectionInfo, SectionRegistry, Settle, StoreError,
     SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
@@ -44,6 +44,8 @@ struct FakeStore {
     expires: Mutex<Option<Instant>>,
     /// How long a claim takes to answer.
     claim_delay: Duration,
+    /// What listing a job's parts fails with, if it fails.
+    parts_error: Option<String>,
     /// Blob sweeps the next listing returns.
     due: Mutex<Vec<BlobSweep>>,
     /// Blob sweeps the worker recorded.
@@ -61,6 +63,7 @@ impl FakeStore {
             beats: AtomicUsize::new(0),
             expires: Mutex::new(None),
             claim_delay: Duration::ZERO,
+            parts_error: None,
             due: Mutex::new(Vec::new()),
             swept: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
@@ -70,6 +73,12 @@ impl FakeStore {
     fn slow_claims(tasks: Vec<ClaimedTask>, claim_delay: Duration) -> Arc<Self> {
         let mut store = Arc::into_inner(Self::new(tasks, Beat::Extend)).expect("sole owner");
         store.claim_delay = claim_delay;
+        Arc::new(store)
+    }
+
+    fn failing_parts(tasks: Vec<ClaimedTask>, error: &str) -> Arc<Self> {
+        let mut store = Arc::into_inner(Self::new(tasks, Beat::Extend)).expect("sole owner");
+        store.parts_error = Some(error.to_owned());
         Arc::new(store)
     }
 
@@ -173,8 +182,11 @@ impl JobStore for FakeStore {
         Ok(None)
     }
 
-    async fn parts(&self, _job: JobId) -> Result<Vec<PartRecord>, StoreError> {
-        Ok(Vec::new())
+    async fn parts(&self, _job: JobId) -> Result<Vec<JobPart>, StoreError> {
+        match &self.parts_error {
+            Some(error) => Err(StoreError::Backend(error.clone())),
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn blob_sweeps_due(
@@ -222,14 +234,20 @@ enum Behaviour {
 
 struct TestSection {
     behaviour: Behaviour,
+    erase_policy: ErasePolicy,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
 
 impl TestSection {
     fn new(behaviour: Behaviour) -> Arc<Self> {
+        Self::erased_by(ErasePolicy::Explicit, behaviour)
+    }
+
+    fn erased_by(erase_policy: ErasePolicy, behaviour: Behaviour) -> Arc<Self> {
         Arc::new(Self {
             behaviour,
+            erase_policy,
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
@@ -255,7 +273,7 @@ impl Section for TestSection {
     }
 
     fn erase_policy(&self) -> ErasePolicy {
-        ErasePolicy::Explicit
+        self.erase_policy.clone()
     }
 
     async fn plan(
@@ -630,6 +648,65 @@ async fn assemble_without_a_finisher_fails_permanently() {
         ),
         "calls: {:?}",
         store.calls()
+    );
+}
+
+/// Pins the leaked diagnostics: a failed parts listing used to put the store's error text, with
+/// relation and column names in it, in the job error its owner reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assemble_does_not_put_store_detail_in_the_job_error() {
+    let task = ClaimedTask {
+        phase: TaskPhase::Assemble,
+        section: None,
+        partition: None,
+        ..extract_task(0)
+    };
+    let id = task.id;
+    let h = start(
+        FakeStore::failing_parts(vec![task], "column blob_key of dsr.parts is missing"),
+        TestSection::new(Behaviour::Rows(1)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("fail", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Transient,
+            "could not list the job's parts".to_owned()
+        )]
+    );
+}
+
+/// Pins the late failure: planning used to ignore `Cascade` sections, so a missing eraser surfaced
+/// in Verify, after the Erase tasks had already deleted data. A failed plan enqueues none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planning_an_erase_fails_when_a_cascade_section_has_no_eraser() {
+    let task = ClaimedTask {
+        kind: JobKind::Erase,
+        phase: TaskPhase::Plan,
+        section: None,
+        partition: None,
+        ..extract_task(0)
+    };
+    let id = task.id;
+    let h = start(
+        FakeStore::new(vec![task], Beat::Extend),
+        TestSection::erased_by(ErasePolicy::Cascade, Behaviour::Rows(1)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Permanent,
+            "section orders has no eraser registered".to_owned()
+        )]
     );
 }
 

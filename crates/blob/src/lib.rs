@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream};
+use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use futures::{StreamExt, stream};
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -22,6 +23,9 @@ const READ_CHUNK: usize = 64 * 1024;
 const TEMP_DIR: &str = ".tmp";
 /// Temporary files older than this are left by a crash and swept when a store opens.
 const STALE_TEMP: Duration = Duration::from_secs(3600);
+
+/// Keys buffered between the directory walk and the reader of a listing.
+const LIST_DEPTH: usize = 64;
 
 /// Blob store that keeps each key as a file under a fixed root directory.
 #[derive(Clone, Debug)]
@@ -59,6 +63,16 @@ impl FsBlobStore {
         }
         store.sweep_temp(STALE_TEMP)?;
         Ok(store)
+    }
+
+    /// Opens the store under an existing `root` without writing to it, for a read-only mount.
+    ///
+    /// # Errors
+    /// Returns the I/O error when the directory does not exist or cannot be resolved.
+    pub fn open_read_only(root: impl AsRef<Path>) -> io::Result<Self> {
+        Ok(Self {
+            root: fs::canonicalize(root)?,
+        })
     }
 
     /// Deletes temporary files older than `max_age` and returns how many were removed. They hold
@@ -279,6 +293,25 @@ impl BlobStore for FsBlobStore {
         }
     }
 
+    async fn list_before(
+        &self,
+        prefix: &BlobKey,
+        cutoff: OffsetDateTime,
+    ) -> Result<KeyStream, BlobError> {
+        let base = self.path_for(prefix).await?;
+        let root = self.root.clone();
+        let cutoff = SystemTime::from(cutoff);
+        let (tx, rx) = tokio::sync::mpsc::channel(LIST_DEPTH);
+        tokio::task::spawn_blocking(move || {
+            let mut emit = |item| tx.blocking_send(item).is_ok();
+            list_tree(&root, &base, cutoff, &mut emit);
+        });
+        let keys: KeyStream = Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        Ok(keys)
+    }
+
     async fn delete_prefix(&self, prefix: &BlobKey) -> Result<u64, BlobError> {
         // A key prefix is a whole path, so its blobs are the file at that path or everything in
         // the directory there; nothing outside that subtree is visited.
@@ -288,6 +321,66 @@ impl BlobStore for FsBlobStore {
             .map_err(io::Error::other)??;
         Ok(removed)
     }
+}
+
+/// Emits the key of every file below `path` last written before `cutoff`, without following
+/// symlinks. Returns `false` once the receiver has gone.
+fn list_tree(
+    root: &Path,
+    path: &Path,
+    cutoff: SystemTime,
+    emit: &mut dyn FnMut(io::Result<BlobKey>) -> bool,
+) -> bool {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return true;
+        }
+        Err(err) => return emit(Err(err)),
+    };
+    for entry in entries {
+        let seen = entry.and_then(|entry| Ok((entry.path(), entry.metadata()?)));
+        let (path, meta) = match seen {
+            Ok(seen) => seen,
+            // Deleted while the directory was being read.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if emit(Err(err)) {
+                    continue;
+                }
+                return false;
+            }
+        };
+        // `DirEntry::metadata` does not follow links, so a link is neither a directory nor a file.
+        let more = if meta.is_dir() {
+            list_tree(root, &path, cutoff, emit)
+        } else if meta.is_file() && meta.modified().is_ok_and(|at| at < cutoff) {
+            // A file whose name is not a key was not written by this store.
+            key_of(root, &path).is_none_or(|key| emit(Ok(key)))
+        } else {
+            true
+        };
+        if !more {
+            return false;
+        }
+    }
+    true
+}
+
+/// The key `path` is stored under.
+fn key_of(root: &Path, path: &Path) -> Option<BlobKey> {
+    let segments: Option<Vec<&str>> = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect();
+    BlobKey::new(segments?.join("/")).ok()
 }
 
 /// Creates `dir` and any missing parents, readable by the owner only where the platform allows.
@@ -475,6 +568,42 @@ mod tests {
 
     fn temp_files(root: &Path) -> usize {
         fs::read_dir(root.join(TEMP_DIR)).expect("temp dir").count()
+    }
+
+    #[tokio::test]
+    async fn listing_returns_only_old_blobs_under_the_prefix() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        for name in ["jobs/a/x", "jobs/a/b/y", "other/z"] {
+            store
+                .put_stream(&key(name), body(vec![b"1"]))
+                .await
+                .expect("put");
+        }
+        let list = async |cutoff| {
+            let keys = store.list_before(&key("jobs"), cutoff).await.expect("list");
+            let mut keys: Vec<BlobKey> = keys.map(|k| k.expect("key")).collect().await;
+            keys.sort();
+            keys
+        };
+        let now = OffsetDateTime::now_utc();
+        let hour = time::Duration::hours(1);
+        assert_eq!(list(now - hour).await, Vec::new());
+        assert_eq!(
+            list(now + hour).await,
+            vec![key("jobs/a/b/y"), key("jobs/a/x")]
+        );
+        let missing = store.list_before(&key("none"), now).await.expect("list");
+        assert_eq!(missing.count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_store_reads_without_creating_anything() {
+        let scratch = Scratch::new();
+        assert!(FsBlobStore::open_read_only(scratch.0.join("missing")).is_err());
+        let store = FsBlobStore::open_read_only(&scratch.0).expect("store");
+        assert_eq!(store.head(&key("jobs/a")).await.expect("head"), None);
+        assert_eq!(fs::read_dir(&scratch.0).expect("root").count(), 0);
     }
 
     #[test]

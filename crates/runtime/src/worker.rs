@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dsr_core::{
-    BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy, FailureKind, Heartbeat,
-    JobKind, JobStore, LeaseId, NewTask, PartRecord, ProfileError, Section, SectionEraser,
-    SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, SubjectRef, TaskClass,
-    TaskId, TaskPhase, WorkerId, WorkerProfile,
+    BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy, FailureKind,
+    Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask, ProfileError, Section,
+    SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, SubjectRef,
+    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -35,16 +35,19 @@ impl Clock for SystemClock {
 /// Host hooks for the single-task phases whose output format is the host's business.
 #[async_trait]
 pub trait Finisher: Send + Sync {
-    /// Builds the deliverable from the job's extracted parts. The parts are working files under
-    /// `jobs/<job>/sections/`, swept after the job ends, so the deliverable must live elsewhere.
+    /// Builds the deliverable from the job's extracted parts and returns its volumes to record.
+    /// Every blob it writes must be under [`artifact_prefix`] of the claim: the runtime deletes
+    /// that prefix when the claim is lost or fails. The parts are deleted once the volumes are
+    /// recorded.
     async fn assemble(
         &self,
         task: &ClaimedTask,
-        parts: &[PartRecord],
+        parts: &[JobPart],
         blobs: &dyn BlobStore,
-    ) -> Result<(), SectionError>;
+    ) -> Result<Vec<NewArtifact>, SectionError>;
 
-    /// Hands the deliverable to the subject.
+    /// Tells the subject the deliverable is ready. Runs after the job has succeeded; a failure
+    /// is retried, and one that persists does not take the deliverable away.
     async fn deliver(&self, task: &ClaimedTask) -> Result<(), SectionError>;
 }
 
@@ -58,9 +61,9 @@ impl Finisher for MissingFinisher {
     async fn assemble(
         &self,
         _task: &ClaimedTask,
-        _parts: &[PartRecord],
+        _parts: &[JobPart],
         _blobs: &dyn BlobStore,
-    ) -> Result<(), SectionError> {
+    ) -> Result<Vec<NewArtifact>, SectionError> {
         Err(SectionError::permanent(
             "no finisher is configured to assemble",
         ))
@@ -505,9 +508,10 @@ impl Inner {
         };
         beat.abort();
 
-        // Work that finished or may still be writing keeps its blob; any other extract attempt
-        // wrote under its own claim's key, which nothing will record.
+        // Work that finished or may still be writing keeps its blobs; any other attempt wrote
+        // under its own claim's key, which nothing will record.
         let may_keep_blob = matches!(outcome, Outcome::Done(_) | Outcome::Unsettled);
+        let finished = matches!(outcome, Outcome::Done(_));
         let now = self.clock.now();
         let store = self.store.as_ref();
         let settled = match outcome {
@@ -545,27 +549,53 @@ impl Inner {
         if lost {
             ::metrics::counter!(LEASE_LOST).increment(1);
         }
-        if task.phase == TaskPhase::Extract && (lost || !may_keep_blob) {
-            self.discard_part(&task).await;
-        }
+        let recorded = finished && settled == Some(Settle::Applied);
+        self.clean_up(&task, may_keep_blob && !lost, recorded).await;
         ::metrics::histogram!(TASK_DURATION, "class" => class, "section" => section)
             .record(started.elapsed().as_secs_f64());
     }
 
-    /// Deletes the blob this claim wrote, best effort; the job's blob sweeps remove anything left.
-    async fn discard_part(&self, task: &ClaimedTask) {
-        let Some(section) = task.section.as_deref() else {
-            return;
+    /// Deletes what a settled task leaves behind: its own output unless that may be `kept`, and
+    /// the parts an assembly consumed once its volumes are `recorded`.
+    async fn clean_up(&self, task: &ClaimedTask, kept: bool, recorded: bool) {
+        if !kept {
+            self.discard_output(task).await;
+        } else if recorded && task.phase == TaskPhase::Assemble {
+            self.discard_parts(task).await;
+        }
+    }
+
+    /// Deletes the blobs this claim wrote, best effort; the sweeps remove anything left.
+    async fn discard_output(&self, task: &ClaimedTask) {
+        let prefix = match task.phase {
+            TaskPhase::Extract => task
+                .section
+                .as_deref()
+                .and_then(|section| part_key(task.job_id, section, task.seq, task.lease).ok()),
+            TaskPhase::Assemble => artifact_prefix(task.job_id, task.lease).ok(),
+            _ => None,
         };
-        let Ok(key) = part_key(task.job_id, section, task.seq, task.lease) else {
-            return;
-        };
-        match tokio::time::timeout(self.config.settle_timeout, self.blobs.delete(&key)).await {
-            Ok(Ok(())) => {}
+        if let Some(prefix) = prefix {
+            self.discard(task, &prefix).await;
+        }
+    }
+
+    /// Deletes the parts an assembly has consumed, best effort; the job's blob sweeps remove
+    /// anything left.
+    async fn discard_parts(&self, task: &ClaimedTask) {
+        if let Ok(prefix) = sections_prefix(task.job_id) {
+            self.discard(task, &prefix).await;
+        }
+    }
+
+    async fn discard(&self, task: &ClaimedTask, prefix: &BlobKey) {
+        let delete = self.blobs.delete_prefix(prefix);
+        match tokio::time::timeout(self.config.settle_timeout, delete).await {
+            Ok(Ok(_)) => {}
             Ok(Err(err)) => {
-                tracing::warn!(task = %task.id, error = %err, "dsr could not discard a part");
+                tracing::warn!(task = %task.id, error = %err, "dsr could not discard blobs");
             }
-            Err(_) => tracing::warn!(task = %task.id, "dsr part discard timed out"),
+            Err(_) => tracing::warn!(task = %task.id, "dsr blob discard timed out"),
         }
     }
 
@@ -647,7 +677,7 @@ impl Inner {
                 .await?;
                 Ok(Completion {
                     part: Some(part),
-                    next: Vec::new(),
+                    ..Completion::default()
                 })
             }
             TaskPhase::Erase => {
@@ -684,10 +714,14 @@ impl Inner {
                     tracing::warn!(job = %task.job_id, error = %err, "dsr could not list parts");
                     SectionError::transient("could not list the job's parts")
                 })?;
-                self.finisher
+                let artifacts = self
+                    .finisher
                     .assemble(task, &parts, self.blobs.as_ref())
                     .await?;
-                Ok(Completion::default())
+                Ok(Completion {
+                    artifacts,
+                    ..Completion::default()
+                })
             }
             TaskPhase::Deliver => {
                 self.finisher.deliver(task).await?;
@@ -745,7 +779,10 @@ impl Inner {
                 });
             }
         }
-        Ok(Completion { part: None, next })
+        Ok(Completion {
+            next,
+            ..Completion::default()
+        })
     }
 
     /// The eraser for a section. A section that must be erased but has none registered is a

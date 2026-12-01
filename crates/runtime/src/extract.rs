@@ -191,7 +191,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use std::time::Duration;
 
-    use dsr_core::{BlobError, BlobMeta, ErasePolicy, ExportPolicy, SectionInfo};
+    use dsr_core::{BlobError, BlobMeta, ErasePolicy, ExportPolicy, KeyStream, SectionInfo};
     use time::OffsetDateTime;
 
     use super::*;
@@ -214,6 +214,13 @@ mod tests {
         }
         async fn delete(&self, _: &BlobKey) -> Result<(), BlobError> {
             Ok(())
+        }
+        async fn list_before(
+            &self,
+            _: &BlobKey,
+            _: OffsetDateTime,
+        ) -> Result<KeyStream, BlobError> {
+            Ok(Box::pin(stream::empty()))
         }
         async fn delete_prefix(&self, _: &BlobKey) -> Result<u64, BlobError> {
             Ok(0)

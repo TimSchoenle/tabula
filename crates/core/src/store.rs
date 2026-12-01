@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
+use crate::artifact::NewArtifact;
 use crate::id::{JobId, LeaseId, SubjectRef, TaskId, WorkerId};
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
 use crate::profile::WorkerProfile;
@@ -38,7 +39,7 @@ pub struct NewJob {
     pub priority: i32,
     /// Latest acceptable completion time, if any.
     pub deadline: Option<OffsetDateTime>,
-    /// The point in time the data is read as of.
+    /// When the job was requested, passed to `Section::plan`. Not a snapshot time.
     pub as_of: OffsetDateTime,
     /// Host-defined options, opaque to the engine.
     pub options: serde_json::Value,
@@ -78,6 +79,17 @@ pub struct PartRecord {
     pub bytes: u64,
 }
 
+/// A recorded part and its place in the job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobPart {
+    /// The section it holds rows of.
+    pub section: String,
+    /// Position within the section, from 0.
+    pub seq: u32,
+    /// The blob.
+    pub record: PartRecord,
+}
+
 /// What a worker reports when its task succeeds.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Completion {
@@ -85,6 +97,8 @@ pub struct Completion {
     pub part: Option<PartRecord>,
     /// Tasks for the next phase, created by the runtime (for example one extract per partition).
     pub next: Vec<NewTask>,
+    /// The volumes an assemble task wrote.
+    pub artifacts: Vec<NewArtifact>,
 }
 
 /// A task handed to a worker, with the job context it needs.
@@ -226,8 +240,10 @@ pub trait JobStore: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<Heartbeat, StoreError>;
 
-    /// Marks a task done, records its part, and enqueues the next phase when this one has
-    /// finished. A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
+    /// Marks a task done, records its part and artifacts, and enqueues the next phase when this
+    /// one has finished. Completing an export's `Assemble` ends the job: its artifacts, the
+    /// `Succeeded` status and the `Deliver` task commit together, and the delivery that follows
+    /// cannot change the status any more. A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
     ///
     /// # Errors
     /// [`StoreError::Corrupt`] when `done.next` holds a task for the wrong phase.
@@ -276,8 +292,8 @@ pub trait JobStore: Send + Sync {
     /// Reads a job, or `None` if it does not exist.
     async fn job(&self, job: JobId) -> Result<Option<JobRecord>, StoreError>;
 
-    /// Lists the parts a job's extract tasks recorded, ordered by blob key.
-    async fn parts(&self, job: JobId) -> Result<Vec<PartRecord>, StoreError>;
+    /// Lists the parts a job's extract tasks recorded, ordered by section and position.
+    async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError>;
 
     /// Lists up to `limit` ended jobs due for a blob sweep: sweep `n` (from 1 to
     /// [`BLOB_SWEEPS`]) is due `n * delay` after the job finished. A job deferred by

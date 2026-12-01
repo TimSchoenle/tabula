@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Error returned for a blob key the store will not accept.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -120,6 +121,9 @@ pub enum BlobError {
 /// Byte chunks fed to [`BlobStore::put_stream`] and produced by [`BlobStore::get_stream`].
 pub type ByteStream = Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>;
 
+/// Keys produced by [`BlobStore::list_before`].
+pub type KeyStream = Pin<Box<dyn Stream<Item = std::io::Result<BlobKey>> + Send>>;
+
 /// Metadata of a stored blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -162,6 +166,13 @@ pub trait BlobStore: Send + Sync {
 
     /// Deletes the blob under `key`. Deleting a missing blob succeeds.
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
+
+    /// Lists the blobs under `prefix` last written before `cutoff`, in no particular order.
+    async fn list_before(
+        &self,
+        prefix: &BlobKey,
+        cutoff: OffsetDateTime,
+    ) -> Result<KeyStream, BlobError>;
 
     /// Deletes every blob whose key starts with `prefix` and returns how many were removed.
     /// The prefix is a key path: `jobs/abc` matches `jobs/abc/x` but not `jobs/abcd`.

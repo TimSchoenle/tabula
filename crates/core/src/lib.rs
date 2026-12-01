@@ -3,9 +3,11 @@
 //! Holds no I/O and no knowledge of any host application; stores and hosts implement the traits
 //! defined here.
 
+pub mod artifact;
 pub mod blob;
 pub mod clock;
 pub mod id;
+pub mod keys;
 pub mod model;
 pub mod profile;
 pub mod registry;
@@ -13,9 +15,13 @@ pub mod section;
 pub mod state;
 pub mod store;
 
-pub use blob::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey};
+pub use artifact::{
+    ArtifactStore, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, artifact_prefix,
+};
+pub use blob::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream};
 pub use clock::Clock;
-pub use id::{JobId, LeaseId, SectionName, SubjectRef, TaskId, WorkerId};
+pub use id::{ArtifactId, JobId, LeaseId, SectionName, SubjectRef, TaskId, WorkerId};
+pub use keys::{KeyError, KeyProvider, WrappedKey};
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
 pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};
@@ -25,6 +31,6 @@ pub use section::{
 };
 pub use state::{TransitionError, job_transition, next_phase, task_transition};
 pub use store::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobRecord, JobStore,
-    NewJob, NewTask, PartRecord, ReapReport, Settle, StoreError,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobPart, JobRecord,
+    JobStore, NewJob, NewTask, PartRecord, ReapReport, Settle, StoreError,
 };
