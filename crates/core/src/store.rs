@@ -1,5 +1,6 @@
 //! The job store contract: the queue, the leases, and the job lifecycle.
 
+use std::any::Any;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,6 +23,10 @@ pub enum StoreError {
     /// The backing database failed.
     #[error("store backend failed: {0}")]
     Backend(String),
+    /// The job may not be cancelled: an erasure has frozen its subject's account, and a cancel
+    /// would leave it frozen with nothing to finish it.
+    #[error("job {0} cannot be cancelled")]
+    NotCancellable(JobId),
 }
 
 /// A job to create. Its `Plan` task is enqueued in the same transaction.
@@ -64,6 +69,9 @@ pub struct NewTask {
     pub partition: Option<Partition>,
     /// Position of the partition within its section; numbers the extract's part.
     pub seq: u32,
+    /// Erase level, from 0. A task above 0 is held until every task of the levels below it is
+    /// done; extract tasks use 0.
+    pub level: u32,
 }
 
 /// A blob an extract task produced.
@@ -202,6 +210,18 @@ pub struct JobRecord {
     pub tasks_done: u64,
 }
 
+/// An open store transaction, handed to the host while an erasure is finalised.
+///
+/// The host's own writes commit with the store's. It reaches the backend's transaction through
+/// [`StoreTx::as_any`]; the store documents the concrete type.
+pub trait StoreTx: Send {
+    /// The backend's transaction, for a host that writes its own tables in it.
+    fn as_any(&mut self) -> &mut dyn Any;
+
+    /// The transaction by value, for the store that commits it.
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
 /// Durable queue of tasks and jobs.
 ///
 /// Every call takes `now`, and lease expiry compares it with the stored deadline. Callers must
@@ -286,8 +306,55 @@ pub trait JobStore: Send + Sync {
     /// Cancelling a job that already ended changes nothing.
     ///
     /// # Errors
-    /// [`StoreError::JobNotFound`] when no job has that id.
+    /// [`StoreError::JobNotFound`] when no job has that id; [`StoreError::NotCancellable`] for
+    /// an erasure, which is created in the transaction that freezes its subject and so is
+    /// never cancellable.
     async fn cancel_job(&self, job: JobId, now: OffsetDateTime) -> Result<(), StoreError>;
+
+    /// Cancels `subject`'s export jobs that have not ended and makes the artifacts of every one
+    /// of them unreadable (`purged_at` set, keys dropped). Returns every export job of the
+    /// subject, ended or not, so the caller can delete their blobs.
+    async fn end_subject_exports(
+        &self,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<JobId>, StoreError>;
+
+    /// Opens a transaction for finalising an erasure.
+    async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError>;
+
+    /// Clears the subject reference of every job of `subject`, inside `tx`. Returns the jobs
+    /// changed.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when `tx` is not this store's transaction.
+    async fn forget_subject(
+        &self,
+        tx: &mut dyn StoreTx,
+        subject: &SubjectRef,
+    ) -> Result<u64, StoreError>;
+
+    /// Marks a `Finalize` task done and its job succeeded, inside `tx`. A stale lease token
+    /// yields [`Settle::LeaseLost`] and writes nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when `tx` is not this store's transaction or the task is not a
+    /// `Finalize` task.
+    async fn complete_finalize(
+        &self,
+        tx: &mut dyn StoreTx,
+        task: TaskId,
+        lease_id: LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<Settle, StoreError>;
+
+    /// Commits a transaction from [`JobStore::begin`]. Refused, and rolled back, unless
+    /// [`JobStore::complete_finalize`] applied in it: the host's writes must not commit without
+    /// the job's success, or the reverse.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when no finalize was applied in `tx`.
+    async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError>;
 
     /// Reads a job, or `None` if it does not exist.
     async fn job(&self, job: JobId) -> Result<Option<JobRecord>, StoreError>;

@@ -54,7 +54,7 @@ pub fn task_transition(
 /// The phase that follows `phase` in a job of `kind`, or `None` at the end of the pipeline.
 ///
 /// An export runs `Plan -> Extract -> Assemble -> Deliver`; an erasure runs
-/// `Plan -> Erase -> Verify`.
+/// `Plan -> Erase -> Verify -> Finalize`.
 #[must_use]
 pub const fn next_phase(kind: JobKind, phase: TaskPhase) -> Option<TaskPhase> {
     match (kind, phase) {
@@ -63,6 +63,7 @@ pub const fn next_phase(kind: JobKind, phase: TaskPhase) -> Option<TaskPhase> {
         (JobKind::Export, TaskPhase::Assemble) => Some(TaskPhase::Deliver),
         (JobKind::Erase, TaskPhase::Plan) => Some(TaskPhase::Erase),
         (JobKind::Erase, TaskPhase::Erase) => Some(TaskPhase::Verify),
+        (JobKind::Erase, TaskPhase::Verify) => Some(TaskPhase::Finalize),
         _ => None,
     }
 }
@@ -202,7 +203,11 @@ mod tests {
             next_phase(JobKind::Erase, TaskPhase::Erase),
             Some(TaskPhase::Verify)
         );
-        assert_eq!(next_phase(JobKind::Erase, TaskPhase::Verify), None);
+        assert_eq!(
+            next_phase(JobKind::Erase, TaskPhase::Verify),
+            Some(TaskPhase::Finalize)
+        );
+        assert_eq!(next_phase(JobKind::Erase, TaskPhase::Finalize), None);
     }
 
     #[test]

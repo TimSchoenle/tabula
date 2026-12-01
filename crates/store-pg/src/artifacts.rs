@@ -377,7 +377,7 @@ impl PgJobStore {
         // cancel below then sees.
         let withdrawn = sqlx::query!(
             "UPDATE dsr.jobs SET status = 'cancelled', error = NULL, updated_at = $3
-             WHERE id = $1 AND status = 'failed' AND error = $2",
+             WHERE id = $1 AND kind = 'export' AND status = 'failed' AND error = $2",
             job.as_uuid(),
             resumable,
             now,

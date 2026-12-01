@@ -6,4 +6,4 @@ mod sweeper;
 mod worker;
 
 pub use sweeper::{PurgeAudit, SweepError, SweepReport, Sweeper, SweeperConfig};
-pub use worker::{Finisher, RuntimeConfig, SystemClock, Worker, WorkerError};
+pub use worker::{Finalizer, Finisher, RuntimeConfig, SystemClock, Worker, WorkerError};

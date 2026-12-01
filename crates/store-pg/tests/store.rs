@@ -82,6 +82,7 @@ fn fan_out(phase: TaskPhase, costs: &[u64], task_class: &str) -> Vec<NewTask> {
                 cost: *cost,
             }),
             seq: u32::try_from(i).expect("small index"),
+            level: 0,
         })
         .collect()
 }
@@ -709,7 +710,7 @@ async fn an_empty_plan_skips_straight_to_assemble() {
 }
 
 #[tokio::test]
-async fn an_erase_job_runs_plan_erase_verify_to_success() {
+async fn an_erase_job_runs_plan_erase_verify_finalize_to_success() {
     let pool = support::fresh_pool().await;
     let store = store(pool.clone(), 8);
     let job = job_with_tasks(&store, JobKind::Erase, 3, &[1, 1], "erase").await;
@@ -737,8 +738,322 @@ async fn an_erase_job_runs_plan_erase_verify_to_success() {
         .await
         .expect("complete");
     let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(
+        record.status,
+        JobStatus::Running,
+        "verify is not the last phase"
+    );
+    let finalize = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("finalize");
+    assert_eq!(finalize.phase, TaskPhase::Finalize);
+    let mut tx = store.begin().await.expect("begin");
+    let settled = store
+        .complete_finalize(tx.as_mut(), finalize.id, finalize.lease, t0())
+        .await
+        .expect("finalize");
+    assert_eq!(settled, Settle::Applied);
+    store.commit(tx).await.expect("commit");
+    let record = store.job(job).await.expect("read").expect("job");
     assert_eq!(record.status, JobStatus::Succeeded);
     assert_counters(&pool, job).await;
+}
+
+fn leveled(levels: &[u32]) -> Vec<NewTask> {
+    levels
+        .iter()
+        .enumerate()
+        .map(|(i, level)| NewTask {
+            id: TaskId::new(),
+            phase: TaskPhase::Erase,
+            class: class("erase"),
+            section: Some(format!("s{i}")),
+            partition: Some(Partition {
+                bounds: serde_json::json!({}),
+                cost: 1,
+            }),
+            seq: 0,
+            level: *level,
+        })
+        .collect()
+}
+
+async fn erase_job_with_levels(store: &PgJobStore, levels: &[u32]) -> JobId {
+    let job = new_job(JobKind::Erase, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(store, id).await;
+    let next = leveled(levels);
+    store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete plan");
+    id
+}
+
+/// Claims every erase task that is available now, by section.
+async fn claim_all_erases(store: &PgJobStore) -> Vec<ClaimedTask> {
+    let eraser = profile(&["erase"], 100);
+    let mut claimed = Vec::new();
+    while let Some(task) = store
+        .claim(&worker("e"), &eraser, t0())
+        .await
+        .expect("claim")
+    {
+        claimed.push(task);
+    }
+    claimed.sort_by(|a, b| a.section.cmp(&b.section));
+    claimed
+}
+
+/// Pins the erase order: a section must not be erased while a section it is ordered after still
+/// has work, and a level with no tasks must not stall the ones above it.
+#[tokio::test]
+async fn erase_levels_are_released_one_at_a_time_in_order() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    // s0, s1 at level 0; s2 at level 1; s3 at level 3 (level 2 is empty).
+    let job = erase_job_with_levels(&store, &[0, 0, 1, 3]).await;
+    let sections = |tasks: &[ClaimedTask]| -> Vec<String> {
+        tasks.iter().filter_map(|t| t.section.clone()).collect()
+    };
+
+    let first = claim_all_erases(&store).await;
+    assert_eq!(sections(&first), ["s0", "s1"]);
+    store
+        .complete(first[0].id, first[0].lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    assert!(
+        claim_all_erases(&store).await.is_empty(),
+        "level 1 started while level 0 still had a task"
+    );
+    store
+        .complete(first[1].id, first[1].lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+
+    let second = claim_all_erases(&store).await;
+    assert_eq!(sections(&second), ["s2"]);
+    store
+        .complete(second[0].id, second[0].lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+
+    let third = claim_all_erases(&store).await;
+    assert_eq!(sections(&third), ["s3"]);
+    assert_eq!(phase_count(&pool, job, "verify").await, 0);
+    store
+        .complete(third[0].id, third[0].lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    assert_eq!(phase_count(&pool, job, "verify").await, 1);
+    assert_counters(&pool, job).await;
+}
+
+/// A plan whose lowest level is above 0 must still release it, or the job waits forever.
+#[tokio::test]
+async fn a_plan_without_level_zero_releases_its_lowest_level() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    erase_job_with_levels(&store, &[2, 5]).await;
+    let first = claim_all_erases(&store).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].section.as_deref(), Some("s0"));
+}
+
+/// Pins the cancel after a freeze: an erasure is created in the transaction that freezes its
+/// subject, so a cancel would leave the account frozen and nothing left to finish it.
+#[tokio::test]
+async fn an_erasure_cannot_be_cancelled() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = erase_job_with_levels(&store, &[0]).await;
+    let refused = store.cancel_job(job, t0()).await;
+    assert_eq!(refused, Err(StoreError::NotCancellable(job)));
+    let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Running);
+    assert_eq!(
+        claim_all_erases(&store).await.len(),
+        1,
+        "its tasks still run"
+    );
+}
+
+async fn subject_refs(pool: &PgPool) -> Vec<Option<String>> {
+    sqlx::query_scalar!("SELECT subject_ref FROM dsr.jobs ORDER BY created_at, id")
+        .fetch_all(pool)
+        .await
+        .expect("read")
+}
+
+/// The finalize transaction is all or nothing: without the task's completion it does not
+/// commit, and dropped it leaves every job of the subject as it was.
+#[tokio::test]
+async fn a_finalize_transaction_commits_only_with_its_task_completed() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = erase_job_with_levels(&store, &[]).await;
+    store
+        .create_job(new_job(JobKind::Export, 3), t0() + Duration::from_secs(1))
+        .await
+        .expect("export");
+    let mut other = new_job(JobKind::Export, 3);
+    other.subject = Some(SubjectRef::new("subject-2").expect("valid subject"));
+    store
+        .create_job(other, t0() + Duration::from_secs(2))
+        .await
+        .expect("other export");
+    let subject = SubjectRef::new("subject-1").expect("valid subject");
+
+    let mut tx = store.begin().await.expect("begin");
+    assert_eq!(
+        store
+            .forget_subject(tx.as_mut(), &subject)
+            .await
+            .expect("forget"),
+        2
+    );
+    assert!(
+        store.commit(tx).await.is_err(),
+        "committed with no finalize"
+    );
+    assert_eq!(
+        subject_refs(&pool).await,
+        [
+            Some("subject-1".to_owned()),
+            Some("subject-1".to_owned()),
+            Some("subject-2".to_owned())
+        ],
+        "a refused commit kept its writes"
+    );
+
+    let verify = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("verify");
+    store
+        .complete(verify.id, verify.lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    let finalize = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("finalize");
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .forget_subject(tx.as_mut(), &subject)
+        .await
+        .expect("forget");
+    store
+        .complete_finalize(tx.as_mut(), finalize.id, finalize.lease, t0())
+        .await
+        .expect("finalize");
+    drop(tx);
+    let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(
+        record.status,
+        JobStatus::Running,
+        "a dropped transaction applied"
+    );
+
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .forget_subject(tx.as_mut(), &subject)
+        .await
+        .expect("forget");
+    store
+        .complete_finalize(tx.as_mut(), finalize.id, finalize.lease, t0())
+        .await
+        .expect("finalize");
+    store.commit(tx).await.expect("commit");
+    let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Succeeded);
+    assert_eq!(
+        subject_refs(&pool).await,
+        [None, None, Some("subject-2".to_owned())],
+        "only the erased subject is forgotten"
+    );
+    assert_counters(&pool, job).await;
+}
+
+/// A failed erasure stays failed until an operator retries it; the retry runs its failed work
+/// again with fresh attempts.
+#[tokio::test]
+async fn a_failed_job_runs_again_when_retried() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = erase_job_with_levels(&store, &[0, 1]).await;
+    assert!(
+        !store.retry_job(job, t0()).await.expect("retry"),
+        "retried a running job"
+    );
+    let task = claim_all_erases(&store).await.remove(0);
+    store
+        .fail(task.id, task.lease, FailureKind::Permanent, "boom", t0())
+        .await
+        .expect("fail");
+    assert_eq!(
+        store.job(job).await.expect("read").expect("job").status,
+        JobStatus::Failed
+    );
+
+    assert!(store.retry_job(job, t0()).await.expect("retry"));
+    let record = store.job(job).await.expect("read").expect("job");
+    assert_eq!(record.status, JobStatus::Queued);
+    assert_eq!(record.error, None);
+    let again = claim_all_erases(&store).await;
+    assert_eq!(again.len(), 1, "only the lowest level runs first");
+    assert_eq!(again[0].section.as_deref(), Some("s0"));
+    assert_eq!(again[0].attempts, 1);
+    let progress = store.task_progress(job).await.expect("progress");
+    assert!(
+        progress
+            .iter()
+            .any(|t| t.section.as_deref() == Some("s1") && t.held)
+    );
+}
+
+/// Erasure ends the subject's exports first, and reports each so their blobs can be deleted.
+#[tokio::test]
+async fn ending_a_subjects_exports_cancels_the_running_ones() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let running = new_job(JobKind::Export, 3);
+    let running_id = running.id;
+    store.create_job(running, t0()).await.expect("create");
+    let mut other = new_job(JobKind::Export, 3);
+    other.subject = Some(SubjectRef::new("subject-2").expect("valid subject"));
+    let other_id = other.id;
+    store.create_job(other, t0()).await.expect("create");
+
+    let subject = SubjectRef::new("subject-1").expect("valid subject");
+    let ended = store
+        .end_subject_exports(&subject, t0())
+        .await
+        .expect("end");
+    assert_eq!(ended, vec![running_id]);
+    let status = |id| store.job(id);
+    assert_eq!(
+        status(running_id).await.expect("read").expect("job").status,
+        JobStatus::Cancelled
+    );
+    assert_eq!(
+        status(other_id).await.expect("read").expect("job").status,
+        JobStatus::Queued
+    );
 }
 
 /// Pins plan idempotency: task ids are fresh on every plan run, so only the `(section, seq)`

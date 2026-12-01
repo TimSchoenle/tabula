@@ -1,5 +1,6 @@
 //! Worker behaviour against an in-memory store: failure paths that need no database.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,10 +12,10 @@ use dsr_blob::FsBlobStore;
 use dsr_core::{
     BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, ErasePolicy, ExportPolicy, FailureKind,
     Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStore, LeaseId, NewJob, Partition,
-    ReapReport, RowSink, Section, SectionError, SectionInfo, SectionRegistry, Settle, StoreError,
-    SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+    ReapReport, RowSink, Section, SectionEraser, SectionError, SectionInfo, SectionRegistry,
+    Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
-use dsr_runtime::{RuntimeConfig, SystemClock, Worker};
+use dsr_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +53,23 @@ struct FakeStore {
     swept: Mutex<Vec<BlobSweep>>,
     /// Blob sweeps the worker deferred after a failed delete.
     deferred: Mutex<Vec<BlobSweep>>,
+    /// Finalize transactions committed.
+    commits: AtomicUsize,
+}
+
+/// A finalize transaction: only whether its task was completed in it.
+struct FakeTx {
+    finalized: bool,
+}
+
+impl StoreTx for FakeTx {
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
 }
 
 impl FakeStore {
@@ -67,6 +85,7 @@ impl FakeStore {
             due: Mutex::new(Vec::new()),
             swept: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
+            commits: AtomicUsize::new(0),
         })
     }
 
@@ -214,6 +233,53 @@ impl JobStore for FakeStore {
         _now: OffsetDateTime,
     ) -> Result<(), StoreError> {
         self.deferred.lock().expect("lock").push(sweep);
+        Ok(())
+    }
+
+    async fn end_subject_exports(
+        &self,
+        _subject: &SubjectRef,
+        _now: OffsetDateTime,
+    ) -> Result<Vec<JobId>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError> {
+        Ok(Box::new(FakeTx { finalized: false }))
+    }
+
+    async fn forget_subject(
+        &self,
+        _tx: &mut dyn StoreTx,
+        _subject: &SubjectRef,
+    ) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+
+    async fn complete_finalize(
+        &self,
+        tx: &mut dyn StoreTx,
+        _task: TaskId,
+        _lease_id: LeaseId,
+        _now: OffsetDateTime,
+    ) -> Result<Settle, StoreError> {
+        let tx = tx
+            .as_any()
+            .downcast_mut::<FakeTx>()
+            .ok_or_else(|| StoreError::Corrupt("foreign transaction".to_owned()))?;
+        tx.finalized = true;
+        Ok(Settle::Applied)
+    }
+
+    async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError> {
+        let tx = tx
+            .into_any()
+            .downcast::<FakeTx>()
+            .map_err(|_| StoreError::Corrupt("foreign transaction".to_owned()))?;
+        if !tx.finalized {
+            return Err(StoreError::Corrupt("not finalized".to_owned()));
+        }
+        self.commits.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -385,8 +451,19 @@ fn start_in(
     concurrency: u32,
     grace: Duration,
 ) -> Harness {
-    let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root.0).expect("blob root"));
     let registry = SectionRegistry::new(vec![section as Arc<dyn Section>]).expect("one section");
+    start_with(root, store, registry, None, concurrency, grace)
+}
+
+fn start_with(
+    root: Scratch,
+    store: Arc<FakeStore>,
+    registry: SectionRegistry,
+    finalizer: Option<Arc<dyn Finalizer>>,
+    concurrency: u32,
+    grace: Duration,
+) -> Harness {
+    let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root.0).expect("blob root"));
     let profile = WorkerProfile {
         classes: vec![class("extract.light")],
         concurrency: NonZeroU32::new(concurrency).expect("nonzero"),
@@ -401,7 +478,7 @@ fn start_in(
         reap_interval: Duration::from_secs(3600),
         ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
     };
-    let worker = Worker::new(
+    let mut worker = Worker::new(
         Arc::clone(&store) as Arc<dyn JobStore>,
         blobs,
         registry,
@@ -409,6 +486,9 @@ fn start_in(
         Arc::new(SystemClock),
         config,
     );
+    if let Some(finalizer) = finalizer {
+        worker = worker.with_finalizer(finalizer);
+    }
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let run = tokio::spawn(async move { worker.run(token).await.expect("worker runs") });
@@ -805,4 +885,251 @@ async fn a_due_sweep_deletes_the_ended_jobs_parts_only() {
     assert!(exists(&seed, &kept).await, "another job's part was swept");
     let store = h.stop().await;
     assert_eq!(store.swept(), vec![sweep]);
+}
+
+/// Erases one row per call, slowly, out of a shared count.
+struct Countdown {
+    remaining: Arc<std::sync::atomic::AtomicU64>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SectionEraser for Countdown {
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "the signature is the trait's"
+    )]
+    fn name(&self) -> &str {
+        "orders"
+    }
+
+    async fn erase(&self, _subject: &SubjectRef, _batch: &Partition) -> Result<u64, SectionError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let taken = self
+            .remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        Ok(u64::from(taken.is_ok()))
+    }
+
+    async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
+        Ok(self.remaining.load(Ordering::SeqCst) == 0)
+    }
+}
+
+fn erase_registry(eraser: Countdown) -> SectionRegistry {
+    SectionRegistry::new(vec![
+        TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+    ])
+    .expect("one section")
+    .with_erasers(vec![Arc::new(eraser) as Arc<dyn SectionEraser>])
+    .expect("one eraser")
+}
+
+fn erase_task() -> ClaimedTask {
+    ClaimedTask {
+        kind: JobKind::Erase,
+        phase: TaskPhase::Erase,
+        partition: Some(Partition {
+            bounds: serde_json::json!({}),
+            cost: 1,
+        }),
+        ..extract_task(0)
+    }
+}
+
+/// Pins the erase task that could not resume: a lease lost between batches must leave the next
+/// claim to carry on from the rows that are left, ending in a completion, not an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erase_task_resumes_after_a_lost_lease() {
+    let remaining = Arc::new(std::sync::atomic::AtomicU64::new(12));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let eraser = || Countdown {
+        remaining: Arc::clone(&remaining),
+        calls: Arc::clone(&calls),
+    };
+    let task = erase_task();
+
+    let first = start_with(
+        scratch(),
+        FakeStore::new(vec![task.clone()], Beat::Lost),
+        erase_registry(eraser()),
+        None,
+        1,
+        Duration::from_secs(1),
+    );
+    first
+        .until("a batch to run", |_| calls.load(Ordering::SeqCst) > 0)
+        .await;
+    tokio::time::sleep(LEASE).await;
+    let lost = first.stop().await;
+    assert!(
+        lost.calls().is_empty(),
+        "a lost lease settled: {:?}",
+        lost.calls()
+    );
+    let left = remaining.load(Ordering::SeqCst);
+    assert!(
+        left > 0 && left < 12,
+        "the first claim erased {} rows",
+        12 - left
+    );
+
+    let retry = ClaimedTask {
+        lease: LeaseId::new(),
+        attempts: 2,
+        ..task
+    };
+    let id = retry.id;
+    let second = start_with(
+        scratch(),
+        FakeStore::new(vec![retry], Beat::Extend),
+        erase_registry(eraser()),
+        None,
+        1,
+        Duration::from_secs(1),
+    );
+    second
+        .until("the retry to settle", |s| !s.calls().is_empty())
+        .await;
+    let store = second.stop().await;
+    assert_eq!(store.calls(), vec![Call::Complete(id)]);
+    assert_eq!(remaining.load(Ordering::SeqCst), 0);
+}
+
+fn finalize_task() -> ClaimedTask {
+    ClaimedTask {
+        kind: JobKind::Erase,
+        phase: TaskPhase::Finalize,
+        section: None,
+        partition: None,
+        ..extract_task(0)
+    }
+}
+
+struct TestFinalizer {
+    fail: bool,
+    after: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Finalizer for TestFinalizer {
+    async fn finalize(
+        &self,
+        task: &ClaimedTask,
+        store: &dyn JobStore,
+        tx: &mut dyn StoreTx,
+    ) -> Result<(), SectionError> {
+        store
+            .complete_finalize(tx, task.id, task.lease, OffsetDateTime::now_utc())
+            .await
+            .map_err(|e| SectionError::transient(e.to_string()))?;
+        if self.fail {
+            return Err(SectionError::transient("the host's last write failed"));
+        }
+        Ok(())
+    }
+
+    async fn finalized(&self, _task: &ClaimedTask) {
+        self.after.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Pins the silent success on the erasure side: with no finalizer configured, the last phase
+/// must fail, not report the subject erased with the account still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finalize_without_a_finalizer_fails_permanently() {
+    let task = finalize_task();
+    let id = task.id;
+    let h = start(
+        FakeStore::new(vec![task], Beat::Extend),
+        TestSection::new(Behaviour::Rows(0)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled finalize", |s| !s.calls().is_empty())
+        .await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Permanent,
+            "no finalizer is configured to finish an erasure".to_owned()
+        )]
+    );
+    assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+}
+
+/// A finalizer error after the task was completed in the transaction must commit nothing: the
+/// job's success and the host's writes stand or fall together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_finalize_commits_nothing() {
+    let task = finalize_task();
+    let id = task.id;
+    let after = Arc::new(AtomicUsize::new(0));
+    let finalizer = Arc::new(TestFinalizer {
+        fail: true,
+        after: Arc::clone(&after),
+    });
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![task], Beat::Extend),
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        Some(finalizer),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled finalize", |s| !s.calls().is_empty())
+        .await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Transient,
+            "the host's last write failed".to_owned()
+        )]
+    );
+    assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+    assert_eq!(after.load(Ordering::SeqCst), 0);
+}
+
+/// A finalize settles in the transaction it commits; a second `complete` would find the task
+/// done and report the lease lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finalize_settles_in_its_own_transaction() {
+    let after = Arc::new(AtomicUsize::new(0));
+    let finalizer = Arc::new(TestFinalizer {
+        fail: false,
+        after: Arc::clone(&after),
+    });
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![finalize_task()], Beat::Extend),
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        Some(finalizer),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a committed finalize", |s| {
+        s.commits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    h.until("the after-commit hook", |_| {
+        after.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let store = h.stop().await;
+    assert!(
+        store.calls().is_empty(),
+        "settled twice: {:?}",
+        store.calls()
+    );
 }

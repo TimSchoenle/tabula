@@ -100,6 +100,8 @@ pub enum TaskPhase {
     Verify,
     /// Hands the deliverable to the host.
     Deliver,
+    /// Commits an erasure's last step in one host transaction.
+    Finalize,
 }
 
 impl TaskPhase {
@@ -113,6 +115,7 @@ impl TaskPhase {
             Self::Erase => "erase",
             Self::Verify => "verify",
             Self::Deliver => "deliver",
+            Self::Finalize => "finalize",
         }
     }
 
@@ -126,6 +129,7 @@ impl TaskPhase {
             "erase" => Some(Self::Erase),
             "verify" => Some(Self::Verify),
             "deliver" => Some(Self::Deliver),
+            "finalize" => Some(Self::Finalize),
             _ => None,
         }
     }
@@ -136,7 +140,7 @@ impl TaskPhase {
     pub const fn is_singleton(self) -> bool {
         matches!(
             self,
-            Self::Plan | Self::Assemble | Self::Verify | Self::Deliver
+            Self::Plan | Self::Assemble | Self::Verify | Self::Deliver | Self::Finalize
         )
     }
 }

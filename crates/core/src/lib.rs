@@ -32,5 +32,5 @@ pub use section::{
 pub use state::{TransitionError, job_transition, next_phase, task_transition};
 pub use store::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobPart, JobRecord,
-    JobStore, NewJob, NewTask, PartRecord, ReapReport, Settle, StoreError,
+    JobStore, NewJob, NewTask, PartRecord, ReapReport, Settle, StoreError, StoreTx,
 };

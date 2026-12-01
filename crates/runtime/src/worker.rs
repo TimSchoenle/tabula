@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use dsr_core::{
     BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy, FailureKind,
     Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask, ProfileError, Section,
-    SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, SubjectRef,
-    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
+    SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx,
+    SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -72,6 +72,43 @@ impl Finisher for MissingFinisher {
     async fn deliver(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
         Err(SectionError::permanent(
             "no finisher is configured to deliver",
+        ))
+    }
+}
+
+/// Host hook for an erasure's last phase: the writes that must commit together with the job's
+/// success, in the store's transaction.
+#[async_trait]
+pub trait Finalizer: Send + Sync {
+    /// Runs the host's final writes inside `tx`. Must call [`JobStore::complete_finalize`] with
+    /// the claim, in `tx`; the runtime commits `tx` only once that has applied, and an error
+    /// rolls everything back.
+    async fn finalize(
+        &self,
+        task: &ClaimedTask,
+        store: &dyn JobStore,
+        tx: &mut dyn StoreTx,
+    ) -> Result<(), SectionError>;
+
+    /// Runs after the transaction committed: work that cannot be part of it, best effort.
+    async fn finalized(&self, _task: &ClaimedTask) {}
+}
+
+/// The default [`Finalizer`]: fails permanently, so an erasure on a host that configured none
+/// fails instead of succeeding with nothing deleted.
+#[derive(Clone, Copy, Debug, Default)]
+struct MissingFinalizer;
+
+#[async_trait]
+impl Finalizer for MissingFinalizer {
+    async fn finalize(
+        &self,
+        _task: &ClaimedTask,
+        _store: &dyn JobStore,
+        _tx: &mut dyn StoreTx,
+    ) -> Result<(), SectionError> {
+        Err(SectionError::permanent(
+            "no finalizer is configured to finish an erasure",
         ))
     }
 }
@@ -154,6 +191,7 @@ struct Inner {
     clock: Arc<dyn Clock>,
     config: RuntimeConfig,
     finisher: Arc<dyn Finisher>,
+    finalizer: Arc<dyn Finalizer>,
 }
 
 /// How a task ended, before it is settled with the store.
@@ -201,6 +239,7 @@ impl Worker {
                 clock,
                 config,
                 finisher: Arc::new(MissingFinisher),
+                finalizer: Arc::new(MissingFinalizer),
             },
         }
     }
@@ -209,6 +248,13 @@ impl Worker {
     #[must_use]
     pub fn with_finisher(mut self, finisher: Arc<dyn Finisher>) -> Self {
         self.inner.finisher = finisher;
+        self
+    }
+
+    /// Sets the erasure's finalize hook. Without it, finalize tasks fail.
+    #[must_use]
+    pub fn with_finalizer(mut self, finalizer: Arc<dyn Finalizer>) -> Self {
+        self.inner.finalizer = finalizer;
         self
     }
 
@@ -521,6 +567,8 @@ impl Inner {
                 tracing::warn!(task = %task.id, "dsr task did not stop in time; its lease will expire");
                 None
             }
+            // Finalize settled its task in the transaction it committed.
+            Outcome::Done(_) if task.phase == TaskPhase::Finalize => self.finalized(&task).await,
             Outcome::Done(done) => {
                 self.settle(task.id, store.complete(task.id, task.lease, done, now))
                     .await
@@ -690,7 +738,12 @@ impl Inner {
                     .partition
                     .as_ref()
                     .ok_or_else(|| SectionError::permanent("task carries no partition"))?;
-                eraser.erase(subject_of(task)?, partition).await?;
+                let subject = subject_of(task)?;
+                // Each batch is its own short transaction; the lease is kept by the heartbeat task
+                // between them, and a retry after a lost lease continues where this stopped.
+                while eraser.erase(subject, partition).await? > 0 {
+                    tokio::task::yield_now().await;
+                }
                 Ok(Completion::default())
             }
             TaskPhase::Verify => {
@@ -727,7 +780,25 @@ impl Inner {
                 self.finisher.deliver(task).await?;
                 Ok(Completion::default())
             }
+            TaskPhase::Finalize => self.finalize(task).await,
         }
+    }
+
+    /// Runs the host's finalise in one store transaction and commits it.
+    async fn finalize(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+        let mut tx = self.store.begin().await.map_err(|e| store_failure(&e))?;
+        // An error drops `tx`, which rolls back the host's writes with the store's.
+        self.finalizer
+            .finalize(task, self.store.as_ref(), tx.as_mut())
+            .await?;
+        self.store.commit(tx).await.map_err(|e| store_failure(&e))?;
+        Ok(Completion::default())
+    }
+
+    /// A finalise settled its task in the transaction it committed; runs the after-commit hook.
+    async fn finalized(&self, task: &ClaimedTask) -> Option<Settle> {
+        self.finalizer.finalized(task).await;
+        Some(Settle::Applied)
     }
 
     /// Asks every relevant section for partitions and returns one task per partition.
@@ -735,47 +806,27 @@ impl Inner {
     /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores, so
     /// it never duplicates work as long as [`Section::plan`] is deterministic.
     async fn plan(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+        if task.kind == JobKind::Erase {
+            return self.plan_erasure(task).await;
+        }
         let subject = subject_of(task)?;
-        let phase = match task.kind {
-            JobKind::Export => TaskPhase::Extract,
-            JobKind::Erase => TaskPhase::Erase,
-        };
         let mut next = Vec::new();
         for section in self.registry.iter() {
-            let wanted = match task.kind {
-                JobKind::Export => section.export_policy() == ExportPolicy::Exported,
-                JobKind::Erase => match section.erase_policy() {
-                    ErasePolicy::Explicit | ErasePolicy::RetainedPseudonymised { .. } => {
-                        self.eraser_for(section.name())?;
-                        true
-                    }
-                    ErasePolicy::Cascade => {
-                        self.eraser_for(section.name())?;
-                        false
-                    }
-                    ErasePolicy::External { .. } => false,
-                    _ => {
-                        return Err(SectionError::permanent(format!(
-                            "section {} has an erase policy this engine does not know",
-                            section.name()
-                        )));
-                    }
-                },
-            };
-            if !wanted {
+            if section.export_policy() != ExportPolicy::Exported {
                 continue;
             }
             let partitions = section.plan(subject, task.as_of).await?;
             for (seq, partition) in partitions.into_iter().enumerate() {
                 next.push(NewTask {
                     id: TaskId::new(),
-                    phase,
+                    phase: TaskPhase::Extract,
                     class: self.config.class_for(partition.cost),
                     section: Some(section.name().to_owned()),
                     seq: u32::try_from(seq).map_err(|_| {
                         SectionError::permanent("too many partitions in one section")
                     })?,
                     partition: Some(partition),
+                    level: 0,
                 });
             }
         }
@@ -783,6 +834,72 @@ impl Inner {
             next,
             ..Completion::default()
         })
+    }
+
+    /// Ends the subject's exports, then returns one erase task per section with an eraser,
+    /// level by level in the registry's erase order.
+    ///
+    /// Every section that is erased (`Explicit`, `External`, `Cascade`) must have an eraser, and
+    /// that is checked before anything is deleted. A `RetainedPseudonymised` section gets a task
+    /// only if it declares an eraser, that is, something to pseudonymise.
+    async fn plan_erasure(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+        let subject = subject_of(task)?;
+        for section in self.registry.iter() {
+            match section.erase_policy() {
+                ErasePolicy::Explicit | ErasePolicy::External { .. } | ErasePolicy::Cascade => {
+                    self.eraser_for(section.name())?;
+                }
+                ErasePolicy::RetainedPseudonymised { .. } => {}
+                _ => {
+                    return Err(SectionError::permanent(format!(
+                        "section {} has an erase policy this engine does not know",
+                        section.name()
+                    )));
+                }
+            }
+        }
+        self.end_exports(subject).await?;
+        let mut next = Vec::new();
+        for (level, names) in self.registry.erase_levels().iter().enumerate() {
+            let level = u32::try_from(level)
+                .map_err(|_| SectionError::permanent("too many erase levels"))?;
+            for name in names {
+                next.push(NewTask {
+                    id: TaskId::new(),
+                    phase: TaskPhase::Erase,
+                    class: self.config.class_for(1),
+                    section: Some(name.clone()),
+                    partition: Some(dsr_core::Partition {
+                        bounds: serde_json::json!({}),
+                        cost: 1,
+                    }),
+                    seq: 0,
+                    level,
+                });
+            }
+        }
+        Ok(Completion {
+            next,
+            ..Completion::default()
+        })
+    }
+
+    /// Cancels the subject's running exports, makes their artifacts unreadable and deletes
+    /// every blob under their jobs. A failed delete fails the plan, which retries it.
+    async fn end_exports(&self, subject: &SubjectRef) -> Result<(), SectionError> {
+        let jobs = self
+            .store
+            .end_subject_exports(subject, self.clock.now())
+            .await
+            .map_err(|e| store_failure(&e))?;
+        for job in jobs {
+            let prefix = job_prefix(job)?;
+            self.blobs.delete_prefix(&prefix).await.map_err(|e| {
+                tracing::warn!(%job, error = %e, "dsr could not delete an ended export's blobs");
+                SectionError::transient("an ended export's blobs could not be deleted")
+            })?;
+        }
+        Ok(())
     }
 
     /// The eraser for a section. A section that must be erased but has none registered is a
@@ -826,10 +943,22 @@ fn subject_of(task: &ClaimedTask) -> Result<&SubjectRef, SectionError> {
         .ok_or_else(|| SectionError::permanent("job has no data subject"))
 }
 
-/// Sections whose data must be gone after erasure. Retained and external data is not checked.
+/// Sections whose data must be gone before the final delete: those no foreign-key cascade can
+/// reach. Cascaded data goes with that delete, and retained data stays by design.
 fn verifies(section: &dyn Section) -> bool {
     matches!(
         section.erase_policy(),
-        ErasePolicy::Explicit | ErasePolicy::Cascade
+        ErasePolicy::Explicit | ErasePolicy::External { .. }
     )
+}
+
+/// Everything a job wrote to the blob store.
+fn job_prefix(job: dsr_core::JobId) -> Result<BlobKey, SectionError> {
+    BlobKey::new(format!("jobs/{job}")).map_err(|e| SectionError::permanent(e.to_string()))
+}
+
+/// The detail goes to the log, not to the task: a job's error is shown to operators.
+fn store_failure(err: &StoreError) -> SectionError {
+    tracing::warn!(error = %err, "dsr store call failed inside a task");
+    SectionError::transient("the job store failed")
 }

@@ -177,7 +177,14 @@ pub trait SectionEraser: Send + Sync {
     /// Name of the section this eraser acts on. Must equal the section's [`Section::name`].
     fn name(&self) -> &str;
 
-    /// Erases one partition's rows and returns how many were removed.
+    /// Sections whose erasure must finish before this one starts, by name. Each must have an
+    /// eraser of its own; the registry rejects unknown names and cycles when it is built.
+    fn after(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Erases one batch of the subject's rows and returns how many were removed. The runtime
+    /// calls it until it returns `0`, each call being one short transaction.
     ///
     /// A lost lease or a failed settle replays the call after it may already have run, so it
     /// must be idempotent: a replay finds nothing left and returns `Ok(0)`, not an error.
