@@ -14,4 +14,4 @@ pub use assemble::{
     volume_file_name,
 };
 pub use keys::{AesKeyRing, InvalidKeyRing};
-pub use seal::{OpenError, SealedVolume, open_volume};
+pub use seal::{OpenError, SealedVolume, open_volume, open_volume_range};

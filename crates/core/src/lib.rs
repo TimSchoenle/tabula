@@ -18,7 +18,9 @@ pub mod store;
 pub use artifact::{
     ArtifactStore, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, artifact_prefix,
 };
-pub use blob::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream};
+pub use blob::{
+    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream, slice_stream,
+};
 pub use clock::Clock;
 pub use id::{ArtifactId, JobId, LeaseId, SectionName, SubjectRef, TaskId, WorkerId};
 pub use keys::{KeyError, KeyProvider, WrappedKey};

@@ -12,7 +12,7 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead as _, Nonce, Payload};
 use bytes::{Bytes, BytesMut};
 use dsr_core::{ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, KeyProvider, WrappedKey};
-use futures::{StreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rand::RngExt as _;
 use secrecy::SecretSlice;
 
@@ -208,6 +208,143 @@ pub async fn open_volume(
     Ok(Box::pin(
         stream::once(async move { Ok(first) }).chain(plain),
     ))
+}
+
+/// Opens plaintext bytes `start..end` of a sealed volume, decrypting only the chunks that cover
+/// them; `end` past the plaintext is clamped to it.
+///
+/// Chunks have a fixed size, so chunk `i` sits at a known offset and opens with counter `i`, and
+/// only the volume's final chunk carries the last-chunk flag. Each chunk read is authenticated
+/// whole before any of it is produced, and the first is authenticated before this returns.
+///
+/// # Errors
+/// As [`open_volume`]; also [`OpenError::Tampered`] for an empty range, which no caller asks for.
+pub async fn open_volume_range(
+    blobs: &dyn BlobStore,
+    keys: &dyn KeyProvider,
+    sealed: &SealedVolume,
+    start: u64,
+    end: u64,
+) -> Result<ByteStream, OpenError> {
+    let end = end.min(sealed.bytes);
+    if start >= end {
+        return Err(OpenError::Tampered);
+    }
+    let data_key = keys
+        .unwrap(
+            &sealed.wrapped_key,
+            &context(sealed.artifact, sealed.volume),
+        )
+        .map_err(|_| OpenError::Key)?;
+    let key = BlobKey::new(sealed.blob_key.clone()).map_err(BlobError::from)?;
+    let meta = blobs
+        .head(&key)
+        .await?
+        .ok_or_else(|| BlobError::NotFound(sealed.blob_key.clone()))?;
+    // The size check fixes the chunk count, and with it which chunk is the last.
+    if meta.bytes != sealed_len(sealed.bytes) {
+        return Err(OpenError::Tampered);
+    }
+    let chunk = u64::try_from(CHUNK).unwrap_or(u64::MAX);
+    let sealed_chunk = u64::try_from(SEALED_CHUNK).unwrap_or(u64::MAX);
+    let prefix_len = u64::try_from(PREFIX).unwrap_or(u64::MAX);
+    let chunks = sealed.bytes.div_ceil(chunk).max(1);
+    let first = start / chunk;
+    let last = (end - 1) / chunk;
+    let counter = u32::try_from(first).map_err(|_| OpenError::Tampered)?;
+
+    let mut prefix = [0u8; PREFIX];
+    let head: Vec<Bytes> = blobs
+        .get_range(&key, 0, prefix_len)
+        .await?
+        .try_collect()
+        .await
+        .map_err(BlobError::from)?;
+    let head = head.concat();
+    if head.len() != PREFIX {
+        return Err(OpenError::Tampered);
+    }
+    prefix.copy_from_slice(&head);
+
+    let from = prefix_len + first * sealed_chunk;
+    let to = (prefix_len + (last + 1) * sealed_chunk).min(meta.bytes);
+    let body = blobs.get_range(&key, from, to).await?;
+    let opener = RangeOpener {
+        framing: Framing {
+            cipher: cipher_for(&data_key).map_err(|WrongKeyLength| OpenError::Key)?,
+            aad: context(sealed.artifact, sealed.volume),
+            prefix,
+            counter: Some(counter),
+        },
+        body,
+        buf: BytesMut::new(),
+        index: first,
+        last_index: chunks - 1,
+        stop_after: last,
+        done: false,
+    };
+    let plain = stream::unfold(opener, |mut opener| async move {
+        if opener.done {
+            return None;
+        }
+        let item = opener.next_chunk().await;
+        opener.done |= item.is_err();
+        Some((item, opener))
+    });
+    // Trims the partial chunks at either edge.
+    let skip = start - first * chunk;
+    let mut plain = dsr_core::slice_stream(Box::pin(plain), skip, skip + (end - start));
+    let head = match plain.next().await {
+        Some(Ok(head)) => head,
+        Some(Err(err)) if err.kind() != io::ErrorKind::InvalidData => {
+            return Err(BlobError::from(err).into());
+        }
+        Some(Err(_)) | None => return Err(OpenError::Tampered),
+    };
+    Ok(Box::pin(stream::once(async move { Ok(head) }).chain(plain)))
+}
+
+/// Authenticates and decrypts the chunks of one range, whose positions are known in advance.
+struct RangeOpener {
+    framing: Framing,
+    body: ByteStream,
+    buf: BytesMut,
+    index: u64,
+    last_index: u64,
+    stop_after: u64,
+    done: bool,
+}
+
+impl RangeOpener {
+    async fn next_chunk(&mut self) -> io::Result<Bytes> {
+        let position = if self.index == self.last_index {
+            Position::Last
+        } else {
+            Position::Inner
+        };
+        while self.buf.len() < SEALED_CHUNK {
+            match self.body.next().await {
+                Some(bytes) => self.buf.extend_from_slice(&bytes?),
+                None => break,
+            }
+        }
+        // Only the volume's last chunk may be short, and every chunk holds at least its tag.
+        let short = self.buf.len() < SEALED_CHUNK;
+        if self.buf.len() < TAG || (short && position != Position::Last) {
+            return Err(tampered());
+        }
+        let take = self.buf.len().min(SEALED_CHUNK);
+        let chunk = self.buf.split_to(take);
+        let nonce = self.framing.next_nonce(position)?;
+        let payload = Payload {
+            msg: &chunk,
+            aad: &self.framing.aad,
+        };
+        let opened = self.framing.cipher.decrypt(&nonce, payload);
+        self.done = self.index >= self.stop_after;
+        self.index += 1;
+        opened.map(Bytes::from).map_err(|_| tampered())
+    }
 }
 
 struct Opener {
@@ -419,6 +556,151 @@ mod tests {
         assert!(plain.next().await.expect("first chunk").is_ok());
         assert!(plain.next().await.expect("second chunk").is_err());
         assert!(plain.next().await.is_none());
+    }
+
+    /// A volume of `len` plaintext bytes sealed into a fresh filesystem store.
+    async fn stored(
+        len: usize,
+    ) -> (
+        dsr_blob::FsBlobStore,
+        ScratchDir,
+        SealedVolume,
+        Vec<u8>,
+        crate::AesKeyRing,
+    ) {
+        let dir = ScratchDir(
+            std::env::temp_dir().join(format!("dsr-seal-range-{}", uuid::Uuid::new_v4())),
+        );
+        let blobs = dsr_blob::FsBlobStore::new(&dir.0).expect("store");
+        let keys = crate::keys::tests::ring("a", &[("a", 1)]);
+        let id = ArtifactId::new();
+        let data_key = generate_data_key();
+        let plain = plaintext(len);
+        let sealed_bytes = seal(&data_key, id, 3, &plain);
+        let key = BlobKey::new("jobs/x/volume-3").expect("key");
+        let body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(sealed_bytes))]));
+        blobs.put_stream(&key, body).await.expect("put");
+        let sealed = SealedVolume {
+            artifact: id,
+            volume: 3,
+            blob_key: key.as_str().to_owned(),
+            wrapped_key: keys.wrap(&data_key, &context(id, 3)).expect("wrap"),
+            bytes: u64::try_from(len).expect("len"),
+        };
+        (blobs, dir, sealed, plain, keys)
+    }
+
+    struct ScratchDir(std::path::PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn read_range(
+        blobs: &dsr_blob::FsBlobStore,
+        keys: &crate::AesKeyRing,
+        sealed: &SealedVolume,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut body = open_volume_range(blobs, keys, sealed, start, end)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(chunk) = body.next().await {
+            out.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Every range comes back as exactly the matching slice of the plaintext: inside one chunk,
+    /// across a chunk boundary, the final partial chunk, the whole volume, and an end past it.
+    #[tokio::test]
+    async fn a_range_is_the_matching_slice_of_the_plaintext() {
+        let len = 3 * CHUNK + 1_000;
+        let (blobs, _dir, sealed, plain, keys) = stored(len).await;
+        let c = u64::try_from(CHUNK).expect("chunk");
+        let total = u64::try_from(len).expect("len");
+        for (start, end) in [
+            (10, 20),
+            (c - 5, c + 5),
+            (c, 2 * c),
+            (c - 1, 3 * c + 1),
+            (3 * c + 10, total),
+            (0, total),
+            (total - 1, total + 50),
+        ] {
+            let got = read_range(&blobs, &keys, &sealed, start, end)
+                .await
+                .expect("range");
+            let s = usize::try_from(start).expect("start");
+            let e = usize::try_from(end.min(total)).expect("end");
+            assert_eq!(got, plain[s..e], "range {start}..{end}");
+        }
+        let (blobs, _dir, small, plain, keys) = stored(100).await;
+        assert_eq!(
+            read_range(&blobs, &keys, &small, 50, 100)
+                .await
+                .expect("single chunk"),
+            plain[50..]
+        );
+    }
+
+    /// Pins a range read that skips authentication: a byte flipped inside the requested range
+    /// must abort it, while a flip in a chunk the range does not cover is never read.
+    #[tokio::test]
+    async fn tampering_inside_the_range_aborts_it() {
+        let (blobs, dir, sealed, plain, keys) = stored(3 * CHUNK + 7).await;
+        let path = dir.0.join("jobs/x/volume-3");
+        let mut bytes = std::fs::read(&path).expect("read");
+        // A byte in the third chunk.
+        bytes[PREFIX + 2 * SEALED_CHUNK + 100] ^= 1;
+        std::fs::write(&path, &bytes).expect("write");
+        let c = u64::try_from(CHUNK).expect("chunk");
+        assert!(
+            read_range(&blobs, &keys, &sealed, 2 * c + 5, 2 * c + 50)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_range(&blobs, &keys, &sealed, c - 10, 3 * c)
+                .await
+                .is_err(),
+            "the flip is in a later chunk of the range"
+        );
+        let untouched = read_range(&blobs, &keys, &sealed, 10, c + 10)
+            .await
+            .expect("chunks before the flip");
+        assert_eq!(untouched, plain[10..CHUNK + 10]);
+
+        // The nonce prefix is read for every range.
+        bytes[2 * SEALED_CHUNK + 100 + PREFIX] ^= 1;
+        bytes[0] ^= 1;
+        std::fs::write(&path, &bytes).expect("write");
+        assert!(read_range(&blobs, &keys, &sealed, 10, 20).await.is_err());
+    }
+
+    /// Pins a range that ends a volume: a chunk from elsewhere in the final position (wrong
+    /// counter, no last-chunk flag) must not authenticate, so a range cannot hide a swapped tail.
+    #[tokio::test]
+    async fn the_final_chunk_of_a_range_must_be_the_volumes_last() {
+        let (blobs, dir, sealed, _plain, keys) = stored(2 * CHUNK + 10).await;
+        let path = dir.0.join("jobs/x/volume-3");
+        let bytes = std::fs::read(&path).expect("read");
+        // Same length, but the last chunk replaced by the start of the first inner chunk.
+        let mut bad = bytes.clone();
+        let last = PREFIX + 2 * SEALED_CHUNK;
+        let tail = bad.len() - last;
+        bad[last..].copy_from_slice(&bytes[PREFIX..PREFIX + tail]);
+        std::fs::write(&path, &bad).expect("write");
+        let c = u64::try_from(CHUNK).expect("chunk");
+        assert!(
+            read_range(&blobs, &keys, &sealed, 2 * c, 2 * c + 10)
+                .await
+                .is_err()
+        );
     }
 
     /// Pins the nonce layout: a volume sealed before a change to it must still open afterwards.
