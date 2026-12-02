@@ -1,0 +1,213 @@
+//! The smallest complete host of the engine: one in-memory section, the filesystem blob store,
+//! the Postgres job store, and one export job run end to end by a single worker.
+//!
+//! Needs a Postgres the example may create a `dsr` schema in:
+//!
+//! ```text
+//! DSR_DATABASE_URL=postgres://user:pass@localhost/scratch cargo run -p dsr-runtime --example minimal
+//! ```
+//!
+//! A real host replaces three things: its sections (one per data area, reading its own tables),
+//! the finisher (which turns parts into what the subject receives; `dsr-archive` seals them into
+//! encrypted ZIP volumes), and the delivery inside it (telling the subject).
+
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dsr_blob::FsBlobStore;
+use dsr_core::{
+    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStore,
+    NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo, SectionRegistry,
+    SubjectRef, TaskClass, WorkerProfile,
+};
+use dsr_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
+use dsr_store_pg::{PgJobStore, PgStoreConfig};
+use futures::StreamExt as _;
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+/// A data area held in memory: `(subject, note)` rows, one partition per subject.
+struct Notes {
+    rows: Vec<(&'static str, &'static str)>,
+}
+
+#[async_trait]
+impl Section for Notes {
+    fn name(&self) -> &'static str {
+        "notes"
+    }
+
+    /// What the subject's export says about this data: purpose, legal basis, retention,
+    /// recipients.
+    fn describe(&self) -> SectionInfo {
+        SectionInfo::new(
+            "Notes you wrote",
+            "performance of a contract",
+            "until you delete them",
+            "none",
+        )
+    }
+
+    fn export_policy(&self) -> ExportPolicy {
+        ExportPolicy::Exported
+    }
+
+    fn erase_policy(&self) -> ErasePolicy {
+        ErasePolicy::Explicit
+    }
+
+    /// Splits the subject's rows into partitions sized for one task each.
+    async fn plan(
+        &self,
+        subject: &SubjectRef,
+        _as_of: OffsetDateTime,
+    ) -> Result<Vec<Partition>, SectionError> {
+        let count = self
+            .rows
+            .iter()
+            .filter(|(owner, _)| *owner == subject.as_str())
+            .count();
+        Ok(vec![Partition {
+            bounds: serde_json::json!({}),
+            cost: u64::try_from(count).unwrap_or(u64::MAX),
+        }])
+    }
+
+    /// Writes one partition's rows; the runtime turns them into an NDJSON part.
+    async fn extract(
+        &self,
+        subject: &SubjectRef,
+        _partition: &Partition,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), SectionError> {
+        for (owner, note) in &self.rows {
+            if *owner == subject.as_str() {
+                sink.push(serde_json::json!({ "note": note })).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Prints the parts instead of sealing them into volumes.
+#[derive(Default)]
+struct PrintingFinisher {
+    parts: Mutex<usize>,
+}
+
+#[async_trait]
+impl Finisher for PrintingFinisher {
+    async fn assemble(
+        &self,
+        task: &ClaimedTask,
+        parts: &[JobPart],
+        blobs: &dyn BlobStore,
+    ) -> Result<Vec<NewArtifact>, SectionError> {
+        for part in parts {
+            let key = BlobKey::new(part.record.blob_key.clone())
+                .map_err(|e| SectionError::permanent(e.to_string()))?;
+            let mut body = blobs
+                .get_stream(&key)
+                .await
+                .map_err(|e| SectionError::transient(e.to_string()))?;
+            let mut text = Vec::new();
+            while let Some(chunk) = body.next().await {
+                text.extend_from_slice(&chunk.map_err(|e| SectionError::transient(e.to_string()))?);
+            }
+            println!(
+                "job {}: part {} holds {} rows:\n{}",
+                task.job_id,
+                part.record.blob_key,
+                part.record.rows,
+                String::from_utf8_lossy(&text)
+            );
+        }
+        if let Ok(mut count) = self.parts.lock() {
+            *count += parts.len();
+        }
+        Ok(Vec::new())
+    }
+
+    async fn deliver(&self, task: &ClaimedTask) -> Result<(), SectionError> {
+        println!("job {}: tell the subject it is ready", task.job_id);
+        Ok(())
+    }
+}
+
+fn class(name: &str) -> Result<TaskClass, Box<dyn std::error::Error>> {
+    Ok(TaskClass::new(name)?)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("DSR_DATABASE_URL")
+        .map_err(|_| "set DSR_DATABASE_URL to a Postgres the example may write to")?;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    // The engine's own schema and history table; a host runs this from its migration step.
+    dsr_store_pg::migrate(&pool).await?;
+
+    let store: Arc<dyn JobStore> = Arc::new(PgJobStore::new(pool, PgStoreConfig::default()));
+    let root = std::env::temp_dir().join(format!("dsr-minimal-{}", uuid::Uuid::new_v4()));
+    let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root)?);
+    let registry = SectionRegistry::new(vec![Arc::new(Notes {
+        rows: vec![
+            ("alice", "buy milk"),
+            ("bob", "call mum"),
+            ("alice", "water plants"),
+        ],
+    }) as Arc<dyn Section>])?;
+
+    let job = JobId::new();
+    store
+        .create_job(
+            NewJob {
+                id: job,
+                kind: JobKind::Export,
+                subject: Some(SubjectRef::new("alice")?),
+                external_ref: "request-1".to_owned(),
+                priority: 0,
+                deadline: None,
+                as_of: OffsetDateTime::now_utc(),
+                options: serde_json::json!({}),
+                max_attempts: 3,
+                singleton_class: class("control")?,
+            },
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
+
+    // One worker that claims every class; a larger host splits heavy extracts onto their own.
+    let profile = WorkerProfile {
+        classes: vec![class("control")?, class("light")?, class("heavy")?],
+        concurrency: NonZeroU32::new(2).ok_or("concurrency")?,
+        max_task_cost: 1_000_000,
+        lease: Duration::from_secs(30),
+    };
+    let finisher = Arc::new(PrintingFinisher::default());
+    let worker = Worker::new(
+        Arc::clone(&store),
+        Arc::clone(&blobs),
+        registry,
+        profile,
+        Arc::new(SystemClock),
+        RuntimeConfig::new(class("light")?, class("heavy")?, 10_000),
+    )
+    .with_finisher(Arc::clone(&finisher) as Arc<dyn Finisher>);
+    let shutdown = CancellationToken::new();
+    let running = tokio::spawn(worker.run(shutdown.clone()));
+
+    let record = loop {
+        let record = store.job(job).await?.ok_or("the job vanished")?;
+        if record.status.is_terminal() {
+            break record;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    shutdown.cancel();
+    running.await??;
+    let _ = std::fs::remove_dir_all(&root);
+    println!("job {job} ended {:?}", record.status);
+    Ok(())
+}

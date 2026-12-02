@@ -1,4 +1,5 @@
 //! Postgres job store for the data-subject-request engine, in its own `dsr` schema.
+//! See `crates/dsr/README.md` for how a host integrates the engine.
 //!
 //! Lock order: an operation that settles a task locks the job row first, then the task row, and
 //! may wait for both. The claim is the one exception: it locks a queued task with `SKIP LOCKED`

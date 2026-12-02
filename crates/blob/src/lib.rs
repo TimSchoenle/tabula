@@ -1,5 +1,6 @@
 //! Blob stores for the engine: the filesystem store here, and with the `s3` feature an
 //! S3-compatible one in `s3`.
+//! See `crates/dsr/README.md` for how a host integrates the engine.
 //!
 //! The filesystem store writes atomically and never reaches through a symlink or outside its root.
 //! The root must be owned by the engine alone. Paths are checked for symlinks before each
