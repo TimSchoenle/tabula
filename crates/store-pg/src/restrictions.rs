@@ -1,0 +1,230 @@
+//! Processing restrictions: the Postgres [`RestrictionStore`].
+
+use async_trait::async_trait;
+use dsr_core::{
+    NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId, RestrictionStore,
+    StoreError, StoreTx, SubjectRef,
+};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{PgJobStore, PgStoreTx, backend, corrupt, pg_store_tx};
+
+/// Longest lift note stored, matching the column's check.
+const MAX_NOTE: usize = 2000;
+
+/// The trimmed note, or an error for one the column would refuse.
+fn checked_note(note: &str) -> Result<&str, StoreError> {
+    let note = note.trim();
+    if note.is_empty() || note.len() > MAX_NOTE {
+        return Err(corrupt("a lift note is 1 to 2000 bytes"));
+    }
+    Ok(note)
+}
+
+struct Row {
+    id: Uuid,
+    subject_ref: String,
+    purpose: String,
+    basis: String,
+    since: OffsetDateTime,
+    lifted_at: Option<OffsetDateTime>,
+    lift_due_at: Option<OffsetDateTime>,
+    lift_note: Option<String>,
+    external_ref: Option<String>,
+}
+
+impl TryFrom<Row> for Restriction {
+    type Error = StoreError;
+
+    fn try_from(row: Row) -> Result<Self, StoreError> {
+        Ok(Self {
+            id: RestrictionId::from_uuid(row.id),
+            subject: SubjectRef::new(row.subject_ref).map_err(corrupt)?,
+            purpose: Purpose::new(row.purpose).map_err(corrupt)?,
+            basis: RestrictionBasis::parse(&row.basis)
+                .ok_or_else(|| corrupt(format!("restriction basis {:?}", row.basis)))?,
+            since: row.since,
+            lifted_at: row.lifted_at,
+            lift_due_at: row.lift_due_at,
+            lift_note: row.lift_note,
+            external_ref: row.external_ref,
+        })
+    }
+}
+
+#[async_trait]
+impl RestrictionStore for PgJobStore {
+    async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError> {
+        let tx = self.pool.begin().await.map_err(backend)?;
+        Ok(Box::new(PgStoreTx {
+            tx,
+            finalized: false,
+        }))
+    }
+
+    async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError> {
+        let tx = tx
+            .into_any()
+            .downcast::<PgStoreTx>()
+            .map_err(|_| corrupt("not a Postgres store transaction"))?;
+        tx.tx.commit().await.map_err(backend)
+    }
+
+    async fn restrict(
+        &self,
+        tx: &mut dyn StoreTx,
+        new: &NewRestriction,
+        at: OffsetDateTime,
+    ) -> Result<RestrictionId, StoreError> {
+        let tx = pg_store_tx(tx)?;
+        // The upsert's target is the partial unique index, so a second request for a purpose
+        // already restricted returns the restriction in force instead of failing.
+        let id = sqlx::query_scalar!(
+            "INSERT INTO dsr.processing_restrictions \
+                 (id, subject_ref, purpose, basis, since, external_ref) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (purpose, subject_ref) WHERE lifted_at IS NULL \
+             DO UPDATE SET basis = CASE WHEN EXCLUDED.basis = 'objection' \
+                                        THEN 'objection' \
+                                        ELSE dsr.processing_restrictions.basis END \
+             RETURNING id",
+            RestrictionId::new().as_uuid(),
+            new.subject.as_str(),
+            new.purpose.as_str(),
+            new.basis.as_str(),
+            at,
+            new.external_ref.as_deref(),
+        )
+        .fetch_one(&mut *tx.tx)
+        .await
+        .map_err(backend)?;
+        Ok(RestrictionId::from_uuid(id))
+    }
+
+    async fn schedule_lift(
+        &self,
+        tx: &mut dyn StoreTx,
+        id: RestrictionId,
+        note: &str,
+        due: OffsetDateTime,
+    ) -> Result<Option<Restriction>, StoreError> {
+        let note = checked_note(note)?;
+        let tx = pg_store_tx(tx)?;
+        let row = sqlx::query_as!(
+            Row,
+            "UPDATE dsr.processing_restrictions \
+             SET lift_due_at = GREATEST($2, since), lift_note = $3 \
+             WHERE id = $1 AND lifted_at IS NULL AND lift_due_at IS NULL \
+             RETURNING id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
+                       external_ref",
+            id.as_uuid(),
+            due,
+            note,
+        )
+        .fetch_optional(&mut *tx.tx)
+        .await
+        .map_err(backend)?;
+        row.map(Restriction::try_from).transpose()
+    }
+
+    async fn lift_due(&self, now: OffsetDateTime) -> Result<Vec<Restriction>, StoreError> {
+        // Takes effect at the time announced, not at the time this pass happened to run.
+        let rows = sqlx::query_as!(
+            Row,
+            "UPDATE dsr.processing_restrictions \
+             SET lifted_at = lift_due_at \
+             WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 \
+             RETURNING id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
+                       external_ref",
+            now,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter().map(Restriction::try_from).collect()
+    }
+
+    async fn lift(
+        &self,
+        tx: &mut dyn StoreTx,
+        id: RestrictionId,
+        note: &str,
+        at: OffsetDateTime,
+    ) -> Result<Option<Restriction>, StoreError> {
+        let note = checked_note(note)?;
+        let tx = pg_store_tx(tx)?;
+        let row = sqlx::query_as!(
+            Row,
+            "UPDATE dsr.processing_restrictions \
+             SET lifted_at = GREATEST($2, since), lift_note = $3 \
+             WHERE id = $1 AND lifted_at IS NULL \
+             RETURNING id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
+            id.as_uuid(),
+            at,
+            note,
+        )
+        .fetch_optional(&mut *tx.tx)
+        .await
+        .map_err(backend)?;
+        row.map(Restriction::try_from).transpose()
+    }
+
+    async fn get(&self, id: RestrictionId) -> Result<Option<Restriction>, StoreError> {
+        let row = sqlx::query_as!(
+            Row,
+            "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref \
+             FROM dsr.processing_restrictions WHERE id = $1",
+            id.as_uuid(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        row.map(Restriction::try_from).transpose()
+    }
+
+    async fn active_for(&self, subject: &SubjectRef) -> Result<Vec<Restriction>, StoreError> {
+        let rows = sqlx::query_as!(
+            Row,
+            "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref \
+             FROM dsr.processing_restrictions \
+             WHERE subject_ref = $1 AND lifted_at IS NULL \
+             ORDER BY purpose",
+            subject.as_str(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter().map(Restriction::try_from).collect()
+    }
+
+    async fn history_for(&self, subject: &SubjectRef) -> Result<Vec<Restriction>, StoreError> {
+        let rows = sqlx::query_as!(
+            Row,
+            "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref \
+             FROM dsr.processing_restrictions \
+             WHERE subject_ref = $1 \
+             ORDER BY since DESC, id DESC",
+            subject.as_str(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter().map(Restriction::try_from).collect()
+    }
+
+    async fn restricted_subjects(&self, purpose: &Purpose) -> Result<Vec<SubjectRef>, StoreError> {
+        let refs = sqlx::query_scalar!(
+            "SELECT subject_ref FROM dsr.processing_restrictions \
+             WHERE purpose = $1 AND lifted_at IS NULL \
+             ORDER BY subject_ref",
+            purpose.as_str(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        refs.into_iter()
+            .map(|r| SubjectRef::new(r).map_err(corrupt))
+            .collect()
+    }
+}

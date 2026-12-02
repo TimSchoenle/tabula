@@ -15,6 +15,7 @@
 //! Queries are checked at compile time against this crate's own offline cache in `.sqlx/`.
 
 mod artifacts;
+mod restrictions;
 
 use std::any::Any;
 use std::num::NonZeroU32;
@@ -124,6 +125,12 @@ impl PgJobStore {
             config,
             listener: Mutex::new(None),
         }
+    }
+
+    /// The pool this store runs on, for a host reading its own tables beside it.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     fn backoff(&self, attempts: i32) -> Duration {

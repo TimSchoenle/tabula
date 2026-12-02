@@ -11,6 +11,7 @@ pub mod keys;
 pub mod model;
 pub mod profile;
 pub mod registry;
+pub mod restriction;
 pub mod section;
 pub mod state;
 pub mod store;
@@ -27,6 +28,10 @@ pub use keys::{KeyError, KeyProvider, WrappedKey};
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
 pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};
+pub use restriction::{
+    InvalidPurpose, NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId,
+    RestrictionStore,
+};
 pub use section::{
     ErasePolicy, ExportPolicy, RowSink, Section, SectionEraser, SectionError, SectionErrorKind,
     SectionInfo,
