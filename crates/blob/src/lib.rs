@@ -1,5 +1,7 @@
-//! Filesystem blob store: atomic writes, and no access through symlinks or outside the root.
+//! Blob stores for the engine: the filesystem store here, and with the `s3` feature an
+//! S3-compatible one in `s3`.
 //!
+//! The filesystem store writes atomically and never reaches through a symlink or outside its root.
 //! The root must be owned by the engine alone. Paths are checked for symlinks before each
 //! operation, so a process that can write under the root could swap a directory for a link
 //! between the check and the open.
@@ -14,8 +16,13 @@ use bytes::Bytes;
 use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use futures::{StreamExt, stream};
 use time::OffsetDateTime;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt as _, AsyncWriteExt};
 use uuid::Uuid;
+
+#[cfg(feature = "s3")]
+pub mod s3;
+#[cfg(feature = "s3")]
+pub use s3::{S3BlobStore, S3Settings};
 
 const READ_CHUNK: usize = 64 * 1024;
 /// Holds in-flight writes. Keys cannot start with `.`, so no key can name it, and
@@ -224,6 +231,15 @@ impl BlobStore for FsBlobStore {
     }
 
     async fn get_stream(&self, key: &BlobKey) -> Result<ByteStream, BlobError> {
+        self.get_range(key, 0, u64::MAX).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &BlobKey,
+        start: u64,
+        end: u64,
+    ) -> Result<ByteStream, BlobError> {
         let path = self.path_for(key).await?;
         // Checked before opening: Windows refuses to open a directory with `PermissionDenied`.
         if tokio::fs::metadata(&path)
@@ -235,18 +251,35 @@ impl BlobStore for FsBlobStore {
         let file = tokio::fs::File::open(&path)
             .await
             .map_err(|e| not_found(key, e))?;
-        if !file.metadata().await?.is_file() {
+        let mut file = file;
+        let meta = file.metadata().await?;
+        if !meta.is_file() {
             return Err(BlobError::NotFound(key.as_str().to_owned()));
         }
-        let chunks = stream::unfold(file, |mut file| async move {
-            let mut buf = vec![0u8; READ_CHUNK];
+        // Before seeking: an offset past `i64::MAX` is an error to `lseek`, and the contract for
+        // an empty or out-of-range span is an empty stream.
+        if end <= start || start >= meta.len() {
+            let empty: ByteStream = Box::pin(stream::empty());
+            return Ok(empty);
+        }
+        if start > 0 {
+            file.seek(io::SeekFrom::Start(start)).await?;
+        }
+        let remaining = end.saturating_sub(start);
+        let chunks = stream::unfold((file, remaining), |(mut file, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let want = usize::try_from(remaining).map_or(READ_CHUNK, |r| r.min(READ_CHUNK));
+            let mut buf = vec![0u8; want];
             match file.read(&mut buf).await {
                 Ok(0) => None,
                 Ok(read) => {
                     buf.truncate(read);
-                    Some((Ok(Bytes::from(buf)), file))
+                    let left = remaining - u64::try_from(read).unwrap_or(remaining);
+                    Some((Ok(Bytes::from(buf)), (file, left)))
                 }
-                Err(err) => Some((Err(err), file)),
+                Err(err) => Some((Err(err), (file, 0))),
             }
         });
         let boxed: ByteStream = Box::pin(chunks);
@@ -668,6 +701,33 @@ mod tests {
             store.head(&key("jobs/j1/part.ndjson")).await.expect("head"),
             Some(BlobMeta::new(11))
         );
+    }
+
+    /// Pins the range bounds the filesystem store once seeked to before checking: an empty
+    /// span, one starting at or past the end, and `u64::MAX` (an `lseek` error) are all empty.
+    #[tokio::test]
+    async fn an_empty_or_out_of_range_span_is_an_empty_stream() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let k = key("jobs/j1/range");
+        store
+            .put_stream(&k, body(vec![b"0123456789"]))
+            .await
+            .expect("put");
+        for (start, end) in [
+            (5, 5),
+            (7, 3),
+            (10, 20),
+            (u64::MAX, u64::MAX),
+            (u64::MAX - 1, u64::MAX),
+        ] {
+            let mut read = store.get_range(&k, start, end).await.expect("range");
+            assert!(read.next().await.is_none(), "{start}..{end}");
+        }
+        assert!(matches!(
+            store.get_range(&key("jobs/none"), u64::MAX, u64::MAX).await,
+            Err(BlobError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
