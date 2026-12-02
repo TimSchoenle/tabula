@@ -23,7 +23,13 @@ use time::OffsetDateTime;
 /// refuses parts under 5 MiB other than the last.
 const PART_BYTES: usize = 8 * 1024 * 1024;
 /// Parts uploaded at once by one write.
-const PART_CONCURRENCY: usize = 4;
+///
+/// One write holds up to this many parts in flight plus one filling, so this bounds its memory
+/// at `(PART_CONCURRENCY + 1) * PART_BYTES`, per concurrent task of the host.
+const PART_CONCURRENCY: usize = 2;
+// At 4 parts in flight, four concurrent tasks held ~160 MiB of upload buffers, a third of the
+// privacy service's 512 MiB limit.
+const _: () = assert!((PART_CONCURRENCY + 1) * PART_BYTES <= 24 * 1024 * 1024);
 
 /// Where an [`S3BlobStore`] keeps its objects, and the credentials it signs requests with.
 #[derive(Clone, Debug)]
