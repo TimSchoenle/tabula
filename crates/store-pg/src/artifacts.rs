@@ -295,13 +295,26 @@ impl PgJobStore {
     /// # Errors
     /// [`StoreError::Backend`].
     pub async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError> {
+        Self::void_tickets_in(&self.pool, subject)
+            .await
+            .map_err(backend)
+    }
+
+    /// [`Self::void_tickets`] in the caller's transaction, so ending the sessions the tickets were
+    /// minted from and voiding them commit together.
+    ///
+    /// # Errors
+    /// The database's error.
+    pub async fn void_tickets_in<'e, E: sqlx::PgExecutor<'e>>(
+        exec: E,
+        subject: &SubjectRef,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query!(
             "DELETE FROM dsr.download_tickets WHERE subject_ref = $1",
             subject.as_str(),
         )
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
+        .execute(exec)
+        .await?;
         Ok(())
     }
 
