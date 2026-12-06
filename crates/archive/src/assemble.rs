@@ -20,7 +20,7 @@ use crate::metrics::{ARTIFACT_BYTES, ASSEMBLE_DURATION};
 use crate::plan::{self, PlannedPart};
 use crate::readme::{self, README_NAME};
 use crate::seal::{Sealer, context, sealed_len};
-use crate::zip::{ZipOptions, ZipWriter, entry_bound};
+use crate::zip::{DEFAULT_LEVEL, ZipOptions, ZipWriter, entry_bound};
 
 /// Sealed chunks buffered between the archive writer and the blob store.
 const CHANNEL_DEPTH: usize = 4;
@@ -34,6 +34,7 @@ const MIN_PARTS_PER_VOLUME: u64 = 4;
 pub struct ArchiveConfig {
     prefix: String,
     volume_max_bytes: u64,
+    compression_level: u32,
 }
 
 /// Error returned for archive settings that cannot work.
@@ -43,6 +44,9 @@ pub enum InvalidArchiveConfig {
     /// The file name prefix is not a plain lowercase name.
     #[error("archive prefix {0:?} must be 1 to 32 of [a-z0-9-]")]
     Prefix(String),
+    /// The DEFLATE level is above 9.
+    #[error("compression level {0} is outside 0..=9")]
+    CompressionLevel(u32),
     /// A volume could not hold a few parts of the largest size.
     #[error("a volume cap of {cap} bytes is below {minimum}, four parts of the largest size")]
     VolumeCap {
@@ -80,7 +84,29 @@ impl ArchiveConfig {
         Ok(Self {
             prefix: prefix.to_owned(),
             volume_max_bytes,
+            compression_level: DEFAULT_LEVEL,
         })
+    }
+
+    /// Sets the DEFLATE level of every entry: 0 stores the data in DEFLATE's uncompressed blocks,
+    /// 9 compresses hardest. The default, 6, is zlib's. Parts that are already compressed gain
+    /// little above 1, and assembly is CPU-bound on DEFLATE, so a lower level is faster.
+    ///
+    /// # Errors
+    /// [`InvalidArchiveConfig::CompressionLevel`] for a level above 9.
+    pub fn with_compression_level(mut self, level: u32) -> Result<Self, InvalidArchiveConfig> {
+        if level > 9 {
+            return Err(InvalidArchiveConfig::CompressionLevel(level));
+        }
+        self.compression_level = level;
+        Ok(self)
+    }
+
+    fn zip_options(&self) -> ZipOptions {
+        ZipOptions {
+            level: self.compression_level,
+            ..ZipOptions::default()
+        }
     }
 }
 
@@ -205,7 +231,8 @@ pub async fn assemble(
             readme: &readme,
             parts: planned.iter().filter(|p| p.volume == volume).collect(),
         };
-        written.push(write_volume(job, volume, &contents, blobs, keys).await?);
+        written
+            .push(write_volume(job, config.zip_options(), volume, &contents, blobs, keys).await?);
     }
     // Dated from the end, so a long assembly does not eat into the time to download it.
     let expires_at = time::Duration::try_from(terms.ttl)
@@ -306,6 +333,7 @@ impl Written {
 
 async fn write_volume(
     job: ArchiveJob<'_>,
+    options: ZipOptions,
     volume: u32,
     contents: &Contents<'_>,
     blobs: &dyn BlobStore,
@@ -332,7 +360,7 @@ async fn write_volume(
             sha256: Sha256::new(),
             bytes: 0,
         };
-        let result = write_contents(job.as_of, contents, blobs, &mut sink).await;
+        let result = write_contents(job.as_of, options, contents, blobs, &mut sink).await;
         match result {
             Ok(()) => sink.finish().await,
             Err(err) => {
@@ -434,35 +462,112 @@ impl VolumeSink {
 
 async fn write_contents(
     as_of: OffsetDateTime,
+    options: ZipOptions,
     contents: &Contents<'_>,
     blobs: &dyn BlobStore,
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
-    let mut zip = ZipWriter::new(as_of, ZipOptions::default());
-    let mut out = Vec::new();
+    let mut archive = Archive::new(ZipWriter::new(as_of, options));
     for (name, data) in [
         (MANIFEST_NAME, contents.manifest),
         (README_NAME, contents.readme.as_bytes()),
     ] {
-        zip.begin(name, len(data), &mut out)?;
-        for chunk in data.chunks(FLUSH_BYTES) {
-            zip.write(chunk, &mut out)?;
-            flush_if_full(&mut out, sink).await?;
-        }
-        zip.end(&mut out)?;
+        archive.begin(name, len(data))?;
+        archive.write(data, sink).await?;
+        archive.end(sink).await?;
     }
     for planned in &contents.parts {
-        write_part(planned, blobs, &mut zip, &mut out, sink).await?;
+        write_part(planned, blobs, &mut archive, sink).await?;
     }
-    zip.finish(&mut out)?;
-    sink.send(&mut out).await
+    archive.finish(sink).await
 }
 
-async fn flush_if_full(out: &mut Vec<u8>, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
-    if out.len() >= FLUSH_BYTES {
-        sink.send(out).await?;
+/// Input gathered before it is compressed: large enough that moving the work to a blocking
+/// thread costs little next to the work itself.
+const DEFLATE_BATCH: usize = 1024 * 1024;
+
+/// The archive being written. DEFLATE is nearly all of assembly's CPU time, so each batch is
+/// compressed on a blocking thread rather than on the runtime's workers, which would otherwise
+/// stall every other task they run for the length of an export.
+struct Archive {
+    /// The writer and its output, lent to the blocking thread while a batch compresses; `None`
+    /// only if that thread panicked.
+    state: Option<(ZipWriter, Vec<u8>)>,
+    batch: Vec<u8>,
+}
+
+impl Archive {
+    fn new(zip: ZipWriter) -> Self {
+        Self {
+            state: Some((zip, Vec::new())),
+            batch: Vec::with_capacity(DEFLATE_BATCH),
+        }
     }
-    Ok(())
+
+    fn state(&mut self) -> io::Result<&mut (ZipWriter, Vec<u8>)> {
+        self.state.as_mut().ok_or_else(lost)
+    }
+
+    fn begin(&mut self, name: &str, size: u64) -> io::Result<()> {
+        let (zip, out) = self.state()?;
+        zip.begin(name, size, out)
+    }
+
+    /// Adds data to the open entry, compressing once a batch is full.
+    async fn write(&mut self, mut data: &[u8], sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        while !data.is_empty() {
+            let room = DEFLATE_BATCH - self.batch.len();
+            let (now, rest) = data.split_at(room.min(data.len()));
+            self.batch.extend_from_slice(now);
+            data = rest;
+            if self.batch.len() == DEFLATE_BATCH {
+                self.deflate(sink).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compresses what the batch holds on a blocking thread, then passes on full output.
+    async fn deflate(&mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let (mut zip, mut out) = self.state.take().ok_or_else(lost)?;
+        let mut batch = std::mem::take(&mut self.batch);
+        let (zip, out, batch, written) = tokio::task::spawn_blocking(move || {
+            let written = zip.write(&batch, &mut out);
+            batch.clear();
+            (zip, out, batch, written)
+        })
+        .await
+        .map_err(|_| io::Error::other("the compression thread panicked"))?;
+        self.state = Some((zip, out));
+        self.batch = batch;
+        written?;
+        let (_, out) = self.state()?;
+        if out.len() >= FLUSH_BYTES {
+            sink.send(out).await?;
+        }
+        Ok(())
+    }
+
+    async fn end(&mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        self.deflate(sink).await?;
+        let (zip, out) = self.state()?;
+        zip.end(out)?;
+        Ok(())
+    }
+
+    async fn finish(mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        self.deflate(sink).await?;
+        let (zip, mut out) = self.state.take().ok_or_else(lost)?;
+        zip.finish(&mut out)?;
+        sink.send(&mut out).await
+    }
+}
+
+fn lost() -> io::Error {
+    io::Error::other("the archive was lost to a failed compression")
 }
 
 /// Copies a part into the archive, checking it against its record on the way: the manifest
@@ -470,8 +575,7 @@ async fn flush_if_full(out: &mut Vec<u8>, sink: &mut VolumeSink) -> Result<(), A
 async fn write_part(
     planned: &PlannedPart<'_>,
     blobs: &dyn BlobStore,
-    zip: &mut ZipWriter,
-    out: &mut Vec<u8>,
+    archive: &mut Archive,
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let record = &planned.part.record;
@@ -482,7 +586,7 @@ async fn write_part(
     })?;
     let mut sha256 = Sha256::new();
     let mut read = 0u64;
-    zip.begin(&planned.path, record.bytes, out)?;
+    archive.begin(&planned.path, record.bytes)?;
     while let Some(chunk) = body.next().await {
         let chunk = chunk?;
         read = read.saturating_add(len(&chunk));
@@ -490,12 +594,9 @@ async fn write_part(
             return Err(ArchiveError::PartMismatch);
         }
         sha256.update(&chunk);
-        for piece in chunk.chunks(FLUSH_BYTES) {
-            zip.write(piece, out)?;
-            flush_if_full(out, sink).await?;
-        }
+        archive.write(&chunk, sink).await?;
     }
-    zip.end(out)?;
+    archive.end(sink).await?;
     if read != record.bytes || hex(sha256.finalize().as_ref()) != record.sha256 {
         return Err(ArchiveError::PartMismatch);
     }
@@ -532,6 +633,24 @@ pub(crate) mod tests {
     use crate::seal::{SealedVolume, open_volume};
 
     const AS_OF: OffsetDateTime = datetime!(2026-12-01 10:20:30 UTC);
+
+    #[test]
+    fn a_compression_level_above_nine_is_refused() {
+        let config = ArchiveConfig::new("host", 1 << 30, 1 << 20).expect("config");
+        assert_eq!(
+            config
+                .clone()
+                .with_compression_level(9)
+                .map(|c| c.compression_level),
+            Ok(9)
+        );
+        assert_eq!(
+            config
+                .with_compression_level(10)
+                .map(|c| c.compression_level),
+            Err(InvalidArchiveConfig::CompressionLevel(10))
+        );
+    }
 
     pub(crate) struct TestSection {
         name: &'static str,
@@ -648,6 +767,7 @@ pub(crate) mod tests {
             let config = ArchiveConfig {
                 prefix: "host".to_owned(),
                 volume_max_bytes: cap,
+                compression_level: DEFAULT_LEVEL,
             };
             let job = ArchiveJob {
                 job: JobId::from_uuid(uuid::Uuid::from_u128(7)),
