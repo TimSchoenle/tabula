@@ -66,6 +66,8 @@ struct FakeStore {
     /// When set, heartbeats extend the lease until this count is above zero, and only then
     /// answer with `beat`: a section must have started before its lease is lost or cancelled.
     beat_after: Option<Arc<AtomicUsize>>,
+    /// The retry hint of the last failure, as `not_before - now`.
+    hinted: Mutex<Option<Duration>>,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -101,6 +103,7 @@ impl FakeStore {
             commits: AtomicUsize::new(0),
             commit_hold: Duration::ZERO,
             beat_after: None,
+            hinted: Mutex::new(None),
         })
     }
 
@@ -247,8 +250,11 @@ impl JobStore for FakeStore {
         _lease_id: LeaseId,
         kind: FailureKind,
         message: &str,
-        _now: OffsetDateTime,
+        not_before: Option<OffsetDateTime>,
+        now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
+        *self.hinted.lock().expect("lock") =
+            not_before.and_then(|at| Duration::try_from(at - now).ok());
         Ok(self.record(Call::Fail(task, kind, message.to_owned())))
     }
 
@@ -386,6 +392,10 @@ enum Behaviour {
     Permanent,
     /// Never returns, and notes when the context's cancellation fires.
     AwaitCancel,
+    /// Not ready yet; asks to be retried after the duration.
+    NotReady(Duration),
+    /// A transient failure with a retry hint.
+    RetryAfter(Duration),
 }
 
 struct TestSection {
@@ -494,6 +504,10 @@ impl Section for TestSection {
                 Ok(())
             }
             Behaviour::Permanent => Err(SectionError::permanent("partition bounds are invalid")),
+            Behaviour::NotReady(after) => Err(SectionError::not_ready("export pending", after)),
+            Behaviour::RetryAfter(after) => {
+                Err(SectionError::transient("rate limited").retry_after(after))
+            }
             Behaviour::AwaitCancel => {
                 // Detached, as work that outlives the task's abort would be.
                 let (cancel, cancelled) = (cx.cancel.clone(), Arc::clone(&self.cancelled));
@@ -1457,4 +1471,49 @@ async fn a_lost_lease_fires_the_extract_cancellation() {
     })
     .await;
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_that_is_not_ready_is_deferred_with_its_hint() {
+    let task = extract_task(0);
+    let id = task.id;
+    let h = start(
+        FakeStore::new(vec![task], Beat::Extend),
+        TestSection::new(Behaviour::NotReady(Duration::from_secs(120))),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("fail", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::NotReady,
+            "export pending".to_owned()
+        )]
+    );
+    let hinted = store.hinted.lock().expect("lock").expect("a hint");
+    assert!(
+        hinted > Duration::from_secs(119) && hinted <= Duration::from_secs(120),
+        "{hinted:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transient_failure_passes_its_retry_hint_to_the_store() {
+    let h = start(
+        FakeStore::new(vec![extract_task(0)], Beat::Extend),
+        TestSection::new(Behaviour::RetryAfter(Duration::from_secs(30))),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("fail", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(matches!(
+        store.calls().as_slice(),
+        [Call::Fail(_, FailureKind::Transient, _)]
+    ));
+    let hinted = store.hinted.lock().expect("lock").expect("a hint");
+    assert!(hinted > Duration::from_secs(29), "{hinted:?}");
 }

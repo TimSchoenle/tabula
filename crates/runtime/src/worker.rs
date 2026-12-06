@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::extract::{extract_part, part_key, sections_prefix};
-use crate::metrics::{LEASE_LOST, TASK_DURATION, TASK_FAILURES, TASKS_CLAIMED};
+use crate::metrics::{LEASE_LOST, TASK_DEFERRALS, TASK_DURATION, TASK_FAILURES, TASKS_CLAIMED};
 use tabula_archive::PartKey;
 
 /// Most ended jobs one pass sweeps; the rest wait for the next pass.
@@ -207,7 +207,8 @@ struct Inner {
 #[derive(Debug)]
 enum Outcome {
     Done(Completion),
-    Failed(FailureKind, String),
+    /// How it failed, why, and the earliest the source wants to be asked again.
+    Failed(FailureKind, String, Option<Duration>),
     /// The lease is gone; another claim owns the task now.
     Lost,
     /// The job ended; the store cancelled the task at the heartbeat.
@@ -617,18 +618,25 @@ impl Inner {
                 self.settle(task.id, store.complete(task.id, task.lease, done, now))
                     .await
             }
-            Outcome::Failed(kind, message) => {
-                ::metrics::counter!(TASK_FAILURES, "class" => class.clone()).increment(1);
-                tracing::warn!(
-                    task = %task.id,
-                    phase = task.phase.as_str(),
-                    ?kind,
-                    error = %message,
-                    "tabula task failed"
-                );
+            Outcome::Failed(kind, message, retry_after) => {
+                if kind == FailureKind::NotReady {
+                    ::metrics::counter!(TASK_DEFERRALS, "section" => section.clone()).increment(1);
+                    tracing::debug!(task = %task.id, error = %message, "tabula task deferred");
+                } else {
+                    ::metrics::counter!(TASK_FAILURES, "class" => class.clone()).increment(1);
+                    tracing::warn!(
+                        task = %task.id,
+                        phase = task.phase.as_str(),
+                        ?kind,
+                        error = %message,
+                        "tabula task failed"
+                    );
+                }
+                let not_before =
+                    retry_after.and_then(|after| now.checked_add(after.try_into().ok()?));
                 self.settle(
                     task.id,
-                    store.fail(task.id, task.lease, kind, &message, now),
+                    store.fail(task.id, task.lease, kind, &message, not_before, now),
                 )
                 .await
             }
@@ -663,10 +671,10 @@ impl Inner {
         tokio::select! {
             joined = &mut *work => match joined {
                 Ok(Ok(done)) => Outcome::Done(done),
-                Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message),
+                Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message, err.retry_after),
                 Err(err) => {
                     tracing::error!(task = %task.id, error = %err, "tabula task panicked");
-                    Outcome::Failed(FailureKind::Transient, "task panicked".to_owned())
+                    Outcome::Failed(FailureKind::Transient, "task panicked".to_owned(), None)
                 }
             },
             stop = &mut *beat => {
@@ -1124,6 +1132,7 @@ fn failure_kind(err: &SectionError) -> FailureKind {
     match err.kind {
         SectionErrorKind::Permanent => FailureKind::Permanent,
         SectionErrorKind::Transient => FailureKind::Transient,
+        SectionErrorKind::NotReady => FailureKind::NotReady,
     }
 }
 

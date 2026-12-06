@@ -182,6 +182,12 @@ pub struct PgStoreConfig {
     pub retry_base: Duration,
     /// Longest retry delay.
     pub retry_max: Duration,
+    /// Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a
+    /// hostile `Retry-After` cannot park a task for years.
+    pub retry_after_max: Duration,
+    /// How long after its creation a job without a deadline may keep deferring tasks whose
+    /// source is not ready; a job with a deadline defers until the deadline instead.
+    pub max_defer: Duration,
 }
 
 impl Default for PgStoreConfig {
@@ -190,6 +196,8 @@ impl Default for PgStoreConfig {
             max_in_flight_per_job: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(300),
+            retry_after_max: Duration::from_hours(1),
+            max_defer: Duration::from_hours(7 * 24),
         }
     }
 }
@@ -229,6 +237,59 @@ impl PgJobStore {
             .retry_base
             .saturating_mul(1u32 << exp)
             .min(self.config.retry_max)
+    }
+
+    /// A section's retry hint, capped at `retry_after_max` from `now`.
+    fn hinted(
+        &self,
+        not_before: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError> {
+        let cap = expires(now, self.config.retry_after_max)?;
+        Ok(not_before.map(|at| at.clamp(now, cap)))
+    }
+
+    /// Requeues a task whose source is not ready, giving back the attempt its claim took, or
+    /// fails it once the wait would pass the job's deadline or `max_defer` after its creation.
+    async fn defer(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        task: Uuid,
+        locked: &Locked,
+        message: &str,
+        not_before: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let retry_at = match self.hinted(not_before, now)? {
+            Some(at) => at,
+            None => expires(now, self.config.retry_base)?,
+        };
+        let created_at = sqlx::query_scalar!(
+            "SELECT created_at FROM tabula.jobs WHERE id = $1",
+            locked.job.id
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(backend)?;
+        let limit = match locked.job.deadline {
+            Some(deadline) => deadline,
+            None => expires(created_at, self.config.max_defer)?,
+        };
+        if retry_at > limit {
+            let message = format!("{message} (still not ready at the job's deferral limit)");
+            return fail_final(tx, task, locked, &message, now).await;
+        }
+        requeue(tx, task, locked, Some(message), retry_at, now).await?;
+        sqlx::query!(
+            "UPDATE tabula.tasks
+             SET attempts = GREATEST(attempts - 1, 0), deferrals = deferrals + 1
+             WHERE id = $1",
+            task,
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(backend)?;
+        Ok(())
     }
 
     /// Repairs one expired lease, skipping it if another transaction holds its job or task.
@@ -1697,6 +1758,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         lease_id: LeaseId,
         kind: FailureKind,
         message: &str,
+        not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
@@ -1709,10 +1771,14 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         if !locked.runnable() {
             // Requeueing would strand the task: the claim never takes tasks of an ended job.
             cancel_leased(&mut tx, task.as_uuid(), &locked, now).await?;
+        } else if kind == FailureKind::NotReady {
+            self.defer(&mut tx, task.as_uuid(), &locked, message, not_before, now)
+                .await?;
         } else if kind == FailureKind::Permanent || locked.attempts >= locked.max_attempts {
             fail_final(&mut tx, task.as_uuid(), &locked, message, now).await?;
         } else {
-            let retry_at = expires(now, self.backoff(locked.attempts))?;
+            let backoff = expires(now, self.backoff(locked.attempts))?;
+            let retry_at = backoff.max(self.hinted(not_before, now)?.unwrap_or(backoff));
             requeue(
                 &mut tx,
                 task.as_uuid(),

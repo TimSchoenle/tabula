@@ -178,6 +178,8 @@ pub enum FailureKind {
     Transient,
     /// Fails the task and its job at once.
     Permanent,
+    /// Requeued without spending an attempt, until the deferral limit passes.
+    NotReady,
 }
 
 /// Counts of what one reap pass changed.
@@ -321,7 +323,10 @@ pub trait JobStore: Send + Sync {
 
     /// Records a failed attempt. A [`FailureKind::Transient`] failure is retried with backoff
     /// until the attempts run out; a [`FailureKind::Permanent`] one, or the last attempt, fails
-    /// the task and its job at once. On a job that already ended the task is cancelled instead,
+    /// the task and its job at once. A [`FailureKind::NotReady`] one is requeued without
+    /// spending the attempt, and fails the task and its job once it would wait past the job's
+    /// deadline or the store's deferral limit. A retry waits until `not_before` if that is
+    /// later than the backoff, within a store-defined cap. On a job that already ended the task is cancelled instead,
     /// except the `Deliver` task of a `Succeeded` export that was not withdrawn (its artifacts
     /// purged on request, see `end_subject_exports`): it is retried like any other task, and
     /// when it fails for good it fails alone, leaving the job `Succeeded` (the volumes exist and
@@ -332,6 +337,7 @@ pub trait JobStore: Send + Sync {
         lease_id: LeaseId,
         kind: FailureKind,
         message: &str,
+        not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError>;
 
