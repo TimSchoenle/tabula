@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks t SET deadline = j.deadline\n             FROM tabula.jobs j\n             WHERE j.id = $1 AND t.job_id = j.id AND t.deadline IS DISTINCT FROM j.deadline",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7b7d2a3f2f6cae0ba7187feac3087eccdf4181fffe762d192f2fdafbea800918"
+}

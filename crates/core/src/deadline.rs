@@ -53,17 +53,19 @@ pub struct ExtensionReason(String);
 
 /// A blank reason, or one longer than [`MAX_REASON_CHARS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("an extension reason is 1 to {MAX_REASON_CHARS} characters, not blank")]
+#[error("an extension reason is 1 to {MAX_REASON_CHARS} characters, not blank, without NUL")]
 pub struct InvalidReason;
 
 impl ExtensionReason {
     /// A reason from `text`.
     ///
     /// # Errors
-    /// [`InvalidReason`] if `text` is blank or longer than [`MAX_REASON_CHARS`] characters.
+    /// [`InvalidReason`] if `text` is blank, longer than [`MAX_REASON_CHARS`] characters, or
+    /// holds a NUL character, which Postgres text cannot store.
     pub fn new(text: impl Into<String>) -> Result<Self, InvalidReason> {
         let text = text.into();
-        if text.trim().is_empty() || text.chars().count() > MAX_REASON_CHARS {
+        if text.trim().is_empty() || text.chars().count() > MAX_REASON_CHARS || text.contains('\0')
+        {
             return Err(InvalidReason);
         }
         Ok(Self(text))

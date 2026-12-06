@@ -617,6 +617,29 @@ pub async fn an_objection_withdraws_a_scheduled_lift<S: RestrictionStore + ?Size
     assert!(lifted.is_empty(), "the withdrawn lift still ran");
 }
 
+/// A lift and a fresh restriction of the same purpose commit together in one transaction.
+pub async fn a_lift_and_a_new_restriction_commit_together<S: RestrictionStore + ?Sized>(store: &S) {
+    let push = new_restriction("s6", "notify.push", RestrictionBasis::Restriction);
+    let old = restrict(store, &push).await;
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .lift(tx.as_mut(), old, "superseded", t0() + time::Duration::DAY)
+        .await
+        .expect("lift")
+        .expect("in force");
+    let renewed = store
+        .restrict(tx.as_mut(), &push, t0() + time::Duration::DAY)
+        .await
+        .expect("restrict");
+    store.commit(tx).await.expect("commit");
+    assert_ne!(renewed, old, "a lifted restriction is not renewed in place");
+    let active = store.active_for(&subject("s6")).await.expect("active");
+    assert_eq!(
+        active.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![renewed]
+    );
+}
+
 /// The same subject id in another tenant is another subject.
 pub async fn restrictions_are_kept_per_tenant<S: RestrictionStore + ?Sized>(store: &S) {
     let acme = TenantId::new("acme").expect("a valid tenant");
@@ -683,6 +706,7 @@ macro_rules! restriction_store_conformance {
             an_uncommitted_restriction_is_not_in_force,
             a_scheduled_lift_waits_until_due,
             an_objection_withdraws_a_scheduled_lift,
+            a_lift_and_a_new_restriction_commit_together,
             restrictions_are_kept_per_tenant
         );
     };

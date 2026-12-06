@@ -179,43 +179,76 @@ fn expected_len(plaintext: u64, unversioned: bool) -> u64 {
     header + PREFIX + plaintext + TAG * plaintext.div_ceil(CHUNK).max(1)
 }
 
-/// The whole plaintext, or `None` if the stream did not complete.
-fn drain(opened: Result<ByteStream, OpenError>) -> Option<Vec<u8>> {
-    let body = opened.ok()?;
-    let chunks: Vec<std::io::Result<Bytes>> = block_on(body.collect());
-    let mut out = Vec::new();
-    for chunk in chunks {
-        out.extend_from_slice(&chunk.ok()?);
-    }
-    Some(out)
+/// What an open yielded: every byte before the stream ended or failed, and whether it ended
+/// without an error.
+struct Drained {
+    bytes: Vec<u8>,
+    complete: bool,
 }
 
-/// Applies the input's damage; whether anything changed.
-fn damage(stored: &mut Vec<u8>, plan: &Plan) -> bool {
+impl Drained {
+    /// The whole plaintext, if the stream completed.
+    fn whole(&self) -> Option<&[u8]> {
+        self.complete.then_some(self.bytes.as_slice())
+    }
+}
+
+fn drain(opened: Result<ByteStream, OpenError>) -> Drained {
+    let Ok(body) = opened else {
+        return Drained {
+            bytes: Vec::new(),
+            complete: false,
+        };
+    };
+    let chunks: Vec<std::io::Result<Bytes>> = block_on(body.collect());
+    let mut bytes = Vec::new();
+    for chunk in chunks {
+        match chunk {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(_) => {
+                return Drained {
+                    bytes,
+                    complete: false,
+                };
+            }
+        }
+    }
+    Drained {
+        bytes,
+        complete: true,
+    }
+}
+
+/// Applies the input's damage.
+fn damage(stored: &mut Vec<u8>, plan: &Plan) {
     let len = u64::try_from(stored.len()).expect("fits");
     let mut flips: HashMap<u64, u32> = HashMap::new();
     for pos in &plan.flips {
         *flips.entry(pos % len).or_default() += 1;
     }
-    let mut damaged = false;
-    // Two flips of one byte cancel out.
     for (at, count) in flips {
         if count % 2 == 1 {
             stored[usize::try_from(at).expect("below a usize length")] ^= 1;
-            damaged = true;
         }
     }
     if let Some(cut) = plan.truncate
         && cut < u64::try_from(stored.len()).expect("fits")
     {
         stored.truncate(usize::try_from(cut).expect("shorter than a usize"));
-        damaged = true;
     }
-    if !plan.append.is_empty() {
-        stored.extend_from_slice(&plan.append);
-        damaged = true;
+    stored.extend_from_slice(&plan.append);
+}
+
+/// Whether `yielded`, read from `start`, is the original plaintext there.
+fn is_original(plaintext: &[u8], start: u64, yielded: &[u8]) -> bool {
+    if yielded.is_empty() {
+        return true;
     }
-    damaged
+    let start = usize::try_from(start).unwrap_or(usize::MAX);
+    start
+        .checked_add(yielded.len())
+        .and_then(|end| plaintext.get(start..end))
+        .is_some_and(|original| original == yielded)
 }
 
 /// Runs one input. Panics on a finding.
@@ -247,7 +280,11 @@ pub fn check(data: &str) {
         "sealed length of {n} bytes"
     );
 
-    let damaged = damage(&mut stored, &plan) || plan.recorded.is_some_and(|r| r != n);
+    // Damaged means the stored bytes differ, which damage that undoes itself (a truncation and
+    // the same bytes appended again) does not.
+    let sealed_bytes = stored.clone();
+    damage(&mut stored, &plan);
+    let damaged = stored != sealed_bytes || plan.recorded.is_some_and(|r| r != n);
     let recorded = plan.recorded.unwrap_or(n);
     let blobs = OneBlob {
         bytes: stored,
@@ -265,11 +302,18 @@ pub fn check(data: &str) {
     };
 
     let whole = drain(block_on(open_volume(&blobs, &FixedKey, &sealed)));
+    assert!(
+        is_original(&plan.plaintext, 0, &whole.bytes),
+        "an open yielded bytes that are not the original"
+    );
     if plan.other_volume || damaged {
-        assert!(whole.is_none(), "a damaged or misbound volume opened whole");
+        assert!(
+            whole.whole().is_none(),
+            "a damaged or misbound volume opened whole"
+        );
     } else {
         assert!(
-            whole.as_deref() == Some(plan.plaintext.as_slice()),
+            whole.whole() == Some(plan.plaintext.as_slice()),
             "an intact volume did not open to its plaintext"
         );
     }
@@ -279,28 +323,32 @@ pub fn check(data: &str) {
             &blobs, &FixedKey, &sealed, start, end,
         )));
         let stop = end.min(recorded);
+        // Whatever else happens, no byte a range read yields is anything but the original.
+        assert!(
+            is_original(&plan.plaintext, start, &part.bytes),
+            "range {start}..{end} yielded bytes that are not the original"
+        );
         if plan.other_volume {
-            assert!(part.is_none(), "a range of another volume opened");
+            assert!(part.whole().is_none(), "a range of another volume opened");
         } else if !damaged {
             if start >= stop {
-                assert!(part.is_none(), "an empty range {start}..{end} opened");
+                assert!(
+                    part.whole().is_none(),
+                    "an empty range {start}..{end} opened"
+                );
             } else {
                 let want = &plan.plaintext
                     [usize::try_from(start).expect("fits")..usize::try_from(stop).expect("fits")];
                 assert!(
-                    part.as_deref() == Some(want),
+                    part.whole() == Some(want),
                     "range {start}..{end} of an intact volume"
                 );
             }
-        } else if let Some(bytes) = part {
-            let original = start < stop
-                && stop <= n
-                && bytes[..]
-                    == plan.plaintext[usize::try_from(start).expect("fits")
-                        ..usize::try_from(stop).expect("fits")];
+        } else if let Some(bytes) = part.whole() {
+            let len = u64::try_from(bytes.len()).expect("fits");
             assert!(
-                original,
-                "range {start}..{end} of a damaged volume returned bytes that are not the original"
+                start < stop && stop <= n && len == stop - start,
+                "range {start}..{end} of a damaged volume completed with the wrong length"
             );
         }
     }

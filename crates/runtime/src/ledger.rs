@@ -245,24 +245,24 @@ impl LedgerKeeper {
         }
     }
 
-    /// One pass: sweep both copies, then copy what the objects lack.
+    /// One pass: copy what the objects lack, then sweep both copies.
+    ///
+    /// Copying comes first, and an entry counts as copied only under its own object (tenant,
+    /// month and digest), so an older object of the same subject that is about to be swept never
+    /// stands in for a newer entry.
     ///
     /// # Errors
     /// The first store or blob-store failure; the next pass retries.
     pub async fn pass(&self) -> Result<LedgerReport, LedgerError> {
         let now = self.clock.now();
         let cutoff = now - self.retention;
-        let mut report = LedgerReport {
-            swept_entries: self.store.sweep_erasures(cutoff).await?,
-            swept_objects: self.ledger.sweep(cutoff).await?,
-            ..LedgerReport::default()
-        };
-        let recorded = self.ledger.recorded().await?;
+        let objects: BTreeSet<BlobKey> = self.ledger.objects().await?.into_iter().collect();
+        let mut report = LedgerReport::default();
         let mut after: Option<LedgerEntry> = None;
         loop {
             let page = self.store.erasures(after.as_ref(), PAGE).await?;
             for entry in &page {
-                if !recorded.contains(&(entry.tenant.clone(), entry.digest.clone())) {
+                if !objects.contains(&object_for(entry)?) {
                     self.ledger.append(entry).await?;
                     report.copied += 1;
                 }
@@ -274,13 +274,20 @@ impl LedgerKeeper {
                 _ => break,
             }
         }
+        report.swept_entries = self.store.sweep_erasures(cutoff).await?;
+        report.swept_objects = self.ledger.sweep(cutoff).await?;
         Ok(report)
     }
 
     /// Runs a pass every interval until `shutdown`.
     pub async fn run(&self, shutdown: CancellationToken) {
         while !shutdown.is_cancelled() {
-            match self.pass().await {
+            // A pass cut short loses nothing: the next one repeats what it did not finish.
+            let outcome = tokio::select! {
+                () = shutdown.cancelled() => return,
+                outcome = self.pass() => outcome,
+            };
+            match outcome {
                 Ok(report) if report != LedgerReport::default() => tracing::info!(
                     copied = report.copied,
                     swept_entries = report.swept_entries,
@@ -315,7 +322,8 @@ pub struct ReapplyReport {
 /// `candidates` are the subjects the host holds data of, such as every account id; only their
 /// digests are compared, so the ledger never has to name anyone. `job` builds each erasure job
 /// (its id, class and limits); its subject must be the candidate. Safe to run again: a subject
-/// already being erased is counted, not queued twice.
+/// already being erased is counted, not queued twice. Once that erasure finished, another run
+/// queues it again: run this once per restore.
 ///
 /// # Errors
 /// The first blob-store or store failure; subjects queued before it stay queued.

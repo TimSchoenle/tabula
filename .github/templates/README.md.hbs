@@ -125,7 +125,8 @@ table back, so `tabula_runtime::LedgerKeeper` copies it into the blob store
 (`ledger/<tenant>/<yyyy-mm>/<digest>.json`, which backups of the database do not include) and
 sweeps both copies after their retention. After a restore, `reapply_erasures` compares the
 digests of the subjects the host holds (every account id, say) with the blob copy and queues an
-erasure for each match; running it twice queues nothing twice. Keep the `LedgerKey` outside the
+erasure for each match. A run while that erasure is queued or running queues nothing new; a run
+after it finished queues it again, so run it once per restore. Keep the `LedgerKey` outside the
 database: without it the digests match nobody.
 
 ### Deadlines

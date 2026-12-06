@@ -575,3 +575,46 @@ async fn a_claim_carries_the_jobs_identifiers() {
         .expect("the plan task");
     assert_eq!(first.identifiers, identifiers);
 }
+
+/// Two transactions writing the same restriction: the second to commit must not put back the
+/// row the first replaced, such as a restriction an objection upgraded.
+#[tokio::test]
+async fn a_restriction_write_based_on_a_changed_row_is_refused() {
+    use tabula_core::{NewRestriction, Purpose, RestrictionBasis, RestrictionStore};
+
+    let store = MemoryStore::default();
+    let now = OffsetDateTime::now_utc();
+    let new = |basis| NewRestriction {
+        subject: subject(),
+        purpose: Purpose::new("recsys.profiling").expect("purpose"),
+        basis,
+        external_ref: None,
+    };
+    let mut tx = RestrictionStore::begin(&store).await.expect("begin");
+    let id = store
+        .restrict(tx.as_mut(), &new(RestrictionBasis::Restriction), now)
+        .await
+        .expect("restrict");
+    RestrictionStore::commit(&store, tx).await.expect("commit");
+
+    let mut stale = RestrictionStore::begin(&store).await.expect("begin");
+    store
+        .restrict(stale.as_mut(), &new(RestrictionBasis::Restriction), now)
+        .await
+        .expect("restrict");
+    let mut objection = RestrictionStore::begin(&store).await.expect("begin");
+    store
+        .restrict(objection.as_mut(), &new(RestrictionBasis::Objection), now)
+        .await
+        .expect("restrict");
+    RestrictionStore::commit(&store, objection)
+        .await
+        .expect("commit");
+
+    assert!(
+        RestrictionStore::commit(&store, stale).await.is_err(),
+        "a write based on the row before the objection committed"
+    );
+    let row = store.get(id).await.expect("get").expect("restriction");
+    assert_eq!(row.basis, RestrictionBasis::Objection);
+}

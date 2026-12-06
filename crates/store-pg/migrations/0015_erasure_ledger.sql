@@ -13,14 +13,16 @@ CREATE INDEX erasure_ledger_erased_at_idx
     ON tabula.erasure_ledger (erased_at, tenant_id, subject_digest);
 
 -- Art. 12(3) GDPR: the deadline may be extended once, by at most two further months, with the
--- reason told to the subject. The original deadline is kept to bound the extension.
+-- reason told to the subject. The original deadline is kept to bound the extension. The checks
+-- are added NOT VALID, so adding them scans no rows under this statement's exclusive lock; 0016
+-- validates them and 0017 builds the deadline index, neither blocking writes.
 ALTER TABLE tabula.jobs
     ADD COLUMN original_deadline    TIMESTAMPTZ,
     ADD COLUMN deadline_extended_at TIMESTAMPTZ,
-    ADD COLUMN extension_reason     TEXT CHECK (char_length(extension_reason) BETWEEN 1 AND 512),
+    ADD COLUMN extension_reason     TEXT,
+    ADD CONSTRAINT jobs_extension_reason_length
+        CHECK (char_length(extension_reason) BETWEEN 1 AND 512) NOT VALID,
     ADD CONSTRAINT jobs_extension_complete CHECK (
         (deadline_extended_at IS NULL) = (extension_reason IS NULL)
         AND (deadline_extended_at IS NULL) = (original_deadline IS NULL)
-    );
-CREATE INDEX jobs_due_idx ON tabula.jobs (deadline, id)
-    WHERE deadline IS NOT NULL AND status IN ('queued', 'running');
+    ) NOT VALID;

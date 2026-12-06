@@ -10,8 +10,9 @@ use crate::id::{JobId, SubjectRef};
 use crate::namespace::{Namespace, SubjectIdentifiers};
 use crate::section::SectionError;
 
-/// What [`SubjectResolver::resolve`] works on.
-#[derive(Clone, Debug)]
+/// What [`SubjectResolver::resolve`] works on. Its `Debug` leaves out the subject and the
+/// identifiers, which are personal data.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ResolveContext<'a> {
     /// The data subject.
@@ -48,6 +49,17 @@ impl<'a> ResolveContext<'a> {
             job,
             cancel,
         }
+    }
+}
+
+impl std::fmt::Debug for ResolveContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveContext")
+            .field("known", &self.known.namespaces().collect::<Vec<_>>())
+            .field("wanted", &self.wanted)
+            .field("as_of", &self.as_of)
+            .field("job", &self.job)
+            .finish_non_exhaustive()
     }
 }
 

@@ -64,7 +64,15 @@ const APPLIED: &[(i64, &str)] = &[
     ),
     (
         15,
-        "116907f32dae77932f41328cfd33362a40c2d023d537469b5ffeb4ce6c1cacf126eccd8baed7f35b6a3871c00d5bc02d",
+        "b2e1c2c0cae690eb9acf8493e4aa65b5f9f252dd1d7cb7fa78ea3542c7db5005390591d3a1c8df409e3e22f26e3680e9",
+    ),
+    (
+        16,
+        "7116fc3d58712b944b125876f37c3c6074a58d3c50394fc33a471acc1917f892c744f7defc93fca818aaffaabca131ef",
+    ),
+    (
+        17,
+        "b83b25b731784d41820917158fa8fed6db728282529fe3f86b5e06ed47e0516feadebe1037d8617e13c2b1854ce8eb41",
     ),
 ];
 

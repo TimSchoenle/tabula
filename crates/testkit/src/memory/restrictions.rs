@@ -27,10 +27,39 @@ fn checked_note(note: &str) -> Result<&str, StoreError> {
 /// A transaction from [`MemoryStore`]'s [`RestrictionStore::begin`]. Its writes are staged and
 /// apply together when it commits, and not at all when it is dropped. Reads inside it see its
 /// own writes.
-#[derive(Debug)]
+///
+/// Postgres would lock a row a transaction writes until it ends. Here each staged row remembers
+/// the committed row it was based on, and the commit refuses to apply if another transaction
+/// changed that row since: the caller retries against the current state.
 pub struct MemoryRestrictionTx {
     store: Uuid,
-    staged: BTreeMap<RestrictionId, Restriction>,
+    staged: BTreeMap<RestrictionId, Staged>,
+}
+
+/// A row a transaction wrote, and the committed row it read first (`None` for a new one).
+struct Staged {
+    base: Option<Restriction>,
+    row: Restriction,
+}
+
+impl std::fmt::Debug for MemoryRestrictionTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The rows name subjects and carry notes: only their number is shown.
+        f.debug_struct("MemoryRestrictionTx")
+            .field("staged", &self.staged.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryRestrictionTx {
+    /// Stages `row`, keeping the committed row it was first based on.
+    fn stage(&mut self, base: Option<Restriction>, row: Restriction) {
+        let base = match self.staged.remove(&row.id) {
+            Some(earlier) => earlier.base,
+            None => base,
+        };
+        self.staged.insert(row.id, Staged { base, row });
+    }
 }
 
 impl StoreTx for MemoryRestrictionTx {
@@ -58,16 +87,18 @@ impl MemoryStore {
             .ok_or_else(|| corrupt("the transaction is not this store's"))
     }
 
-    /// The restriction as the transaction sees it: its own write, else the committed row.
+    /// The restriction as the transaction sees it, its own write or else the committed row, and
+    /// the committed row it is based on.
     fn staged_or_stored(
         &self,
         tx: &MemoryRestrictionTx,
         id: RestrictionId,
-    ) -> Result<Option<Restriction>, StoreError> {
-        if let Some(row) = tx.staged.get(&id) {
-            return Ok(Some(row.clone()));
+    ) -> Result<Option<(Option<Restriction>, Restriction)>, StoreError> {
+        if let Some(staged) = tx.staged.get(&id) {
+            return Ok(Some((staged.base.clone(), staged.row.clone())));
         }
-        Ok(self.lock()?.restrictions.get(&id).cloned())
+        let stored = self.lock()?.restrictions.get(&id).cloned();
+        Ok(stored.map(|row| (Some(row.clone()), row)))
     }
 }
 
@@ -80,9 +111,11 @@ impl RestrictionStore for MemoryStore {
         }))
     }
 
-    /// Applies the staged writes. Postgres would make a second transaction restricting the same
-    /// purpose wait for the first and then return its restriction; this store refuses that
-    /// commit with [`StoreError::Backend`] instead, so the caller retries.
+    /// Applies the staged writes, or none of them. Where Postgres would make a second
+    /// transaction wait for the first and then act on the row the first left, this store
+    /// refuses the second's commit with [`StoreError::Backend`]: when a row it wrote changed
+    /// since it read it, or when another restriction in force now holds the same purpose for the
+    /// same subject. The caller retries against the current state.
     async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError> {
         let tx = tx
             .into_any()
@@ -91,19 +124,32 @@ impl RestrictionStore for MemoryStore {
             .filter(|tx| tx.store == self.id)
             .ok_or_else(|| corrupt("the transaction is not this store's"))?;
         let mut state = self.lock()?;
-        for row in tx.staged.values() {
+        let conflict =
+            || StoreError::Backend("a concurrent transaction changed the same restriction".into());
+        for (id, staged) in &tx.staged {
+            if state.restrictions.get(id) != staged.base.as_ref() {
+                return Err(conflict());
+            }
+        }
+        // Checked against the state the commit leaves: committed rows with this transaction's
+        // writes in place, so a lift and a fresh restriction of the same purpose commit together.
+        let after = |id: &RestrictionId| tx.staged.get(id).map(|s| &s.row);
+        for staged in tx.staged.values() {
+            let row = &staged.row;
             let taken = row.is_active()
                 && state
                     .restrictions
                     .values()
+                    .map(|r| after(&r.id).unwrap_or(r))
+                    .chain(tx.staged.values().map(|s| &s.row))
                     .any(|r| r.id != row.id && same_slot(r, &row.subject, &row.purpose));
             if taken {
-                return Err(StoreError::Backend(
-                    "a concurrent transaction restricted the same purpose".to_owned(),
-                ));
+                return Err(conflict());
             }
         }
-        state.restrictions.extend(tx.staged);
+        for (id, staged) in tx.staged {
+            state.restrictions.insert(id, staged.row);
+        }
         Ok(())
     }
 
@@ -117,10 +163,10 @@ impl RestrictionStore for MemoryStore {
         let staged = tx
             .staged
             .values()
-            .find(|r| same_slot(r, &new.subject, &new.purpose))
-            .cloned();
+            .find(|s| same_slot(&s.row, &new.subject, &new.purpose))
+            .map(|s| (s.base.clone(), s.row.clone()));
         let existing = match staged {
-            Some(row) => Some(row),
+            Some(pair) => Some(pair),
             None => self
                 .lock()?
                 .restrictions
@@ -128,10 +174,10 @@ impl RestrictionStore for MemoryStore {
                 .find(|r| {
                     same_slot(r, &new.subject, &new.purpose) && !tx.staged.contains_key(&r.id)
                 })
-                .cloned(),
+                .map(|r| (Some(r.clone()), r.clone())),
         };
-        let row = match existing {
-            Some(mut row) => {
+        let (base, row) = match existing {
+            Some((base, mut row)) => {
                 // An objection asks for more than a restriction and withdraws a scheduled lift,
                 // which answered the restriction only.
                 if new.basis == RestrictionBasis::Objection
@@ -141,22 +187,25 @@ impl RestrictionStore for MemoryStore {
                     row.lift_due_at = None;
                     row.lift_note = None;
                 }
-                row
+                (base, row)
             }
-            None => Restriction {
-                id: RestrictionId::new(),
-                subject: new.subject.clone(),
-                purpose: new.purpose.clone(),
-                basis: new.basis,
-                since: at,
-                lifted_at: None,
-                lift_due_at: None,
-                lift_note: None,
-                external_ref: new.external_ref.clone(),
-            },
+            None => (
+                None,
+                Restriction {
+                    id: RestrictionId::new(),
+                    subject: new.subject.clone(),
+                    purpose: new.purpose.clone(),
+                    basis: new.basis,
+                    since: at,
+                    lifted_at: None,
+                    lift_due_at: None,
+                    lift_note: None,
+                    external_ref: new.external_ref.clone(),
+                },
+            ),
         };
         let id = row.id;
-        tx.staged.insert(id, row);
+        tx.stage(base, row);
         Ok(id)
     }
 
@@ -169,7 +218,7 @@ impl RestrictionStore for MemoryStore {
     ) -> Result<Option<Restriction>, StoreError> {
         let note = checked_note(note)?;
         let tx = self.own_restriction_tx(tx)?;
-        let Some(mut row) = self.staged_or_stored(tx, id)? else {
+        let Some((base, mut row)) = self.staged_or_stored(tx, id)? else {
             return Ok(None);
         };
         if !row.is_active() || row.lift_due_at.is_some() {
@@ -177,7 +226,7 @@ impl RestrictionStore for MemoryStore {
         }
         row.lift_due_at = Some(due.max(row.since));
         row.lift_note = Some(note.to_owned());
-        tx.staged.insert(id, row.clone());
+        tx.stage(base, row.clone());
         Ok(Some(row))
     }
 
@@ -205,7 +254,7 @@ impl RestrictionStore for MemoryStore {
     ) -> Result<Option<Restriction>, StoreError> {
         let note = checked_note(note)?;
         let tx = self.own_restriction_tx(tx)?;
-        let Some(mut row) = self.staged_or_stored(tx, id)? else {
+        let Some((base, mut row)) = self.staged_or_stored(tx, id)? else {
             return Ok(None);
         };
         if !row.is_active() {
@@ -213,7 +262,7 @@ impl RestrictionStore for MemoryStore {
         }
         row.lifted_at = Some(at.max(row.since));
         row.lift_note = Some(note.to_owned());
-        tx.staged.insert(id, row.clone());
+        tx.stage(base, row.clone());
         Ok(Some(row))
     }
 

@@ -133,16 +133,21 @@ impl PgJobStore {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        // The queue orders by deadline: the job's waiting tasks move with it.
+        tx.commit().await.map_err(backend)?;
+        // The queue orders by deadline, so the job's tasks move with it. Only after the job row
+        // is released: a claim holds a queued task while it waits for the job row, and waiting
+        // for that task while holding the job would deadlock (see the lock order in `lib.rs`).
+        // The tasks copy the job's deadline as it is now, so a crash before this leaves them
+        // ordered by the earlier deadline, which only schedules them sooner.
         sqlx::query!(
-            "UPDATE tabula.tasks SET deadline = $2 WHERE job_id = $1",
+            "UPDATE tabula.tasks t SET deadline = j.deadline
+             FROM tabula.jobs j
+             WHERE j.id = $1 AND t.job_id = j.id AND t.deadline IS DISTINCT FROM j.deadline",
             job.as_uuid(),
-            until,
         )
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
         .map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
         Ok(ExtendOutcome::Extended)
     }
 
