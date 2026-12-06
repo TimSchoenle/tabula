@@ -1,4 +1,5 @@
-//! Test harness: one reused Postgres container, one fresh migrated database per test.
+//! Test harness: one reused Postgres container (or the server `TABULA_TEST_DATABASE_URL` names,
+//! without a database path), one fresh migrated database per test.
 //!
 //! Also compiled into `tabula-runtime`'s integration tests by path, so keep it free of anything
 //! specific to this crate's tests.
@@ -25,7 +26,7 @@ const DB_PREFIX: &str = "tabula_test_";
 const STALE_AFTER: Duration = Duration::from_secs(3600);
 
 struct Shared {
-    _container: ContainerAsync<Postgres>,
+    _container: Option<ContainerAsync<Postgres>>,
     base_url: String,
 }
 
@@ -39,6 +40,16 @@ fn unix_secs() -> u64 {
 
 async fn shared() -> &'static Shared {
     PG.get_or_init(|| async {
+        // A server the caller runs, such as a CI service container: one shared by every test
+        // process, so no process races another to create the container (nextest runs each test
+        // in its own process). Give it at least 512 MB of shared memory, as below.
+        if let Ok(base_url) = std::env::var("TABULA_TEST_DATABASE_URL") {
+            sweep(&base_url).await;
+            return Shared {
+                _container: None,
+                base_url,
+            };
+        }
         // A stopped container of the same name blocks both reuse and creation, so start it
         // first; the command fails harmlessly when no such container exists. Two test binaries
         // starting cold both try to create it, and the loser fails on the taken name; by its
@@ -82,7 +93,7 @@ async fn shared() -> &'static Shared {
         let base_url = format!("postgres://postgres:postgres@{host}:{port}");
         sweep(&base_url).await;
         Shared {
-            _container: container,
+            _container: Some(container),
             base_url,
         }
     })
