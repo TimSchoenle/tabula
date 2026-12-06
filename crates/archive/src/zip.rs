@@ -42,10 +42,24 @@ fn deflate_bound(bytes: u64) -> u64 {
 }
 
 /// Writer options. `force_zip64` exists so a test reaches the ZIP64 records without 4 GiB of data.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ZipOptions {
     pub(crate) force_zip64: bool,
+    /// DEFLATE level, 0 (no compression) to 9 (smallest).
+    pub(crate) level: u32,
 }
+
+impl Default for ZipOptions {
+    fn default() -> Self {
+        Self {
+            force_zip64: false,
+            level: DEFAULT_LEVEL,
+        }
+    }
+}
+
+/// zlib's own default: most of level 9's ratio at a fraction of its time.
+pub(crate) const DEFAULT_LEVEL: u32 = 6;
 
 struct Entry {
     name: String,
@@ -126,7 +140,7 @@ impl ZipWriter {
             size: 0,
             compressed: 0,
             crc: Crc::new(),
-            deflate: DeflateEncoder::new(Vec::new(), Compression::default()),
+            deflate: DeflateEncoder::new(Vec::new(), Compression::new(self.options.level)),
         });
         self.offset += appended(out, before);
         Ok(())
@@ -365,6 +379,31 @@ mod tests {
     }
 
     #[test]
+    fn every_level_reads_back_and_a_higher_one_is_smaller() {
+        let text = "a line of an export that repeats\n"
+            .repeat(4096)
+            .into_bytes();
+        let entries = vec![("rows.ndjson".to_owned(), text)];
+        let size = |level| {
+            let archive = build(
+                ZipOptions {
+                    level,
+                    ..ZipOptions::default()
+                },
+                &entries,
+            );
+            assert_reads_back(&archive, &entries);
+            archive.len()
+        };
+        let sizes: Vec<usize> = (0..=9).map(size).collect();
+        assert!(
+            sizes[0] > sizes[1],
+            "level 0 stores, level 1 compresses: {sizes:?}"
+        );
+        assert!(sizes[1] >= sizes[9], "{sizes:?}");
+    }
+
+    #[test]
     fn entries_read_back_and_stay_within_their_bound() {
         let entries = vec![
             ("empty".to_owned(), Vec::new()),
@@ -386,7 +425,13 @@ mod tests {
             ("a".to_owned(), b"alpha".to_vec()),
             ("b".to_owned(), noise(70_000)),
         ];
-        let archive = build(ZipOptions { force_zip64: true }, &entries);
+        let archive = build(
+            ZipOptions {
+                force_zip64: true,
+                ..ZipOptions::default()
+            },
+            &entries,
+        );
         assert!(archive.windows(4).any(|w| w == b"PK\x06\x06"));
         assert_reads_back(&archive, &entries);
     }
