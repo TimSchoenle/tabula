@@ -1,7 +1,7 @@
 -- Processing restrictions (GDPR Art. 18) and objections (Art. 21): which purposes a subject's
 -- data may no longer be used for. Hosts join this table at every processing site, so the
 -- partial index below is the one each of those anti-joins uses.
-CREATE TABLE dsr.processing_restrictions (
+CREATE TABLE tabula.processing_restrictions (
     id UUID PRIMARY KEY,
     subject_ref TEXT NOT NULL CHECK (length(subject_ref) BETWEEN 1 AND 256),
     -- Host-defined; validated by the engine's `Purpose`, repeated here so no writer can bypass it.
@@ -22,14 +22,14 @@ CREATE TABLE dsr.processing_restrictions (
 -- At most one restriction in force per subject and purpose; also what every enforcement
 -- anti-join (`purpose = $1 AND subject_ref = …`) is served by.
 CREATE UNIQUE INDEX processing_restrictions_active_idx
-    ON dsr.processing_restrictions (purpose, subject_ref)
+    ON tabula.processing_restrictions (purpose, subject_ref)
     WHERE lifted_at IS NULL;
 
 -- What the due-lift pass scans.
 CREATE INDEX processing_restrictions_lift_due_idx
-    ON dsr.processing_restrictions (lift_due_at)
+    ON tabula.processing_restrictions (lift_due_at)
     WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL;
 
 -- A subject's own history, newest first.
 CREATE INDEX processing_restrictions_subject_idx
-    ON dsr.processing_restrictions (subject_ref, since DESC);
+    ON tabula.processing_restrictions (subject_ref, since DESC);

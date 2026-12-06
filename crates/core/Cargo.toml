@@ -1,12 +1,13 @@
 [package]
-name = "dsr-core"
-version = "0.1.0"
+name = "tabula-core"
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Data-subject-request engine: job and task types, state machine, and the traits hosts and stores implement."
-# Not published yet. The crate is kept free of host-application names so it can move to its own
-# repository later; it may depend on no host crate, which the host's repo lint enforces.
+# Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
 [dependencies]

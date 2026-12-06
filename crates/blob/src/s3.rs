@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
@@ -17,6 +16,7 @@ use object_store::{
     GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload, WriteMultipart,
 };
 use secrecy::{ExposeSecret as _, SecretString};
+use tabula_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use time::OffsetDateTime;
 
 /// Bytes buffered before an upload turns multipart, and the size of each part after that. S3
@@ -208,7 +208,7 @@ impl Drop for UploadGuard {
 /// The engine has no logger of its own, so a failed abort is printed for the operator; the
 /// bucket's `AbortIncompleteMultipartUpload` lifecycle rule is the backstop.
 fn tracing_abort_failed(error: &object_store::Error) {
-    eprintln!("dsr-blob: aborting a multipart upload failed: {error}");
+    eprintln!("tabula-blob: aborting a multipart upload failed: {error}");
 }
 
 /// Hands `chunk` to the upload at most a part at a time, waiting for capacity before each, so

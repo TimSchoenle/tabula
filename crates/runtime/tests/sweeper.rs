@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_blob::FsBlobStore;
-use dsr_core::{
-    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, Clock, KeyStream, PurgeClaim, PurgeReason,
-};
-use dsr_runtime::{PurgeAudit, SweepReport, Sweeper, SweeperConfig};
-use dsr_store_pg::{PgJobStore, PgStoreConfig};
 use futures::{StreamExt as _, stream};
 use sqlx::PgPool;
+use tabula_blob::FsBlobStore;
+use tabula_core::{
+    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, Clock, KeyStream, PurgeClaim, PurgeReason,
+};
+use tabula_runtime::{PurgeAudit, SweepReport, Sweeper, SweeperConfig};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -100,11 +100,11 @@ impl Drop for Rig {
 impl Rig {
     async fn new() -> Self {
         let pool = support::fresh_pool().await;
-        let dir = std::env::temp_dir().join(format!("dsr-sweeper-test-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("tabula-sweeper-test-{}", Uuid::new_v4()));
         let blobs = Arc::new(FsBlobStore::new(&dir).expect("blobs"));
         let job = Uuid::now_v7();
         sqlx::query(
-            "INSERT INTO dsr.jobs (id, kind, external_ref, status, as_of, singleton_class,
+            "INSERT INTO tabula.jobs (id, kind, external_ref, status, as_of, singleton_class,
                                    max_attempts, finished_at)
              VALUES ($1, 'export', 'r', 'succeeded', now(), 'control', 3, now())",
         )
@@ -149,7 +149,7 @@ impl Rig {
         let name = format!("v{volume}");
         self.put(&name).await;
         sqlx::query(
-            "INSERT INTO dsr.artifacts (id, job_id, volume, blob_key, wrapped_key, key_id, sha256,
+            "INSERT INTO tabula.artifacts (id, job_id, volume, blob_key, wrapped_key, key_id, sha256,
                                         bytes, created_at, expires_at, max_downloads, downloads,
                                         last_download_at)
              VALUES ($1, $2, $3, $4, '\\x01', 'k', repeat('a', 64), 1, now(), $5, 2, $6, $7)",
@@ -215,7 +215,7 @@ async fn expired_and_exhausted_artifacts_are_purged() {
         assert_eq!(rig.exists(name).await, kept, "{name}");
     }
     let unkeyed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM dsr.artifacts
+        "SELECT count(*) FROM tabula.artifacts
          WHERE purged_at IS NOT NULL AND wrapped_key IS NULL AND blob_deleted_at IS NOT NULL",
     )
     .fetch_one(&rig.pool)

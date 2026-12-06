@@ -3,10 +3,10 @@
 use aes_gcm::aead::{Aead as _, AeadInOut as _, KeyInit as _, Nonce, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use base64::Engine as _;
-use dsr_core::{KeyError, KeyProvider, WrappedKey};
 use rand::RngExt as _;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
+use tabula_core::{KeyError, KeyProvider, WrappedKey};
 
 /// Length of every key here: AES-256.
 pub(crate) const KEY_LEN: usize = 32;

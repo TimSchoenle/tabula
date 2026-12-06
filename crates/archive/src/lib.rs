@@ -2,8 +2,8 @@
 //!
 //! [`assemble`] turns a job's NDJSON parts into ZIP64 volumes with a manifest and a README built
 //! from each section's description, and seals each volume with chunked AES-256-GCM under a
-//! per-volume data key wrapped by a [`dsr_core::KeyProvider`]. [`open_volume`] and
-//! [`open_volume_range`] authenticate as they decrypt. See `crates/README.md`.
+//! per-volume data key wrapped by a [`tabula_core::KeyProvider`]. [`open_volume`] and
+//! [`open_volume_range`] authenticate as they decrypt. See `README.md`.
 
 mod assemble;
 mod keys;

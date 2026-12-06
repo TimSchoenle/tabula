@@ -1,11 +1,11 @@
 //! The archive's metric names, and their descriptions for the host's recorder.
 
 /// Plaintext size of each volume written.
-pub const ARTIFACT_BYTES: &str = "dsr_artifact_bytes";
+pub const ARTIFACT_BYTES: &str = "tabula_artifact_bytes";
 /// Time taken to assemble a job's volumes.
-pub const ASSEMBLE_DURATION: &str = "dsr_assemble_duration_seconds";
+pub const ASSEMBLE_DURATION: &str = "tabula_assemble_duration_seconds";
 /// Volumes opened for download.
-pub const DOWNLOADS: &str = "dsr_downloads_total";
+pub const DOWNLOADS: &str = "tabula_downloads_total";
 
 /// Registers descriptions for every series above. Call once after installing a recorder.
 pub fn describe() {

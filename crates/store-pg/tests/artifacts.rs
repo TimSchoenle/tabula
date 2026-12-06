@@ -7,13 +7,13 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dsr_core::{
+use sqlx::PgPool;
+use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, NewArtifact, NewJob, PurgeReason, ReapReport, Settle, StoreError,
     SubjectRef, TaskClass, TaskPhase, WorkerId, WorkerProfile, WrappedKey,
 };
-use dsr_store_pg::{MintOutcome, PgJobStore, PgStoreConfig, ResumeReport};
-use sqlx::PgPool;
+use tabula_store_pg::{MintOutcome, PgJobStore, PgStoreConfig, ResumeReport};
 use time::OffsetDateTime;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -216,10 +216,10 @@ async fn artifacts_and_the_job_transition_commit_together() {
     let (pool, store) = setup().await;
     let task = assembling(&store).await;
     for sql in [
-        "CREATE FUNCTION dsr.fault() RETURNS trigger LANGUAGE plpgsql AS
+        "CREATE FUNCTION tabula.fault() RETURNS trigger LANGUAGE plpgsql AS
          $$ BEGIN RAISE EXCEPTION 'injected'; END $$",
-        "CREATE TRIGGER fault BEFORE UPDATE ON dsr.jobs FOR EACH ROW
-         WHEN (NEW.status = 'succeeded') EXECUTE FUNCTION dsr.fault()",
+        "CREATE TRIGGER fault BEFORE UPDATE ON tabula.jobs FOR EACH ROW
+         WHEN (NEW.status = 'succeeded') EXECUTE FUNCTION tabula.fault()",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(&pool)
@@ -236,7 +236,7 @@ async fn artifacts_and_the_job_transition_commit_together() {
     let volumes = store.artifacts(&[task.job_id]).await.expect("artifacts");
     assert!(!volumes.contains_key(&task.job_id));
 
-    sqlx::query("DROP TRIGGER fault ON dsr.jobs")
+    sqlx::query("DROP TRIGGER fault ON tabula.jobs")
         .execute(&pool)
         .await
         .expect("drop");
@@ -300,7 +300,7 @@ async fn resuming_queues_exactly_one_assemble_task_per_job() {
     for job in [first, second] {
         assert_eq!(status(&store, job).await, JobStatus::Running);
         let tasks: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM dsr.tasks WHERE job_id = $1 AND phase = 'assemble'",
+            "SELECT count(*) FROM tabula.tasks WHERE job_id = $1 AND phase = 'assemble'",
         )
         .bind(job.as_uuid())
         .fetch_one(&pool)
@@ -322,7 +322,7 @@ async fn resuming_queues_exactly_one_assemble_task_per_job() {
 async fn a_job_whose_parts_were_swept_is_not_resumed() {
     let (pool, store) = setup().await;
     let job = archive_pending(&store, "a").await;
-    sqlx::query("UPDATE dsr.jobs SET blob_sweeps = 1")
+    sqlx::query("UPDATE tabula.jobs SET blob_sweeps = 1")
         .execute(&pool)
         .await
         .expect("sweep");
@@ -406,7 +406,7 @@ async fn a_purge_shreds_the_key_and_voids_tickets() {
     assert_eq!(store.redeem_ticket("d", t0()).await, Ok(None));
     assert_eq!(mint(&store, job, 1, "e").await, MintOutcome::Unavailable);
     let keys: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM dsr.artifacts WHERE wrapped_key IS NOT NULL")
+        sqlx::query_scalar("SELECT count(*) FROM tabula.artifacts WHERE wrapped_key IS NOT NULL")
             .fetch_one(&pool)
             .await
             .expect("count");
@@ -616,7 +616,7 @@ async fn claiming_a_purge_shreds_the_key_after_the_drain() {
     let (pool, store) = setup().await;
     let job = exported(&store).await;
     download(&store, job, 1).await;
-    sqlx::query("UPDATE dsr.artifacts SET expires_at = $1")
+    sqlx::query("UPDATE tabula.artifacts SET expires_at = $1")
         .bind(at(1))
         .execute(&pool)
         .await
@@ -628,7 +628,7 @@ async fn claiming_a_purge_shreds_the_key_after_the_drain() {
     assert_eq!(early.iter().map(|c| c.volume).collect::<Vec<_>>(), [2]);
     // Only the claimed volume lost its key; the one still draining keeps it.
     let keyed: Vec<i32> = sqlx::query_scalar(
-        "SELECT volume FROM dsr.artifacts WHERE wrapped_key IS NOT NULL ORDER BY volume",
+        "SELECT volume FROM tabula.artifacts WHERE wrapped_key IS NOT NULL ORDER BY volume",
     )
     .fetch_all(&pool)
     .await
@@ -640,7 +640,7 @@ async fn claiming_a_purge_shreds_the_key_after_the_drain() {
         .expect("claim");
     assert_eq!(later.iter().map(|c| c.volume).collect::<Vec<_>>(), [1]);
     let keys: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM dsr.artifacts WHERE wrapped_key IS NOT NULL")
+        sqlx::query_scalar("SELECT count(*) FROM tabula.artifacts WHERE wrapped_key IS NOT NULL")
             .fetch_one(&pool)
             .await
             .expect("count");
@@ -669,7 +669,7 @@ async fn a_sweep_of_a_job_that_runs_again_is_not_recorded() {
         .record_blob_sweep(due[0], at(61))
         .await
         .expect("record");
-    let sweeps: i32 = sqlx::query_scalar("SELECT blob_sweeps FROM dsr.jobs")
+    let sweeps: i32 = sqlx::query_scalar("SELECT blob_sweeps FROM tabula.jobs")
         .fetch_one(&pool)
         .await
         .expect("count");
@@ -729,12 +729,13 @@ async fn purging_an_export_cancels_its_queued_delivery() {
         .cancel_or_purge(job, PENDING, t0())
         .await
         .expect("purge");
-    let deliver: String =
-        sqlx::query_scalar("SELECT status FROM dsr.tasks WHERE job_id = $1 AND phase = 'deliver'")
-            .bind(job.as_uuid())
-            .fetch_one(&pool)
-            .await
-            .expect("deliver");
+    let deliver: String = sqlx::query_scalar(
+        "SELECT status FROM tabula.tasks WHERE job_id = $1 AND phase = 'deliver'",
+    )
+    .bind(job.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .expect("deliver");
     assert_eq!(deliver, "cancelled");
     assert!(try_claim(&store).await.is_none());
 }
@@ -784,7 +785,7 @@ async fn a_leased_delivery_of_a_withdrawn_export_is_never_requeued() {
                 store.reap(at(31)).await.expect("reap");
             }
         }
-        let status: String = sqlx::query_scalar("SELECT status FROM dsr.tasks WHERE id = $1")
+        let status: String = sqlx::query_scalar("SELECT status FROM tabula.tasks WHERE id = $1")
             .bind(deliver.id.as_uuid())
             .fetch_one(&pool)
             .await
@@ -816,7 +817,7 @@ async fn the_last_download_time_never_moves_back() {
         assert!(grant.is_some());
     }
     let last: Option<OffsetDateTime> =
-        sqlx::query_scalar("SELECT last_download_at FROM dsr.artifacts WHERE volume = 1")
+        sqlx::query_scalar("SELECT last_download_at FROM tabula.artifacts WHERE volume = 1")
             .fetch_one(&pool)
             .await
             .expect("last");

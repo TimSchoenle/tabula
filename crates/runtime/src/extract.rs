@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use dsr_core::{
+use futures::stream;
+use sha2::{Digest as _, Sha256};
+use tabula_core::{
     BlobKey, BlobStore, ByteStream, JobId, LeaseId, PartRecord, Partition, RowSink, Section,
     SectionError, SectionErrorKind, SubjectRef,
 };
-use futures::stream;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
 /// Chunks buffered between the section and the blob writer.
@@ -191,7 +191,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use std::time::Duration;
 
-    use dsr_core::{BlobError, BlobMeta, ErasePolicy, ExportPolicy, KeyStream, SectionInfo};
+    use tabula_core::{BlobError, BlobMeta, ErasePolicy, ExportPolicy, KeyStream, SectionInfo};
     use time::OffsetDateTime;
 
     use super::*;

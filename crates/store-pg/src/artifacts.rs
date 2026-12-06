@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_core::{
+use sqlx::{Postgres, Transaction};
+use tabula_core::{
     ArtifactId, ArtifactStore, JobId, JobKind, JobStatus, JobStore as _, NewArtifact, OrphanLock,
     PurgeClaim, PurgeReason, StoreError, SubjectRef, WrappedKey,
 };
-use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -99,7 +99,7 @@ pub(crate) async fn insert_artifacts(
 ) -> Result<(), StoreError> {
     for artifact in artifacts {
         sqlx::query!(
-            "INSERT INTO dsr.artifacts
+            "INSERT INTO tabula.artifacts
                  (id, job_id, volume, blob_key, wrapped_key, key_id, sha256, bytes, created_at,
                   expires_at, max_downloads)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -136,7 +136,7 @@ impl PgJobStore {
             SummaryRow,
             r#"SELECT id, job_id, volume, sha256, bytes, expires_at,
                       max_downloads - downloads AS "downloads_left!", first_download_at, purged_at
-               FROM dsr.artifacts WHERE job_id = ANY($1) ORDER BY job_id, volume"#,
+               FROM tabula.artifacts WHERE job_id = ANY($1) ORDER BY job_id, volume"#,
             &ids,
         )
         .fetch_all(&self.pool)
@@ -182,7 +182,7 @@ impl PgJobStore {
             r#"SELECT a.id,
                       (a.purged_at IS NULL AND a.expires_at > $4 AND a.downloads < a.max_downloads)
                           AS "available!"
-               FROM dsr.artifacts a JOIN dsr.jobs j ON j.id = a.job_id
+               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
                WHERE a.job_id = $1 AND a.volume = $2 AND j.subject_ref = $3
                FOR SHARE OF a"#,
             job.as_uuid(),
@@ -200,8 +200,8 @@ impl PgJobStore {
             return Ok(MintOutcome::Unavailable);
         }
         sqlx::query!(
-            "DELETE FROM dsr.download_tickets WHERE digest IN (
-                 SELECT digest FROM dsr.download_tickets WHERE expires_at <= $1
+            "DELETE FROM tabula.download_tickets WHERE digest IN (
+                 SELECT digest FROM tabula.download_tickets WHERE expires_at <= $1
                  FOR UPDATE SKIP LOCKED
              )",
             now,
@@ -210,7 +210,7 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "INSERT INTO dsr.download_tickets (digest, artifact_id, subject_ref, expires_at)
+            "INSERT INTO tabula.download_tickets (digest, artifact_id, subject_ref, expires_at)
              VALUES ($1, $2, $3, $4)",
             digest,
             artifact.id,
@@ -238,7 +238,7 @@ impl PgJobStore {
         // Deleting is what makes the ticket single-use: of two concurrent redemptions, only one
         // gets the row back.
         let ticket = sqlx::query!(
-            "DELETE FROM dsr.download_tickets WHERE digest = $1
+            "DELETE FROM tabula.download_tickets WHERE digest = $1
              RETURNING artifact_id, subject_ref, expires_at",
             digest,
         )
@@ -250,12 +250,12 @@ impl PgJobStore {
         };
         let granted = if ticket.expires_at > now {
             sqlx::query!(
-                r#"UPDATE dsr.artifacts a
+                r#"UPDATE tabula.artifacts a
                    SET downloads = a.downloads + 1,
                        -- Never backwards: concurrent redemptions commit in any order.
                        last_download_at = GREATEST(a.last_download_at, $2),
                        first_download_at = COALESCE(a.first_download_at, $2)
-                   FROM dsr.jobs j
+                   FROM tabula.jobs j
                    WHERE a.id = $1 AND j.id = a.job_id AND j.subject_ref = $3
                      AND a.purged_at IS NULL AND a.expires_at > $2
                      AND a.downloads < a.max_downloads
@@ -312,7 +312,7 @@ impl PgJobStore {
         subject: &SubjectRef,
     ) -> Result<(), sqlx::Error> {
         sqlx::query!(
-            "DELETE FROM dsr.download_tickets WHERE subject_ref = $1",
+            "DELETE FROM tabula.download_tickets WHERE subject_ref = $1",
             subject.as_str(),
         )
         .execute(exec)
@@ -336,7 +336,7 @@ impl PgJobStore {
         // Tickets before artifacts, the order a redemption takes them in. A ticket minted in
         // between is worthless: redeeming checks the artifact.
         sqlx::query!(
-            "DELETE FROM dsr.download_tickets t USING dsr.artifacts a
+            "DELETE FROM tabula.download_tickets t USING tabula.artifacts a
              WHERE a.id = t.artifact_id AND a.job_id = $1",
             job.as_uuid(),
         )
@@ -344,7 +344,7 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         let purged = sqlx::query!(
-            "UPDATE dsr.artifacts
+            "UPDATE tabula.artifacts
              SET purged_at = $2, purge_reason = 'requested', wrapped_key = NULL,
                  purge_claim = NULL, purge_claim_until = NULL
              WHERE job_id = $1 AND purged_at IS NULL",
@@ -360,7 +360,7 @@ impl PgJobStore {
         // retried or requeued, though a notification it is already sending cannot be recalled.
         // The job row comes last: nothing that holds a job row may wait for a queued task.
         sqlx::query!(
-            "UPDATE dsr.tasks SET status = 'cancelled', updated_at = $2
+            "UPDATE tabula.tasks SET status = 'cancelled', updated_at = $2
              WHERE job_id = $1 AND phase = 'deliver' AND status = 'queued'",
             job.as_uuid(),
             now,
@@ -369,7 +369,7 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "UPDATE dsr.jobs SET delivery_withdrawn = true, updated_at = $2
+            "UPDATE tabula.jobs SET delivery_withdrawn = true, updated_at = $2
              WHERE id = $1 AND kind = 'export' AND NOT delivery_withdrawn",
             job.as_uuid(),
             now,
@@ -388,7 +388,7 @@ impl PgJobStore {
     /// [`StoreError::Backend`].
     pub async fn refund_download(&self, artifact: ArtifactId) -> Result<(), StoreError> {
         sqlx::query!(
-            "UPDATE dsr.artifacts
+            "UPDATE tabula.artifacts
              SET downloads = downloads - 1,
                  first_download_at = CASE WHEN downloads > 1 THEN first_download_at END
              WHERE id = $1 AND purged_at IS NULL AND downloads > 0",
@@ -441,7 +441,7 @@ impl PgJobStore {
         now: OffsetDateTime,
     ) -> Result<u64, StoreError> {
         Ok(sqlx::query!(
-            "UPDATE dsr.jobs SET status = 'cancelled', error = NULL, updated_at = $3
+            "UPDATE tabula.jobs SET status = 'cancelled', error = NULL, updated_at = $3
              WHERE id = $1 AND kind = 'export' AND status = 'failed' AND error = $2",
             job.as_uuid(),
             resumable,
@@ -465,7 +465,7 @@ impl PgJobStore {
         now: OffsetDateTime,
     ) -> Result<u64, StoreError> {
         let jobs = sqlx::query_scalar!(
-            "SELECT id FROM dsr.jobs WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
+            "SELECT id FROM tabula.jobs WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
             subject.as_str(),
         )
         .fetch_all(&self.pool)
@@ -498,7 +498,7 @@ impl PgJobStore {
     ) -> Result<ResumeReport, StoreError> {
         // Newest first: of a subject's jobs only the newest is resumed.
         let waiting = sqlx::query!(
-            "SELECT id, subject_ref FROM dsr.jobs
+            "SELECT id, subject_ref FROM tabula.jobs
              WHERE kind = 'export' AND status = 'failed' AND error = $1
              ORDER BY created_at DESC, id DESC",
             error,
@@ -514,27 +514,27 @@ impl PgJobStore {
             crate::lock_active(&mut tx, JobKind::Export, &subject).await?;
             let resumed = sqlx::query_scalar!(
                 "WITH job AS (
-                     SELECT j.id FROM dsr.jobs j
+                     SELECT j.id FROM tabula.jobs j
                      WHERE j.id = $1 AND j.status = 'failed' AND j.error = $2
                        AND j.blob_sweeps = 0 AND NOT j.blob_sweep_begun
                        AND NOT EXISTS (
-                           SELECT 1 FROM dsr.jobs other
+                           SELECT 1 FROM tabula.jobs other
                            WHERE other.kind = 'export' AND other.subject_ref = $3
                              AND other.status IN ('queued', 'running'))
                        AND NOT EXISTS (
-                           SELECT 1 FROM dsr.jobs newer
+                           SELECT 1 FROM tabula.jobs newer
                            WHERE newer.kind = 'export' AND newer.subject_ref = $3
                              AND (newer.created_at, newer.id) > (j.created_at, j.id))
                      FOR UPDATE
                  ), task AS (
-                     UPDATE dsr.tasks t
+                     UPDATE tabula.tasks t
                      SET status = 'queued', attempts = 0, last_error = NULL, available_at = $4,
                          updated_at = $4
                      FROM job
                      WHERE t.job_id = job.id AND t.phase = 'assemble' AND t.status = 'failed'
                      RETURNING t.job_id
                  )
-                 UPDATE dsr.jobs j
+                 UPDATE tabula.jobs j
                  SET status = 'running', error = NULL, finished_at = NULL, updated_at = $4
                  FROM task WHERE j.id = task.job_id
                  RETURNING j.id",
@@ -551,7 +551,7 @@ impl PgJobStore {
                 report.resumed += 1;
             } else {
                 report.expired += sqlx::query!(
-                    "UPDATE dsr.jobs SET error = $3, updated_at = $4
+                    "UPDATE tabula.jobs SET error = $3, updated_at = $4
                      WHERE id = $1 AND status = 'failed' AND error = $2",
                     job.id,
                     error,
@@ -583,13 +583,13 @@ impl OrphanLock for PgOrphanLock {
     ) -> Result<Vec<String>, StoreError> {
         sqlx::query_scalar!(
             r#"SELECT k.key AS "key!" FROM unnest($1::text[]) AS k (key)
-               WHERE NOT EXISTS (SELECT 1 FROM dsr.parts p WHERE p.blob_key = k.key)
+               WHERE NOT EXISTS (SELECT 1 FROM tabula.parts p WHERE p.blob_key = k.key)
                  AND NOT EXISTS (
-                     SELECT 1 FROM dsr.artifacts a
+                     SELECT 1 FROM tabula.artifacts a
                      WHERE a.blob_key = k.key
                        AND (a.blob_deleted_at IS NULL OR a.blob_deleted_at >= $2))
                  AND NOT EXISTS (
-                     SELECT 1 FROM dsr.jobs j
+                     SELECT 1 FROM tabula.jobs j
                      WHERE j.id::text = split_part(k.key, '/', 2)
                        AND j.status IN ('queued', 'running'))"#,
             keys,
@@ -612,14 +612,14 @@ impl ArtifactStore for PgJobStore {
     ) -> Result<Vec<PurgeClaim>, StoreError> {
         let claim = Uuid::now_v7();
         let rows = sqlx::query!(
-            r#"UPDATE dsr.artifacts a
+            r#"UPDATE tabula.artifacts a
                SET purge_claim = $1, purge_claim_until = $2,
                    purged_at = COALESCE(a.purged_at, $3), wrapped_key = NULL,
                    purge_reason = COALESCE(a.purge_reason,
                                            CASE WHEN a.expires_at <= $3 THEN 'expired'
                                                 ELSE 'exhausted' END)
                WHERE a.id IN (
-                   SELECT id FROM dsr.artifacts
+                   SELECT id FROM tabula.artifacts
                    WHERE blob_deleted_at IS NULL
                      AND (purge_claim_until IS NULL OR purge_claim_until <= $3)
                      AND (purged_at IS NOT NULL
@@ -661,7 +661,7 @@ impl ArtifactStore for PgJobStore {
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let done = sqlx::query!(
-            "UPDATE dsr.artifacts
+            "UPDATE tabula.artifacts
              SET purged_at = COALESCE(purged_at, $3), purge_reason = COALESCE(purge_reason, $4),
                  wrapped_key = NULL, blob_deleted_at = $3, purge_claim = NULL,
                  purge_claim_until = NULL
@@ -680,7 +680,7 @@ impl ArtifactStore for PgJobStore {
     async fn lock_orphans(&self) -> Result<Option<Box<dyn OrphanLock>>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let locked = sqlx::query_scalar!(
-            r#"SELECT pg_try_advisory_xact_lock(hashtextextended('dsr.orphans', 0)) AS "locked!""#
+            r#"SELECT pg_try_advisory_xact_lock(hashtextextended('tabula.orphans', 0)) AS "locked!""#
         )
         .fetch_one(&mut *tx)
         .await

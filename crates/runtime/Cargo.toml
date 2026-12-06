@@ -1,40 +1,43 @@
 [package]
-name = "dsr-runtime"
-version = "0.1.0"
+name = "tabula-runtime"
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Worker runtime for the data-subject-request engine: profiles, claims, heartbeats, retries and shutdown."
-# Not published yet. Depends only on `dsr-*` crates; never on a crate of the host application.
+# Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
-# Opt-in: the runtime test needs Docker (an ephemeral Postgres for `dsr-store-pg`).
+# Opt-in: the runtime test needs Docker (an ephemeral Postgres for `tabula-store-pg`).
 [features]
 integration = []
 
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
-dsr-core = { path = "../core" }
+tabula-core = { path = "../core" }
 futures = { workspace = true }
 metrics = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
 async-trait = { workspace = true }
-dsr-blob = { path = "../blob" }
-dsr-store-pg = { path = "../store-pg" }
+tabula-blob = { path = "../blob" }
+tabula-store-pg = { path = "../store-pg" }
 sqlx = { workspace = true }
-# Same pins as `dsr-store-pg`, whose test harness this crate's test compiles in by path.
-testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
-testcontainers = { version = "=0.27.3", features = ["reusable-containers"] }
+# `tabula-store-pg`'s test harness is compiled into this crate's test by path.
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers = { workspace = true, features = ["reusable-containers"] }
 
 [lints]
 workspace = true

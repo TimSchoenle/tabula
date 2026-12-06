@@ -1,24 +1,25 @@
 [package]
-name = "dsr-blob"
-version = "0.1.0"
+name = "tabula-blob"
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Filesystem and S3-compatible blob stores for the data-subject-request engine."
-# Not published yet. Depends only on `dsr-core`; never on a crate of the host application.
+# Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
-dsr-core = { path = "../core" }
+tabula-core = { path = "../core" }
 futures = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 uuid = { workspace = true }
 # The S3 backend. Only `aws`: no default `fs` (this crate has its own), no other cloud. Chosen
-# over a hand-written SigV4 client because it adds five crates to the tree (reqwest 0.13,
-# aws-lc-rs, chrono and base64 are already here) and keeps request signing out of this repo.
+# over a hand-written SigV4 client to keep request signing out of this repository.
 # 0.14.2 at least: earlier 0.14 releases skip the abort when a part fails during `finish`.
 object_store = { version = "0.14.2", default-features = false, features = ["aws"], optional = true }
 secrecy = { workspace = true, optional = true }
@@ -30,7 +31,8 @@ s3 = ["dep:object_store", "dep:secrecy"]
 integration = ["s3"]
 
 [dev-dependencies]
-testcontainers = { version = "=0.27.3", features = ["reusable-containers"] }
+tokio = { workspace = true, features = ["full"] }
+testcontainers = { workspace = true, features = ["reusable-containers"] }
 
 [lints]
 workspace = true

@@ -1,11 +1,11 @@
 //! Worker runtime for the data-subject-request engine: profiles, claims, heartbeats, retries and
 //! shutdown.
 //!
-//! A [`Worker`] claims tasks matching its [`dsr_core::WorkerProfile`] from a
-//! [`dsr_core::JobStore`], runs each phase (plan, extract, assemble, erase, verify, deliver,
+//! A [`Worker`] claims tasks matching its [`tabula_core::WorkerProfile`] from a
+//! [`tabula_core::JobStore`], runs each phase (plan, extract, assemble, erase, verify, deliver,
 //! finalize) through the host's sections, [`Finisher`] and [`Finalizer`], and keeps its lease
 //! alive while it works. The [`Sweeper`] deletes expired deliverables and orphaned blobs. The
-//! integration guide is `crates/README.md`.
+//! integration guide is `README.md`.
 
 mod extract;
 pub mod metrics;

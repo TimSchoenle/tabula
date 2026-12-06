@@ -1,9 +1,9 @@
 -- When an export's delivery finished; the job itself ends when its artifacts are recorded.
-ALTER TABLE dsr.jobs ADD COLUMN delivered_at TIMESTAMPTZ;
+ALTER TABLE tabula.jobs ADD COLUMN delivered_at TIMESTAMPTZ;
 
-CREATE TABLE dsr.artifacts (
+CREATE TABLE tabula.artifacts (
     id                UUID PRIMARY KEY,
-    job_id            UUID NOT NULL REFERENCES dsr.jobs (id) ON DELETE CASCADE,
+    job_id            UUID NOT NULL REFERENCES tabula.jobs (id) ON DELETE CASCADE,
     volume            INTEGER NOT NULL CHECK (volume >= 1),
     blob_key          TEXT NOT NULL,
     -- Cleared at the purge, which makes the sealed blob unreadable before it is deleted.
@@ -31,20 +31,20 @@ CREATE TABLE dsr.artifacts (
 );
 
 -- What the sweeper still has to delete.
-CREATE INDEX artifacts_unswept_idx ON dsr.artifacts (expires_at) WHERE blob_deleted_at IS NULL;
-CREATE INDEX artifacts_blob_idx ON dsr.artifacts (blob_key);
-CREATE INDEX parts_blob_idx ON dsr.parts (blob_key);
+CREATE INDEX artifacts_unswept_idx ON tabula.artifacts (expires_at) WHERE blob_deleted_at IS NULL;
+CREATE INDEX artifacts_blob_idx ON tabula.artifacts (blob_key);
+CREATE INDEX parts_blob_idx ON tabula.parts (blob_key);
 
 -- Download tickets, by digest only. A row is one unused ticket: redeeming deletes it.
-CREATE TABLE dsr.download_tickets (
+CREATE TABLE tabula.download_tickets (
     digest      TEXT PRIMARY KEY,
-    artifact_id UUID NOT NULL REFERENCES dsr.artifacts (id) ON DELETE CASCADE,
+    artifact_id UUID NOT NULL REFERENCES tabula.artifacts (id) ON DELETE CASCADE,
     subject_ref TEXT NOT NULL,
     expires_at  TIMESTAMPTZ NOT NULL
 );
 
-CREATE INDEX download_tickets_artifact_idx ON dsr.download_tickets (artifact_id);
-CREATE INDEX download_tickets_expiry_idx ON dsr.download_tickets (expires_at);
+CREATE INDEX download_tickets_artifact_idx ON tabula.download_tickets (artifact_id);
+CREATE INDEX download_tickets_expiry_idx ON tabula.download_tickets (expires_at);
 
 -- The job behind each of a host's requests.
-CREATE INDEX jobs_external_ref_idx ON dsr.jobs (external_ref, kind, created_at DESC, id DESC);
+CREATE INDEX jobs_external_ref_idx ON tabula.jobs (external_ref, kind, created_at DESC, id DESC);

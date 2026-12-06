@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dsr_blob::{FsBlobStore, S3BlobStore, S3Settings};
-use dsr_core::{BlobError, BlobKey, BlobStore, ByteStream};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use object_store::ObjectStore as _;
 use secrecy::SecretString;
+use tabula_blob::{FsBlobStore, S3BlobStore, S3Settings};
+use tabula_core::{BlobError, BlobKey, BlobStore, ByteStream};
 use testcontainers::core::{ExecCommand, IntoContainerPort as _};
 use testcontainers::runners::AsyncRunner as _;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt as _, ReuseDirective};
@@ -21,8 +21,8 @@ use uuid::Uuid;
 /// Pinned by digest like every image in `deploy/docker-compose.yml`.
 const IMAGE: &str = "rustfs/rustfs";
 const TAG: &str = "1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
-const ACCESS: &str = "dsrconformance";
-const SECRET: &str = "dsr-conformance-secret-0123456789";
+const ACCESS: &str = "tabulaconformance";
+const SECRET: &str = "tabula-conformance-secret-0123456789";
 /// Larger than the backend's first part, so the multipart path runs.
 const MULTIPART_BYTES: usize = 9 * 1024 * 1024;
 
@@ -34,7 +34,7 @@ struct Server {
 /// One named container, reused across runs like the Postgres harness's: a static is never
 /// dropped, so a container owned only by this process would outlive every run. Reuse bounds the
 /// leak to this one container, and [`sweep_buckets`] removes what earlier runs left in it.
-const CONTAINER: &str = "dsr-test-rustfs";
+const CONTAINER: &str = "tabula-test-rustfs";
 const BUCKET_PREFIX: &str = "t-";
 /// Buckets of a run still in progress must survive; older ones are left by exited binaries.
 const STALE_AFTER: Duration = Duration::from_secs(3600);
@@ -56,7 +56,7 @@ async fn try_signed_curl(
         "--aws-sigv4",
         "aws:amz:us-east-1:s3",
         "--user",
-        "dsrconformance:dsr-conformance-secret-0123456789",
+        "tabulaconformance:tabula-conformance-secret-0123456789",
     ];
     command.extend_from_slice(args);
     let mut result = container
@@ -229,7 +229,7 @@ impl Drop for Scratch {
 }
 
 fn fs_store() -> (FsBlobStore, Scratch) {
-    let dir = std::env::temp_dir().join(format!("dsr-blob-conformance-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("tabula-blob-conformance-{}", Uuid::new_v4()));
     let store = FsBlobStore::new(&dir).expect("fs store");
     (store, Scratch(dir))
 }

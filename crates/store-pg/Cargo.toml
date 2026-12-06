@@ -1,11 +1,13 @@
 [package]
-name = "dsr-store-pg"
-version = "0.1.0"
+name = "tabula-store-pg"
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
 rust-version.workspace = true
-description = "Postgres job store for the data-subject-request engine, in its own `dsr` schema."
-# Not published yet. Depends only on `dsr-core`; never on a crate of the host application.
+license.workspace = true
+repository.workspace = true
+description = "Postgres job store for the data-subject-request engine, in its own `tabula` schema."
+# Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
 # Opt-in: the store tests need Docker (an ephemeral Postgres container).
@@ -14,20 +16,20 @@ integration = []
 
 [dependencies]
 async-trait = { workspace = true }
-dsr-core = { path = "../core" }
+tabula-core = { path = "../core" }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
 futures = { workspace = true }
-# Postgres for the `integration` tests, started directly rather than through a host test
-# harness, which the boundary rule bans here. `reusable-containers` keeps one container across
-# test binaries.
-testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
-testcontainers = { version = "=0.27.3", features = ["reusable-containers"] }
+# Postgres for the `integration` tests. `reusable-containers` keeps one container across test
+# binaries.
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers = { workspace = true, features = ["reusable-containers"] }
 
 [lints]
 workspace = true

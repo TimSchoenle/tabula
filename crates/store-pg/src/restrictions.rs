@@ -1,7 +1,7 @@
 //! Processing restrictions: the Postgres [`RestrictionStore`].
 
 use async_trait::async_trait;
-use dsr_core::{
+use tabula_core::{
     NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId, RestrictionStore,
     StoreError, StoreTx, SubjectRef,
 };
@@ -77,21 +77,21 @@ impl RestrictionStore for PgJobStore {
         // that upgrades the basis withdraws a scheduled lift: that lift answered the
         // restriction, and the objection needs a decision of its own.
         let id = sqlx::query_scalar!(
-            "INSERT INTO dsr.processing_restrictions \
+            "INSERT INTO tabula.processing_restrictions \
                  (id, subject_ref, purpose, basis, since, external_ref) \
              VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT (purpose, subject_ref) WHERE lifted_at IS NULL \
              DO UPDATE SET basis = CASE WHEN EXCLUDED.basis = 'objection' \
                                         THEN 'objection' \
-                                        ELSE dsr.processing_restrictions.basis END, \
+                                        ELSE tabula.processing_restrictions.basis END, \
                  lift_due_at = CASE WHEN EXCLUDED.basis = 'objection' \
-                                         AND dsr.processing_restrictions.basis <> 'objection' \
+                                         AND tabula.processing_restrictions.basis <> 'objection' \
                                     THEN NULL \
-                                    ELSE dsr.processing_restrictions.lift_due_at END, \
+                                    ELSE tabula.processing_restrictions.lift_due_at END, \
                  lift_note = CASE WHEN EXCLUDED.basis = 'objection' \
-                                       AND dsr.processing_restrictions.basis <> 'objection' \
+                                       AND tabula.processing_restrictions.basis <> 'objection' \
                                   THEN NULL \
-                                  ELSE dsr.processing_restrictions.lift_note END \
+                                  ELSE tabula.processing_restrictions.lift_note END \
              RETURNING id",
             RestrictionId::new().as_uuid(),
             new.subject.as_str(),
@@ -117,7 +117,7 @@ impl RestrictionStore for PgJobStore {
         let tx = self.own_tx(tx)?;
         let row = sqlx::query_as!(
             Row,
-            "UPDATE dsr.processing_restrictions \
+            "UPDATE tabula.processing_restrictions \
              SET lift_due_at = GREATEST($2, since), lift_note = $3 \
              WHERE id = $1 AND lifted_at IS NULL AND lift_due_at IS NULL \
              RETURNING id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
@@ -136,7 +136,7 @@ impl RestrictionStore for PgJobStore {
         // Takes effect at the time announced, not at the time this pass happened to run.
         let rows = sqlx::query_as!(
             Row,
-            "UPDATE dsr.processing_restrictions \
+            "UPDATE tabula.processing_restrictions \
              SET lifted_at = lift_due_at \
              WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 \
              RETURNING id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
@@ -160,7 +160,7 @@ impl RestrictionStore for PgJobStore {
         let tx = self.own_tx(tx)?;
         let row = sqlx::query_as!(
             Row,
-            "UPDATE dsr.processing_restrictions \
+            "UPDATE tabula.processing_restrictions \
              SET lifted_at = GREATEST($2, since), lift_note = $3 \
              WHERE id = $1 AND lifted_at IS NULL \
              RETURNING id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
@@ -178,7 +178,7 @@ impl RestrictionStore for PgJobStore {
         let row = sqlx::query_as!(
             Row,
             "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref \
-             FROM dsr.processing_restrictions WHERE id = $1",
+             FROM tabula.processing_restrictions WHERE id = $1",
             id.as_uuid(),
         )
         .fetch_optional(&self.pool)
@@ -191,7 +191,7 @@ impl RestrictionStore for PgJobStore {
         let rows = sqlx::query_as!(
             Row,
             "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref \
-             FROM dsr.processing_restrictions \
+             FROM tabula.processing_restrictions \
              WHERE subject_ref = $1 AND lifted_at IS NULL \
              ORDER BY purpose",
             subject.as_str(),
@@ -206,7 +206,7 @@ impl RestrictionStore for PgJobStore {
         let rows = sqlx::query_as!(
             Row,
             "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref \
-             FROM dsr.processing_restrictions \
+             FROM tabula.processing_restrictions \
              WHERE subject_ref = $1 \
              ORDER BY since DESC, id DESC",
             subject.as_str(),
@@ -219,7 +219,7 @@ impl RestrictionStore for PgJobStore {
 
     async fn restricted_subjects(&self, purpose: &Purpose) -> Result<Vec<SubjectRef>, StoreError> {
         let refs = sqlx::query_scalar!(
-            "SELECT subject_ref FROM dsr.processing_restrictions \
+            "SELECT subject_ref FROM tabula.processing_restrictions \
              WHERE purpose = $1 AND lifted_at IS NULL \
              ORDER BY subject_ref",
             purpose.as_str(),

@@ -1,0 +1,12 @@
+# The lints that take a configured list. Lint levels live in `Cargo.toml`'s `[workspace.lints]`.
+# A path clippy cannot resolve is silently ignored, so prove a new entry fires before relying on it.
+
+disallowed-macros = [
+    { path = "std::dbg", reason = "debugging leftover that bypasses `tracing`. Use `tracing::debug!`" },
+    { path = "std::todo", reason = "a panic in production. Return an error, or do not merge the path" },
+    { path = "std::unimplemented", reason = "see `todo!`. A genuinely unreachable path is a documented `unreachable!`" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks a tokio worker thread. Use `tokio::time::sleep`" },
+]
