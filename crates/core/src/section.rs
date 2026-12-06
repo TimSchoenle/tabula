@@ -10,6 +10,50 @@ use tokio_util::sync::CancellationToken;
 
 use crate::id::{JobId, SubjectRef};
 use crate::model::{Partition, TaskClass};
+use crate::namespace::Namespace;
+
+/// What [`Section::plan`] works on.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PlanContext<'a> {
+    /// The data subject.
+    pub subject: &'a SubjectRef,
+    /// The subject's identifier in the section's [`Section::namespace`]; `None` for a section
+    /// without one.
+    pub identifier: Option<&'a str>,
+    /// When the job was requested. A retried plan sees the same value.
+    pub as_of: OffsetDateTime,
+    /// The job the task belongs to, for idempotency keys and logs.
+    pub job: JobId,
+    /// As [`ExtractContext::cancel`].
+    pub cancel: CancellationToken,
+}
+
+impl<'a> PlanContext<'a> {
+    /// A context for one plan attempt, with no identifier.
+    #[must_use]
+    pub const fn new(
+        subject: &'a SubjectRef,
+        as_of: OffsetDateTime,
+        job: JobId,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            subject,
+            identifier: None,
+            as_of,
+            job,
+            cancel,
+        }
+    }
+
+    /// Sets the subject's identifier in the section's namespace.
+    #[must_use]
+    pub const fn with_identifier(mut self, identifier: Option<&'a str>) -> Self {
+        self.identifier = identifier;
+        self
+    }
+}
 
 /// What [`Section::extract`] works on, and how it learns that it should stop.
 #[derive(Clone, Debug)]
@@ -17,6 +61,8 @@ use crate::model::{Partition, TaskClass};
 pub struct ExtractContext<'a> {
     /// The data subject.
     pub subject: &'a SubjectRef,
+    /// As [`PlanContext::identifier`].
+    pub identifier: Option<&'a str>,
     /// The partition to extract, as [`Section::plan`] returned it.
     pub partition: &'a Partition,
     /// When the job was requested. A source that can answer "as of" a time should use it, so a
@@ -45,12 +91,20 @@ impl<'a> ExtractContext<'a> {
     ) -> Self {
         Self {
             subject,
+            identifier: None,
             partition,
             as_of,
             job,
             attempt,
             cancel,
         }
+    }
+
+    /// Sets the subject's identifier in the section's namespace.
+    #[must_use]
+    pub const fn with_identifier(mut self, identifier: Option<&'a str>) -> Self {
+        self.identifier = identifier;
+        self
     }
 }
 
@@ -60,6 +114,8 @@ impl<'a> ExtractContext<'a> {
 pub struct EraseContext<'a> {
     /// The data subject.
     pub subject: &'a SubjectRef,
+    /// As [`PlanContext::identifier`].
+    pub identifier: Option<&'a str>,
     /// When the erasure was requested.
     pub as_of: OffsetDateTime,
     /// The job the task belongs to, for idempotency keys and logs.
@@ -82,11 +138,19 @@ impl<'a> EraseContext<'a> {
     ) -> Self {
         Self {
             subject,
+            identifier: None,
             as_of,
             job,
             attempt,
             cancel,
         }
+    }
+
+    /// Sets the subject's identifier in the section's namespace.
+    #[must_use]
+    pub const fn with_identifier(mut self, identifier: Option<&'a str>) -> Self {
+        self.identifier = identifier;
+        self
     }
 }
 
@@ -276,6 +340,16 @@ pub trait Section: Send + Sync {
         None
     }
 
+    /// The namespace of the identifier this section keys its data by, such as `email`. Its
+    /// plan, extract, erase and verify calls then get the job's identifier in that namespace as
+    /// `identifier` in their context; a job without one fails at planning, before any section
+    /// runs. `None`, the default, keys the section by [`SubjectRef::id`] alone.
+    ///
+    /// Must not change while jobs are in flight; its eraser uses the same namespace.
+    fn namespace(&self) -> Option<Namespace> {
+        None
+    }
+
     /// Splits the subject's data into partitions. Each partition becomes one extract task.
     ///
     /// Runs in a task of its own, in the section's class (see [`Section::task_class`]), so
@@ -286,11 +360,7 @@ pub trait Section: Send + Sync {
     ///
     /// # Errors
     /// The section's own failure; a permanent one fails the job without a retry.
-    async fn plan(
-        &self,
-        subject: &SubjectRef,
-        as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError>;
+    async fn plan(&self, cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError>;
 
     /// Streams the rows of `cx.partition` into `sink`. A retry starts the partition over.
     ///

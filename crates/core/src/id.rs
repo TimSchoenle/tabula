@@ -167,7 +167,7 @@ pub struct InvalidText {
 /// Maximum length of a [`SubjectRef`] or [`WorkerId`].
 const MAX_TEXT_LEN: usize = 256;
 
-fn validate_text(what: &'static str, value: &str) -> Result<(), InvalidText> {
+pub(crate) fn validate_text(what: &'static str, value: &str) -> Result<(), InvalidText> {
     if value.trim().is_empty() || value.len() > MAX_TEXT_LEN {
         return Err(InvalidText {
             what,

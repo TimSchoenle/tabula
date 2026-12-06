@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tabula_core::{
     BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, EraseContext, ErasePolicy,
     ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider,
-    LeaseId, NewArtifact, NewTask, ProfileError, Section, SectionEraser, SectionError,
+    LeaseId, NewArtifact, NewTask, PlanContext, ProfileError, Section, SectionEraser, SectionError,
     SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId,
     TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
@@ -830,7 +830,7 @@ impl Inner {
     ) -> Result<Completion, SectionError> {
         match task.phase {
             TaskPhase::Plan => self.plan(task).await,
-            TaskPhase::SectionPlan => self.plan_section(task).await,
+            TaskPhase::SectionPlan => self.plan_section(task, cancel).await,
             TaskPhase::Extract => {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
@@ -842,7 +842,8 @@ impl Inner {
                     task.job_id,
                     task.attempts,
                     cancel,
-                );
+                )
+                .with_identifier(identifier_for(section.as_ref(), task)?);
                 let extract = extract_part(
                     section.as_ref(),
                     &cx,
@@ -873,7 +874,8 @@ impl Inner {
                     task.job_id,
                     task.attempts,
                     cancel,
-                );
+                )
+                .with_identifier(identifier_for(section.as_ref(), task)?);
                 // Each batch is its own short transaction; the lease is kept by the heartbeat task
                 // between them, and a retry after a lost lease continues where this stopped.
                 while bounded(section.as_ref(), eraser.erase(&cx, partition)).await? > 0 {
@@ -891,7 +893,8 @@ impl Inner {
                     task.job_id,
                     task.attempts,
                     cancel,
-                );
+                )
+                .with_identifier(identifier_for(section.as_ref(), task)?);
                 if !bounded(section.as_ref(), eraser.verify_erased(&cx)).await? {
                     return Err(SectionError::transient(format!(
                         "section {} still holds the subject's data",
@@ -951,15 +954,24 @@ impl Inner {
     /// section's class, and the key the export's parts are sealed with.
     ///
     /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores.
+    ///
+    /// Fails permanently, before any section runs, when an exported section keys its data by a
+    /// namespace the job has no identifier in.
     async fn plan(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
         if task.kind == JobKind::Erase {
             return self.plan_erasure(task).await;
         }
         subject_of(task)?;
-        let next = self
+        let exported: Vec<_> = self
             .registry
             .iter()
             .filter(|section| section.export_policy() == ExportPolicy::Exported)
+            .collect();
+        for section in &exported {
+            identifier_for(section.as_ref(), task)?;
+        }
+        let next = exported
+            .into_iter()
             .map(|section| NewTask {
                 id: TaskId::new(),
                 phase: TaskPhase::SectionPlan,
@@ -991,10 +1003,15 @@ impl Inner {
     ///
     /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores, so
     /// it never duplicates work as long as [`Section::plan`] is deterministic.
-    async fn plan_section(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+    async fn plan_section(
+        &self,
+        task: &ClaimedTask,
+        cancel: CancellationToken,
+    ) -> Result<Completion, SectionError> {
         let section = self.section_of(task)?;
-        let subject = subject_of(task)?;
-        let partitions = bounded(section.as_ref(), section.plan(subject, task.as_of)).await?;
+        let cx = PlanContext::new(subject_of(task)?, task.as_of, task.job_id, cancel)
+            .with_identifier(identifier_for(section.as_ref(), task)?);
+        let partitions = bounded(section.as_ref(), section.plan(&cx)).await?;
         let next = partitions
             .into_iter()
             .enumerate()
@@ -1044,8 +1061,9 @@ impl Inner {
     /// level by level in the registry's erase order.
     ///
     /// Every section that is erased (`Explicit`, `External`, `Cascade`) must have an eraser, and
-    /// that is checked before anything is deleted. A `RetainedPseudonymised` section gets a task
-    /// only if it declares an eraser, that is, something to pseudonymise.
+    /// every section with an eraser an identifier in its namespace, if it names one; both are
+    /// checked before anything is deleted. A `RetainedPseudonymised` section gets a task only if
+    /// it declares an eraser, that is, something to pseudonymise.
     async fn plan_erasure(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
         let subject = subject_of(task)?;
         for section in self.registry.iter() {
@@ -1061,6 +1079,9 @@ impl Inner {
                     )));
                 }
             }
+        }
+        for name in self.registry.erase_levels().iter().flatten() {
+            identifier_for(self.section_for(name)?.as_ref(), task)?;
         }
         self.end_exports(subject).await?;
         let mut next = Vec::new();
@@ -1194,6 +1215,25 @@ fn failure_kind(err: &SectionError) -> FailureKind {
         SectionErrorKind::Transient => FailureKind::Transient,
         SectionErrorKind::NotReady => FailureKind::NotReady,
     }
+}
+
+/// The task's subject identifier in `section`'s namespace; `None` for a section without one.
+///
+/// A missing identifier is permanent: retrying cannot add it. The message names the section and
+/// the namespace, never an identifier.
+fn identifier_for<'a>(
+    section: &dyn Section,
+    task: &'a ClaimedTask,
+) -> Result<Option<&'a str>, SectionError> {
+    let Some(namespace) = section.namespace() else {
+        return Ok(None);
+    };
+    task.identifiers.get(&namespace).map(Some).ok_or_else(|| {
+        SectionError::permanent(format!(
+            "section {} keys its data by namespace {namespace}, and the job has no identifier in it",
+            section.name()
+        ))
+    })
 }
 
 fn subject_of(task: &ClaimedTask) -> Result<&SubjectRef, SectionError> {

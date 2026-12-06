@@ -10,6 +10,7 @@ use crate::artifact::NewArtifact;
 use crate::id::{JobId, LeaseId, SubjectRef, TaskId, WorkerId};
 use crate::keys::WrappedKey;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
+use crate::namespace::SubjectIdentifiers;
 use crate::profile::WorkerProfile;
 
 /// Outcome of [`JobStore::create_job_unless_active`].
@@ -52,6 +53,11 @@ pub struct NewJob {
     pub kind: JobKind,
     /// The data subject, if the job is about one.
     pub subject: Option<SubjectRef>,
+    /// The subject's identifiers in the namespaces its sections key their data by. Must hold
+    /// one for every exported (or, for an erasure, erasable) section that names a
+    /// [`crate::Section::namespace`], or the job fails at planning. Cleared with the subject
+    /// when it is erased.
+    pub identifiers: SubjectIdentifiers,
     /// The host's request id. Opaque to the engine.
     pub external_ref: String,
     /// Lower runs first.
@@ -151,6 +157,8 @@ pub struct ClaimedTask {
     pub attempts: u32,
     /// The job's data subject, if any.
     pub subject: Option<SubjectRef>,
+    /// The job's subject identifiers, as [`NewJob::identifiers`].
+    pub identifiers: SubjectIdentifiers,
     /// The job's as-of time.
     pub as_of: OffsetDateTime,
     /// The job's host-defined options.
@@ -383,8 +391,8 @@ pub trait JobStore: Send + Sync {
     /// Opens a transaction for finalising an erasure.
     async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError>;
 
-    /// Clears the subject reference of every job of `subject`, inside `tx`. Returns the jobs
-    /// changed.
+    /// Clears the subject reference and the identifiers of every job of `subject`, inside `tx`.
+    /// Returns the jobs changed.
     ///
     /// # Errors
     /// [`StoreError::Corrupt`] when `tx` is not this store's transaction.

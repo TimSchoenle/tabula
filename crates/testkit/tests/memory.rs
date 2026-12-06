@@ -12,6 +12,7 @@ use bytes::Bytes;
 use futures::stream;
 use secrecy::SecretString;
 use tabula_archive::AesKeyRing;
+use tabula_core::PlanContext;
 use tabula_core::{
     ArtifactStore, BlobKey, BlobStore, ClaimedTask, CreateOutcome, EraseContext, ErasePolicy,
     ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobStatus,
@@ -19,6 +20,7 @@ use tabula_core::{
     SectionInfo, SectionRegistry, Settle, StoreTx, SubjectRef, TaskClass, TicketHasher, VolumeRef,
     WorkerId, WorkerProfile, WrappedKey, artifact_prefix,
 };
+use tabula_core::{Namespace, SubjectIdentifiers};
 use tabula_runtime::{Finalizer, Finisher, RuntimeConfig, SystemClock, Worker};
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore, MemoryStoreConfig, MemoryTx};
 use time::OffsetDateTime;
@@ -39,6 +41,7 @@ fn new_job(kind: JobKind) -> NewJob {
         id: JobId::new(),
         kind,
         subject: Some(subject()),
+        identifiers: SubjectIdentifiers::new(),
         external_ref: "request".to_owned(),
         priority: 0,
         deadline: None,
@@ -76,11 +79,7 @@ impl Section for Orders {
         ErasePolicy::Explicit
     }
 
-    async fn plan(
-        &self,
-        _subject: &SubjectRef,
-        _as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError> {
+    async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
         let rows = self.rows.load(Ordering::SeqCst);
         Ok((0..rows.div_ceil(5))
             .map(|p| Partition {
@@ -557,4 +556,22 @@ async fn a_failed_blob_write_leaves_nothing_and_prefixes_match_whole_segments() 
         1
     );
     assert_eq!(blobs.keys(), vec!["jobs/ab/y"]);
+}
+
+#[tokio::test]
+async fn a_claim_carries_the_jobs_identifiers() {
+    let store = MemoryStore::default();
+    let identifiers = SubjectIdentifiers::new()
+        .with(Namespace::new("email").expect("namespace"), "a@example.org")
+        .expect("identifiers");
+    let mut job = new_job(JobKind::Export);
+    job.identifiers = identifiers.clone();
+    let t0 = OffsetDateTime::now_utc();
+    store.create_job(job, t0).await.expect("create");
+    let first = store
+        .claim(&worker(), &profile(), t0)
+        .await
+        .expect("claim")
+        .expect("the plan task");
+    assert_eq!(first.identifiers, identifiers);
 }

@@ -7,10 +7,13 @@
 //! - [`check_erasure`]: `erase` finishes, a replayed `erase` removes nothing and succeeds,
 //!   `verify_erased` then answers `true`, and an export planned after the erasure has no rows.
 //!
-//! Both check every [`SectionError`] they meet for the subject's id, since error messages are
-//! stored on tasks and jobs where operators read them, and both honour [`Section::timeout`]. The
-//! id check is a substring match, so give the test subject an id that cannot occur by chance,
-//! such as a UUID.
+//! Both check every [`SectionError`] they meet for the subject's id and its identifier, since
+//! error messages are stored on tasks and jobs where operators read them, and both honour
+//! [`Section::timeout`]. The check is a substring match, so give the test subject an id and
+//! identifiers that cannot occur by chance, such as UUIDs.
+//!
+//! A section with a [`Section::namespace`] gets the identifier in that namespace from the
+//! `identifiers` passed in, as the worker hands it the job's.
 //!
 //! The checks call the section the way the worker does, but in one process, one call after
 //! another, with a fresh [`JobId`] per check and attempt 1. They prove the contract for the data
@@ -22,8 +25,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, JobId, Partition, RowSink, Section,
-    SectionEraser, SectionError, SectionErrorKind, SubjectRef,
+    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, JobId, Namespace, Partition,
+    PlanContext, RowSink, Section, SectionEraser, SectionError, SectionErrorKind,
+    SubjectIdentifiers, SubjectRef,
 };
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -83,8 +87,16 @@ pub enum Violation {
         /// The error's message.
         message: String,
     },
-    /// A call failed with the subject's id in its message. The message is withheld.
-    #[error("{call} failed with the subject's id in its error message")]
+    /// The section names a namespace the identifiers passed in have no identifier for. A job
+    /// like that fails at planning.
+    #[error("the section keys its data by namespace {namespace:?}, and no identifier was given")]
+    MissingIdentifier {
+        /// [`Section::namespace`].
+        namespace: Namespace,
+    },
+    /// A call failed with the subject's id or identifier in its message. The message is
+    /// withheld.
+    #[error("{call} failed with the subject's id or identifier in its error message")]
     SubjectInError {
         /// The call that failed.
         call: Call,
@@ -142,13 +154,15 @@ pub struct ErasureReport {
 pub async fn check_export(
     section: &dyn Section,
     subject: &SubjectRef,
+    identifiers: &SubjectIdentifiers,
     as_of: OffsetDateTime,
 ) -> Result<ExportReport, Violation> {
-    let partitions = plan(section, subject, as_of).await?;
-    if plan(section, subject, as_of).await? != partitions {
+    let who = Who::resolve(section, subject, identifiers)?;
+    let partitions = plan(section, &who, as_of).await?;
+    if plan(section, &who, as_of).await? != partitions {
         return Err(Violation::PlanNotDeterministic);
     }
-    let rows = extract_all(section, subject, as_of, &partitions).await?;
+    let rows = extract_all(section, &who, as_of, &partitions).await?;
     Ok(ExportReport {
         partitions: partitions.len(),
         rows,
@@ -169,6 +183,7 @@ pub async fn check_erasure(
     section: &dyn Section,
     eraser: &dyn SectionEraser,
     subject: &SubjectRef,
+    identifiers: &SubjectIdentifiers,
     as_of: OffsetDateTime,
 ) -> Result<ErasureReport, Violation> {
     if eraser.name() != section.name() {
@@ -177,6 +192,7 @@ pub async fn check_erasure(
             eraser: eraser.name().to_owned(),
         });
     }
+    let who = Who::resolve(section, subject, identifiers)?;
     let job = JobId::new();
     // Every call gets the same placeholder, as the worker's erase tasks do.
     let batch = Partition {
@@ -184,7 +200,8 @@ pub async fn check_erasure(
         cost: 1,
     };
     let erase = || {
-        let cx = EraseContext::new(subject, as_of, job, 1, CancellationToken::new());
+        let cx = EraseContext::new(subject, as_of, job, 1, CancellationToken::new())
+            .with_identifier(who.identifier);
         let batch = &batch;
         async move { eraser.erase(&cx, batch).await }
     };
@@ -197,18 +214,19 @@ pub async fn check_erasure(
             return Err(Violation::EraseNeverFinished(report.batches));
         }
         report.batches += 1;
-        let removed = bounded(section, subject, Call::Erase, erase()).await?;
+        let removed = bounded(section, &who, Call::Erase, erase()).await?;
         if removed == 0 {
             break;
         }
         report.erased = report.erased.saturating_add(removed);
     }
-    let replayed = bounded(section, subject, Call::Erase, erase()).await?;
+    let replayed = bounded(section, &who, Call::Erase, erase()).await?;
     if replayed != 0 {
         return Err(Violation::ReplayedEraseRemoved(replayed));
     }
-    let cx = EraseContext::new(subject, as_of, job, 1, CancellationToken::new());
-    if !bounded(section, subject, Call::Verify, eraser.verify_erased(&cx)).await? {
+    let cx = EraseContext::new(subject, as_of, job, 1, CancellationToken::new())
+        .with_identifier(who.identifier);
+    if !bounded(section, &who, Call::Verify, eraser.verify_erased(&cx)).await? {
         return Err(Violation::NotErased);
     }
     let deletes = matches!(
@@ -216,8 +234,8 @@ pub async fn check_erasure(
         ErasePolicy::Explicit | ErasePolicy::External { .. }
     );
     if deletes && section.export_policy() == ExportPolicy::Exported {
-        let partitions = plan(section, subject, as_of).await?;
-        let rows = extract_all(section, subject, as_of, &partitions).await?;
+        let partitions = plan(section, &who, as_of).await?;
+        let rows = extract_all(section, &who, as_of, &partitions).await?;
         if rows != 0 {
             return Err(Violation::RowsAfterErasure(rows));
         }
@@ -225,31 +243,70 @@ pub async fn check_erasure(
     Ok(report)
 }
 
+/// The subject as one section sees it: its ref and its identifier in the section's namespace.
+struct Who<'a> {
+    subject: &'a SubjectRef,
+    identifier: Option<&'a str>,
+}
+
+impl<'a> Who<'a> {
+    fn resolve(
+        section: &dyn Section,
+        subject: &'a SubjectRef,
+        identifiers: &'a SubjectIdentifiers,
+    ) -> Result<Self, Violation> {
+        let identifier = match section.namespace() {
+            None => None,
+            Some(namespace) => Some(
+                identifiers
+                    .get(&namespace)
+                    .ok_or(Violation::MissingIdentifier { namespace })?,
+            ),
+        };
+        Ok(Self {
+            subject,
+            identifier,
+        })
+    }
+
+    /// Whether `message` names the subject.
+    fn named_in(&self, message: &str) -> bool {
+        message.contains(self.subject.id())
+            || self
+                .identifier
+                .is_some_and(|identifier| message.contains(identifier))
+    }
+}
+
 async fn plan(
     section: &dyn Section,
-    subject: &SubjectRef,
+    who: &Who<'_>,
     as_of: OffsetDateTime,
 ) -> Result<Vec<Partition>, Violation> {
-    bounded(section, subject, Call::Plan, section.plan(subject, as_of)).await
+    let cx = PlanContext::new(who.subject, as_of, JobId::new(), CancellationToken::new())
+        .with_identifier(who.identifier);
+    bounded(section, who, Call::Plan, section.plan(&cx)).await
 }
 
 async fn extract_all(
     section: &dyn Section,
-    subject: &SubjectRef,
+    who: &Who<'_>,
     as_of: OffsetDateTime,
     partitions: &[Partition],
 ) -> Result<u64, Violation> {
     let job = JobId::new();
     let mut sink = Counter(0);
     for partition in partitions {
-        let cx = ExtractContext::new(subject, partition, as_of, job, 1, CancellationToken::new());
-        bounded(
-            section,
-            subject,
-            Call::Extract,
-            section.extract(&cx, &mut sink),
+        let cx = ExtractContext::new(
+            who.subject,
+            partition,
+            as_of,
+            job,
+            1,
+            CancellationToken::new(),
         )
-        .await?;
+        .with_identifier(who.identifier);
+        bounded(section, who, Call::Extract, section.extract(&cx, &mut sink)).await?;
     }
     Ok(sink.0)
 }
@@ -257,7 +314,7 @@ async fn extract_all(
 /// Runs one call under the section's timeout and turns its error into a [`Violation`].
 async fn bounded<T>(
     section: &dyn Section,
-    subject: &SubjectRef,
+    who: &Who<'_>,
     call: Call,
     future: impl Future<Output = Result<T, SectionError>>,
 ) -> Result<T, Violation> {
@@ -268,7 +325,7 @@ async fn bounded<T>(
         None => future.await,
     };
     outcome.map_err(|error| {
-        if error.message.contains(subject.id()) {
+        if who.named_in(&error.message) {
             Violation::SubjectInError { call }
         } else {
             Violation::Failed {

@@ -17,6 +17,8 @@ use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
+use tabula_core::PlanContext;
+use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
     JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError,
@@ -64,11 +66,7 @@ impl Section for MemSection {
         ErasePolicy::Explicit
     }
 
-    async fn plan(
-        &self,
-        _subject: &SubjectRef,
-        _as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError> {
+    async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
         Ok(self
             .partitions
             .iter()
@@ -217,6 +215,7 @@ async fn create_export(store: &dyn JobStore) -> JobId {
                 id: job,
                 kind: JobKind::Export,
                 subject: Some(SubjectRef::new("subject-7").expect("subject")),
+                identifiers: SubjectIdentifiers::new(),
                 external_ref: "request-7".to_owned(),
                 priority: 0,
                 deadline: None,

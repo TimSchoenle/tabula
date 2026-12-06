@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT subject_identifiers FROM tabula.jobs ORDER BY created_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_identifiers",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "subject_identifiers"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3f8356ae716cba41fe5114c3afdb06049a02733c3aa91ac043ccae8da0452954"
+}

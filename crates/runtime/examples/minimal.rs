@@ -24,6 +24,8 @@ use futures::StreamExt as _;
 use secrecy::SecretString;
 use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
+use tabula_core::PlanContext;
+use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
     JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError,
@@ -65,15 +67,11 @@ impl Section for Notes {
     }
 
     /// Splits the subject's rows into partitions sized for one task each.
-    async fn plan(
-        &self,
-        subject: &SubjectRef,
-        _as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError> {
+    async fn plan(&self, cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
         let count = self
             .rows
             .iter()
-            .filter(|(owner, _)| *owner == subject.id())
+            .filter(|(owner, _)| *owner == cx.subject.id())
             .count();
         Ok(vec![Partition {
             bounds: serde_json::json!({}),
@@ -194,6 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id: job,
                 kind: JobKind::Export,
                 subject: Some(SubjectRef::new("alice")?),
+                identifiers: SubjectIdentifiers::new(),
                 external_ref: "request-1".to_owned(),
                 priority: 0,
                 deadline: None,

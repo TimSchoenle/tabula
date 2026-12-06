@@ -19,6 +19,7 @@ use tabula_core::{
     SectionError, SectionInfo, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass,
     TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
+use tabula_core::{Namespace, PlanContext, SubjectIdentifiers};
 use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -427,9 +428,27 @@ struct TestSection {
     /// The class `task_class` answers with, for tasks costing more than `class_above`.
     class: Option<TaskClass>,
     class_above: u64,
+    /// The namespace `namespace` answers with.
+    namespace: Option<Namespace>,
+    /// The identifiers plan and extract calls were given, in call order.
+    identifiers: Mutex<Vec<Option<String>>>,
 }
 
 impl TestSection {
+    /// Keyed by the subject's email address.
+    fn by_email(behaviour: Behaviour) -> Arc<Self> {
+        let mut section = Arc::into_inner(Self::new(behaviour)).expect("sole owner");
+        section.namespace = Some(email());
+        Arc::new(section)
+    }
+
+    fn saw(&self, identifier: Option<&str>) {
+        self.identifiers
+            .lock()
+            .expect("lock")
+            .push(identifier.map(str::to_owned));
+    }
+
     fn new(behaviour: Behaviour) -> Arc<Self> {
         Self::erased_by(ErasePolicy::Explicit, behaviour)
     }
@@ -448,6 +467,8 @@ impl TestSection {
             costs: Vec::new(),
             class: None,
             class_above: 1,
+            namespace: None,
+            identifiers: Mutex::new(Vec::new()),
         })
     }
 
@@ -496,11 +517,12 @@ impl Section for TestSection {
         self.class.clone().filter(|_| cost > self.class_above)
     }
 
-    async fn plan(
-        &self,
-        _subject: &SubjectRef,
-        _as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError> {
+    fn namespace(&self) -> Option<Namespace> {
+        self.namespace.clone()
+    }
+
+    async fn plan(&self, cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
+        self.saw(cx.identifier);
         Ok(self
             .costs
             .iter()
@@ -517,6 +539,7 @@ impl Section for TestSection {
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
         *self.seen.lock().expect("lock") = Some((cx.job, cx.attempt, cx.as_of));
+        self.saw(cx.identifier);
         self.started.fetch_add(1, Ordering::SeqCst);
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
@@ -587,6 +610,7 @@ fn extract_task(seq: u32) -> ClaimedTask {
         seq,
         attempts: 1,
         subject: Some(SubjectRef::new("subject-1").expect("subject")),
+        identifiers: SubjectIdentifiers::new(),
         as_of: OffsetDateTime::now_utc(),
         options: serde_json::json!({}),
         part_key: None,
@@ -1742,4 +1766,118 @@ async fn an_erase_plan_puts_each_task_on_its_section_class() {
             vec![(TaskPhase::Erase, expected)]
         );
     }
+}
+
+fn email() -> Namespace {
+    Namespace::new("email").expect("namespace")
+}
+
+fn with_email(task: ClaimedTask) -> ClaimedTask {
+    ClaimedTask {
+        identifiers: SubjectIdentifiers::new()
+            .with(email(), "subject-1@example.org")
+            .expect("identifiers"),
+        ..task
+    }
+}
+
+/// A job without the identifier an exported section keys its data by fails at its root plan,
+/// permanently and before any section task is enqueued; the message names the namespace only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_export_without_a_sections_identifier_fails_at_planning() {
+    let task = plan_task();
+    let id = task.id;
+    let h = start(
+        FakeStore::new(vec![task], Beat::Extend),
+        TestSection::by_email(Behaviour::Rows(1)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Permanent,
+            "section orders keys its data by namespace email, and the job has no identifier in it"
+                .to_owned()
+        )]
+    );
+    assert!(store.enqueued.lock().expect("lock").is_empty());
+}
+
+/// The section's plan and extract calls get the job's identifier in its namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_section_gets_the_identifier_in_its_namespace() {
+    let section = TestSection::by_email(Behaviour::Rows(1));
+    let h = start(
+        FakeStore::new(
+            vec![with_email(section_plan_task()), with_email(extract_task(0))],
+            Beat::Extend,
+        ),
+        Arc::clone(&section),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("both settled", |s| s.calls().len() == 2).await;
+    let store = h.stop().await;
+    assert!(
+        store
+            .calls()
+            .iter()
+            .all(|call| matches!(call, Call::Complete(_))),
+        "{:?}",
+        store.calls()
+    );
+    assert_eq!(
+        *section.identifiers.lock().expect("lock"),
+        vec![
+            Some("subject-1@example.org".to_owned()),
+            Some("subject-1@example.org".to_owned())
+        ]
+    );
+}
+
+/// An erasure checks every erased section's identifier before it ends exports or enqueues
+/// anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erasure_without_a_sections_identifier_fails_at_planning() {
+    let task = ClaimedTask {
+        kind: JobKind::Erase,
+        ..plan_task()
+    };
+    let id = task.id;
+    let eraser = Countdown {
+        remaining: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let calls = Arc::clone(&eraser.calls);
+    let registry = SectionRegistry::new(vec![
+        TestSection::by_email(Behaviour::Rows(0)) as Arc<dyn Section>
+    ])
+    .expect("one section")
+    .with_erasers(vec![Arc::new(eraser) as Arc<dyn SectionEraser>])
+    .expect("one eraser");
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![task], Beat::Extend),
+        registry,
+        None,
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(
+        matches!(
+            store.calls().as_slice(),
+            [Call::Fail(task, FailureKind::Permanent, message)]
+                if *task == id && message.contains("namespace email")
+        ),
+        "{:?}",
+        store.calls()
+    );
+    assert!(store.enqueued.lock().expect("lock").is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
