@@ -1733,6 +1733,9 @@ async fn an_erase_plan_puts_each_task_on_its_section_class() {
             "{:?}",
             store.calls()
         );
-        assert_eq!(*store.enqueued.lock().expect("lock"), vec![expected]);
+        assert_eq!(
+            *store.enqueued.lock().expect("lock"),
+            vec![(TaskPhase::Erase, expected)]
+        );
     }
 }
