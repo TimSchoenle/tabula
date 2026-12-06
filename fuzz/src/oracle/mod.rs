@@ -8,3 +8,4 @@ pub mod identifiers;
 pub mod sealed_part;
 pub mod slice_stream;
 pub mod ticket;
+pub mod volume;

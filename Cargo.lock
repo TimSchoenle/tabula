@@ -3040,6 +3040,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tabula-core",
+ "tabula-testkit",
  "testcontainers",
  "testcontainers-modules",
  "time",

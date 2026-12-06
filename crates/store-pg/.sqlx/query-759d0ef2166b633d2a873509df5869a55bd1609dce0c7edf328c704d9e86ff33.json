@@ -1,0 +1,222 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,\n                    deadline_extended_at, extension_reason\n             FROM tabula.jobs\n             WHERE kind = $1 AND ($2::text IS NULL OR status = $2)\n             ORDER BY created_at DESC, id DESC\n             LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "tasks_total",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tasks_total"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "tasks_done",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tasks_done"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "subject_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "external_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "external_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "as_of",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "as_of"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "delivered_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "delivered_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "original_deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "original_deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "deadline_extended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline_extended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "extension_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "extension_reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "759d0ef2166b633d2a873509df5869a55bd1609dce0c7edf328c704d9e86ff33"
+}

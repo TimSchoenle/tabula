@@ -10,6 +10,11 @@ description = "Encrypted ZIP64 volumes for the data-subject-request engine: writ
 # Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
+[features]
+# `testing::seal_volume`, for fuzzing and tests of the volume reader. Not for production: a host's
+# volumes come from `assemble`.
+testing = []
+
 [dependencies]
 # `zeroize` wipes the AES key schedule and the GHASH key when a cipher is dropped.
 aes-gcm = { workspace = true, features = ["zeroize"] }

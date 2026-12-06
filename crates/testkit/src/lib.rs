@@ -6,6 +6,10 @@
 //!
 //! [`memory`] holds in-memory stores with the semantics of `tabula-store-pg` and `tabula-blob`,
 //! so a host can run the worker in its tests without Postgres or a bucket.
+//!
+//! [`stores`] is a conformance suite for store backends, run on the in-memory store and on
+//! `tabula-store-pg` alike.
 
 pub mod conformance;
 pub mod memory;
+pub mod stores;

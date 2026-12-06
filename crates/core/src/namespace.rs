@@ -149,6 +149,29 @@ impl SubjectIdentifiers {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Every `(namespace, identifier)` pair, in namespace order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Namespace, &str)> {
+        self.0.iter().map(|(ns, id)| (ns, id.as_str()))
+    }
+
+    /// These identifiers plus those of `more` in namespaces this set has none in. An identifier
+    /// already here is kept, so a resolver cannot replace what the host gave the job.
+    ///
+    /// # Errors
+    /// [`InvalidIdentifiers::TooMany`] if the union holds more than [`MAX_IDENTIFIERS`].
+    pub fn merged(mut self, more: Self) -> Result<Self, InvalidIdentifiers> {
+        for (namespace, identifier) in more.0 {
+            if self.0.contains_key(&namespace) {
+                continue;
+            }
+            if self.0.len() >= MAX_IDENTIFIERS {
+                return Err(InvalidIdentifiers::TooMany);
+            }
+            self.0.insert(namespace, identifier);
+        }
+        Ok(self)
+    }
 }
 
 impl fmt::Debug for SubjectIdentifiers {
@@ -262,5 +285,33 @@ mod tests {
         assert!(
             serde_json::from_value::<SubjectIdentifiers>(serde_json::json!({"email": ""})).is_err()
         );
+    }
+
+    #[test]
+    fn a_merge_keeps_what_is_there_and_adds_the_rest() {
+        let ns = |n: &str| Namespace::new(n).expect("namespace");
+        let given = SubjectIdentifiers::new()
+            .with(ns("email"), "a@example.org")
+            .expect("given");
+        let resolved = SubjectIdentifiers::new()
+            .with(ns("email"), "b@example.org")
+            .and_then(|r| r.with(ns("crm"), "c-1"))
+            .expect("resolved");
+        let merged = given.merged(resolved).expect("merged");
+        assert_eq!(merged.get(&ns("email")), Some("a@example.org"));
+        assert_eq!(merged.get(&ns("crm")), Some("c-1"));
+        assert_eq!(merged.iter().count(), 2);
+    }
+
+    #[test]
+    fn a_merge_past_the_limit_is_refused() {
+        let full = (0..MAX_IDENTIFIERS).fold(SubjectIdentifiers::new(), |ids, n| {
+            ids.with(Namespace::new(format!("n{n}")).expect("ns"), "x")
+                .expect("fits")
+        });
+        let more = SubjectIdentifiers::new()
+            .with(Namespace::new("extra").expect("ns"), "y")
+            .expect("more");
+        assert_eq!(full.merged(more), Err(InvalidIdentifiers::TooMany));
     }
 }

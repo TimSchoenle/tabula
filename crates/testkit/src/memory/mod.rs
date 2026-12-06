@@ -1,9 +1,10 @@
 //! In-memory stores, for host tests that run the engine without Postgres or a bucket.
 //!
-//! [`MemoryStore`] implements [`JobStore`], [`TicketStore`](tabula_core::TicketStore) and
-//! [`ArtifactStore`](tabula_core::ArtifactStore) with the semantics `tabula-store-pg` has: the
-//! same phase transitions, leases, retries, deferrals, erase levels, blob sweeps, purges and
-//! tickets. [`MemoryBlobStore`] implements [`tabula_core::BlobStore`].
+//! [`MemoryStore`] implements [`JobStore`], [`TicketStore`](tabula_core::TicketStore),
+//! [`ArtifactStore`](tabula_core::ArtifactStore) and
+//! [`RestrictionStore`](tabula_core::RestrictionStore) with the semantics `tabula-store-pg` has:
+//! the same phase transitions, leases, retries, deferrals, erase levels, blob sweeps, purges,
+//! tickets, erasure ledger, deadlines and restrictions. [`MemoryBlobStore`] implements [`tabula_core::BlobStore`].
 //!
 //! Every call holds one lock for its whole effect, so calls are serialisable, as the Postgres
 //! store's transactions are. Nothing survives the process, and nothing is shared between two
@@ -11,6 +12,7 @@
 
 mod artifacts;
 mod blob;
+mod restrictions;
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -21,16 +23,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
-    JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, PartRecord, Partition,
-    ReapReport, Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId,
-    TaskPhase, TaskStatus, TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, DeadlineExtension,
+    ExtendOutcome, ExtensionReason, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord,
+    JobStatus, JobStore, LeaseId, LedgerEntry, NewJob, PartRecord, Partition, ReapReport, Settle,
+    StoreError, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TaskStatus,
+    TenantId, WorkerId, WorkerProfile, WrappedKey, check_extension, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub use blob::MemoryBlobStore;
+pub use restrictions::MemoryRestrictionTx;
 
 use artifacts::Artifact;
 
@@ -62,7 +66,7 @@ impl Default for MemoryStoreConfig {
     }
 }
 
-/// The job, task, artifact and ticket stores, in memory. See the [module docs](self).
+/// The job, task, artifact, ticket and restriction stores, in memory. See the [module docs](self).
 ///
 /// Thread-safe: share it behind an `Arc`.
 #[derive(Debug)]
@@ -163,6 +167,7 @@ impl MemoryStore {
 pub struct MemoryTx {
     store: Uuid,
     forget: Vec<SubjectRef>,
+    erasures: Vec<LedgerEntry>,
     finalize: Option<(TaskId, LeaseId, OffsetDateTime)>,
     hooks: Vec<Box<dyn FnOnce() + Send>>,
 }
@@ -201,6 +206,9 @@ struct State {
     parts: HashMap<TaskId, PartRecord>,
     artifacts: BTreeMap<tabula_core::ArtifactId, Artifact>,
     tickets: HashMap<String, artifacts::StoredTicket>,
+    /// The erasure ledger, keyed by `(erased_at, tenant, digest)` so it lists in order.
+    ledger: BTreeMap<(OffsetDateTime, String, String), LedgerEntry>,
+    restrictions: BTreeMap<tabula_core::RestrictionId, tabula_core::Restriction>,
 }
 
 #[derive(Debug)]
@@ -213,6 +221,7 @@ struct Job {
     error: Option<String>,
     priority: i32,
     deadline: Option<OffsetDateTime>,
+    extension: Option<DeadlineExtension>,
     as_of: OffsetDateTime,
     options: serde_json::Value,
     singleton_class: TaskClass,
@@ -239,6 +248,19 @@ impl Job {
 
     fn is(&self, subject: &SubjectRef) -> bool {
         self.tenant == *subject.tenant() && self.subject.as_deref() == Some(subject.id())
+    }
+
+    fn record(&self, id: JobId) -> JobRecord {
+        JobRecord {
+            id,
+            kind: self.kind,
+            status: self.status,
+            error: self.error.clone(),
+            tasks_total: self.tasks_total,
+            tasks_done: self.tasks_done,
+            deadline: self.deadline,
+            extension: self.extension.clone(),
+        }
     }
 
     fn active(&self) -> bool {
@@ -353,6 +375,7 @@ impl State {
                 error: None,
                 priority: job.priority,
                 deadline: job.deadline,
+                extension: None,
                 as_of: job.as_of,
                 options: job.options,
                 singleton_class: job.singleton_class.clone(),
@@ -603,6 +626,13 @@ impl State {
         if let Some(key) = done.part_key {
             self.job_mut(job)?.part_key.get_or_insert(key);
         }
+        if let Some(identifiers) = done.identifiers {
+            let job = self.job_mut(job)?;
+            // A subject forgotten since keeps none.
+            if job.subject.is_some() {
+                job.identifiers = identifiers;
+            }
+        }
         if let Some(part) = done.part {
             self.parts.insert(task, part);
         }
@@ -797,6 +827,12 @@ fn check_completion(kind: JobKind, phase: TaskPhase, done: &Completion) -> Resul
             phase.as_str()
         )));
     }
+    if done.identifiers.is_some() && phase != TaskPhase::Plan {
+        return Err(corrupt(format!(
+            "a {} task cannot record identifiers",
+            phase.as_str()
+        )));
+    }
     if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
         return Err(corrupt(format!(
             "a {} task cannot record artifacts",
@@ -985,6 +1021,7 @@ impl JobStore for MemoryStore {
         Ok(Box::new(MemoryTx {
             store: self.id,
             forget: Vec::new(),
+            erasures: Vec::new(),
             finalize: None,
             hooks: Vec::new(),
         }))
@@ -1044,6 +1081,20 @@ impl JobStore for MemoryStore {
                     "the finalize task's lease was lost before the commit".to_owned(),
                 ));
             };
+            for entry in tx.erasures {
+                let recorded = state
+                    .ledger
+                    .values()
+                    .any(|e| e.tenant == entry.tenant && e.digest == entry.digest);
+                if !recorded {
+                    let key = (
+                        entry.erased_at,
+                        entry.tenant.as_str().to_owned(),
+                        entry.digest.as_str().to_owned(),
+                    );
+                    state.ledger.insert(key, entry);
+                }
+            }
             for subject in &tx.forget {
                 state.tickets.retain(|_, t| !t.is(subject));
                 for row in state.jobs.values_mut().filter(|j| j.is(subject)) {
@@ -1064,14 +1115,7 @@ impl JobStore for MemoryStore {
     }
 
     async fn job(&self, job: JobId) -> Result<Option<JobRecord>, StoreError> {
-        Ok(self.lock()?.jobs.get(&job).map(|j| JobRecord {
-            id: job,
-            kind: j.kind,
-            status: j.status,
-            error: j.error.clone(),
-            tasks_total: j.tasks_total,
-            tasks_done: j.tasks_done,
-        }))
+        Ok(self.lock()?.jobs.get(&job).map(|j| j.record(job)))
     }
 
     async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError> {
@@ -1185,5 +1229,96 @@ impl JobStore for MemoryStore {
 
     async fn wait_for_work(&self, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, self.work.notified()).await;
+    }
+
+    async fn record_erasure(
+        &self,
+        tx: &mut dyn StoreTx,
+        entry: &LedgerEntry,
+    ) -> Result<(), StoreError> {
+        self.own_tx(tx)?.erasures.push(entry.clone());
+        Ok(())
+    }
+
+    async fn erasures(
+        &self,
+        after: Option<&LedgerEntry>,
+        limit: u32,
+    ) -> Result<Vec<LedgerEntry>, StoreError> {
+        let state = self.lock()?;
+        let page = state
+            .ledger
+            .iter()
+            .filter(|(key, _)| {
+                after.is_none_or(|a| {
+                    **key
+                        > (
+                            a.erased_at,
+                            a.tenant.as_str().to_owned(),
+                            a.digest.as_str().to_owned(),
+                        )
+                })
+            })
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        Ok(page)
+    }
+
+    async fn sweep_erasures(&self, cutoff: OffsetDateTime) -> Result<u64, StoreError> {
+        let mut state = self.lock()?;
+        let before = state.ledger.len();
+        state.ledger.retain(|(at, _, _), _| *at >= cutoff);
+        Ok(u64::try_from(before - state.ledger.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn extend_deadline(
+        &self,
+        job: JobId,
+        until: OffsetDateTime,
+        reason: &ExtensionReason,
+        now: OffsetDateTime,
+    ) -> Result<ExtendOutcome, StoreError> {
+        let mut state = self.lock()?;
+        let Some(row) = state.jobs.get_mut(&job) else {
+            return Ok(ExtendOutcome::NotFound);
+        };
+        if !row.active() {
+            return Ok(ExtendOutcome::Ended);
+        }
+        if let Err(refused) = check_extension(row.deadline, row.extension.is_some(), until, now) {
+            return Ok(refused);
+        }
+        let Some(original_deadline) = row.deadline.replace(until) else {
+            unreachable!("check_extension refuses a job without a deadline")
+        };
+        row.extension = Some(DeadlineExtension {
+            original_deadline,
+            extended_at: now,
+            reason: reason.clone(),
+        });
+        for task in state.tasks.values_mut().filter(|t| t.job == job) {
+            task.deadline = Some(until);
+        }
+        Ok(ExtendOutcome::Extended)
+    }
+
+    async fn due_jobs(
+        &self,
+        before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        let state = self.lock()?;
+        let mut due: Vec<_> = state
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.active() && j.deadline.is_some_and(|d| d < before))
+            .collect();
+        due.sort_by_key(|(id, j)| (j.deadline, **id));
+        Ok(due
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|(id, j)| j.record(*id))
+            .collect())
     }
 }

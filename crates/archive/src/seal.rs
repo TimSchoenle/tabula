@@ -186,6 +186,16 @@ impl Sealer {
         Self::with_format(Format::V1, data_key, artifact, volume)
     }
 
+    /// A sealer writing the format before the header existed, which only tests write.
+    #[cfg(feature = "testing")]
+    pub(crate) fn unversioned(
+        data_key: &SecretSlice<u8>,
+        artifact: ArtifactId,
+        volume: u32,
+    ) -> Result<Self, WrongKeyLength> {
+        Self::with_format(Format::Unversioned, data_key, artifact, volume)
+    }
+
     fn with_format(
         format: Format,
         data_key: &SecretSlice<u8>,

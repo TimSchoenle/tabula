@@ -7,8 +7,10 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 
 use crate::artifact::NewArtifact;
+use crate::deadline::{DeadlineExtension, ExtendOutcome, ExtensionReason};
 use crate::id::{JobId, LeaseId, SubjectRef, TaskId, WorkerId};
 use crate::keys::WrappedKey;
+use crate::ledger::LedgerEntry;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
 use crate::namespace::SubjectIdentifiers;
 use crate::profile::WorkerProfile;
@@ -130,6 +132,10 @@ pub struct Completion {
     /// The wrapped data key the job's parts are sealed with. Set only by the plan task of an
     /// export; the store keeps it on the job and hands it out with every later claim.
     pub part_key: Option<WrappedKey>,
+    /// The job's identifiers after a [`crate::SubjectResolver`] added to them. Set only by a
+    /// plan task; the store replaces the job's identifiers with it, unless the subject has been
+    /// forgotten since.
+    pub identifiers: Option<SubjectIdentifiers>,
 }
 
 /// A task handed to a worker, with the job context it needs.
@@ -238,6 +244,10 @@ pub struct JobRecord {
     pub tasks_total: u64,
     /// Tasks that finished successfully.
     pub tasks_done: u64,
+    /// When the subject must have had an answer, if the job has a deadline.
+    pub deadline: Option<OffsetDateTime>,
+    /// The deadline's extension, if it was extended.
+    pub extension: Option<DeadlineExtension>,
 }
 
 /// An open store transaction, handed to the host while an erasure is finalised.
@@ -476,4 +486,46 @@ pub trait JobStore: Send + Sync {
     /// Waits until new work may be available, or until `timeout`. A hint only: callers still
     /// poll.
     async fn wait_for_work(&self, timeout: Duration);
+
+    /// Records an erased subject in the ledger, inside the finalize transaction `tx`. A subject
+    /// recorded before keeps its first entry.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when `tx` is not this store's transaction.
+    async fn record_erasure(
+        &self,
+        tx: &mut dyn StoreTx,
+        entry: &LedgerEntry,
+    ) -> Result<(), StoreError>;
+
+    /// Up to `limit` ledger entries after `after`, in `(erased_at, tenant, digest)` order; from
+    /// the first with `None`.
+    async fn erasures(
+        &self,
+        after: Option<&LedgerEntry>,
+        limit: u32,
+    ) -> Result<Vec<LedgerEntry>, StoreError>;
+
+    /// Deletes the ledger entries of erasures before `cutoff`, returning how many went.
+    async fn sweep_erasures(&self, cutoff: OffsetDateTime) -> Result<u64, StoreError>;
+
+    /// Extends `job`'s deadline to `until`, once, by at most two months beyond the original
+    /// (Art. 12(3) GDPR), keeping `reason`. Its tasks are reordered by the new deadline. A
+    /// refusal is an outcome ([`crate::check_extension`] decides it), not an error, and writes
+    /// nothing.
+    async fn extend_deadline(
+        &self,
+        job: JobId,
+        until: OffsetDateTime,
+        reason: &ExtensionReason,
+        now: OffsetDateTime,
+    ) -> Result<ExtendOutcome, StoreError>;
+
+    /// Up to `limit` jobs not ended whose deadline is before `before`, soonest first: the
+    /// requests about to run late, or already late.
+    async fn due_jobs(
+        &self,
+        before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<JobRecord>, StoreError>;
 }

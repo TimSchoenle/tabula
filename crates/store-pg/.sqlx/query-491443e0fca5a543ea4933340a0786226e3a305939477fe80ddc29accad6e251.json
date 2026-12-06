@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.erasure_ledger (tenant_id, subject_digest, job_id, erased_at)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (tenant_id, subject_digest) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "491443e0fca5a543ea4933340a0786226e3a305939477fe80ddc29accad6e251"
+}

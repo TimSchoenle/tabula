@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, kind, status, error, tasks_total, tasks_done FROM tabula.jobs WHERE id = $1",
+  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, deadline,\n                    original_deadline, deadline_extended_at, extension_reason\n             FROM tabula.jobs\n             WHERE deadline IS NOT NULL AND status IN ('queued', 'running') AND deadline < $1\n             ORDER BY deadline, id\n             LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -68,11 +68,56 @@
             "name": "tasks_done"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "original_deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "original_deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "deadline_extended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline_extended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "extension_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "extension_reason"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Timestamptz",
+        "Int8"
       ]
     },
     "nullable": [
@@ -81,8 +126,12 @@
       false,
       true,
       false,
-      false
+      false,
+      true,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "ecaaa8facdd0990af5de3a007a31ee25641bbd3a5c22f98955b1c54710c45af1"
+  "hash": "f6825aee4152681aa8c2ca8d435335e622e5a1ae0eaadc90c6f3d8dbcdddec04"
 }

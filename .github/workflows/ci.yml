@@ -486,13 +486,13 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --lib --no-deps
-      # 30 s each: `sealed_part` runs at a few thousand executions a second under the sanitizer,
-      # the others far faster.
+      # 30 s each: `sealed_part` and `volume` run at a few thousand executions a second under the
+      # sanitizer, the others far faster.
       - name: Short campaign
         run: |
           set -euo pipefail
           host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
-          for target in identifiers sealed_part slice_stream ticket; do
+          for target in identifiers sealed_part slice_stream ticket volume; do
             cargo +nightly fuzz run --target "$host" "$target" \
               "fuzz/corpus/$target" "fuzz/seeds/$target" \
               -- -dict=fuzz/dictionaries/tabula.dict -max_total_time=30

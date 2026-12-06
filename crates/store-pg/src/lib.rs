@@ -17,6 +17,7 @@
 //! Queries are checked at compile time against this crate's own offline cache in `.sqlx/`.
 
 mod artifacts;
+mod ledger;
 mod restrictions;
 
 use std::any::Any;
@@ -28,10 +29,11 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgListener, PgPool};
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
-    JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord,
-    Partition, ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase,
-    TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, ExtendOutcome, ExtensionReason,
+    FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId,
+    LedgerEntry, NewJob, NewTask, PartRecord, Partition, ReapReport, Settle, StoreError, StoreTx,
+    SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId,
+    WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -1125,6 +1127,10 @@ struct SummaryRow {
     created_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
     delivered_at: Option<OffsetDateTime>,
+    deadline: Option<OffsetDateTime>,
+    original_deadline: Option<OffsetDateTime>,
+    deadline_extended_at: Option<OffsetDateTime>,
+    extension_reason: Option<String>,
 }
 
 /// The subject a row names, from its `tenant_id` and `subject_ref` columns.
@@ -1138,15 +1144,21 @@ fn subject_of(tenant: String, subject: Option<String>) -> Result<Option<SubjectR
 
 impl SummaryRow {
     fn into_summary(self) -> Result<JobSummary, StoreError> {
+        let record = ledger::JobRow {
+            id: self.id,
+            kind: self.kind,
+            status: self.status,
+            error: self.error,
+            tasks_total: self.tasks_total,
+            tasks_done: self.tasks_done,
+            deadline: self.deadline,
+            original_deadline: self.original_deadline,
+            deadline_extended_at: self.deadline_extended_at,
+            extension_reason: self.extension_reason,
+        }
+        .into_record()?;
         Ok(JobSummary {
-            record: JobRecord {
-                id: JobId::from_uuid(self.id),
-                kind: JobKind::parse(&self.kind).ok_or_else(|| corrupt(&self.kind))?,
-                status: JobStatus::parse(&self.status).ok_or_else(|| corrupt(&self.status))?,
-                error: self.error,
-                tasks_total: to_u64(self.tasks_total),
-                tasks_done: to_u64(self.tasks_done),
-            },
+            record,
             subject: subject_of(self.tenant_id, self.subject_ref)?,
             external_ref: self.external_ref,
             as_of: self.as_of,
@@ -1364,7 +1376,8 @@ impl PgJobStore {
         sqlx::query_as!(
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
-                    as_of, created_at, finished_at, delivered_at
+                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,
+                    deadline_extended_at, extension_reason
              FROM tabula.jobs
              WHERE kind = $1 AND ($2::text IS NULL OR status = $2)
              ORDER BY created_at DESC, id DESC
@@ -1394,7 +1407,8 @@ impl PgJobStore {
         sqlx::query_as!(
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
-                    as_of, created_at, finished_at, delivered_at
+                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,
+                    deadline_extended_at, extension_reason
              FROM tabula.jobs
              WHERE tenant_id = $4 AND subject_ref = $1 AND kind = $2
              ORDER BY created_at DESC, id DESC
@@ -1420,7 +1434,8 @@ impl PgJobStore {
         sqlx::query_as!(
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
-                    as_of, created_at, finished_at, delivered_at
+                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,
+                    deadline_extended_at, extension_reason
              FROM tabula.jobs WHERE id = $1",
             job.as_uuid(),
         )
@@ -1446,7 +1461,8 @@ impl PgJobStore {
             SummaryRow,
             "SELECT DISTINCT ON (external_ref)
                     id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
-                    as_of, created_at, finished_at, delivered_at
+                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,
+                    deadline_extended_at, extension_reason
              FROM tabula.jobs WHERE tenant_id = $3 AND external_ref = ANY($1) AND kind = $2
              ORDER BY external_ref, created_at DESC, id DESC",
             external_refs,
@@ -1497,6 +1513,12 @@ fn check_completion(kind: JobKind, phase: TaskPhase, done: &Completion) -> Resul
             phase.as_str()
         )));
     }
+    if done.identifiers.is_some() && phase != TaskPhase::Plan {
+        return Err(corrupt(format!(
+            "a {} task cannot record identifiers",
+            phase.as_str()
+        )));
+    }
     if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
         return Err(corrupt(format!(
             "a {} task cannot record artifacts",
@@ -1519,6 +1541,26 @@ async fn record_part_key(
         job,
         key.key_id,
         key.bytes,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
+/// Records what a resolver added to the job's identifiers. A subject forgotten since keeps none:
+/// the update only touches a job that still names its subject.
+async fn record_identifiers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: Uuid,
+    identifiers: &SubjectIdentifiers,
+) -> Result<(), StoreError> {
+    let value = serde_json::to_value(identifiers).map_err(|e| corrupt(e.to_string()))?;
+    sqlx::query!(
+        "UPDATE tabula.jobs SET subject_identifiers = $2
+         WHERE id = $1 AND subject_ref IS NOT NULL",
+        job,
+        value,
     )
     .execute(&mut **tx)
     .await
@@ -1709,6 +1751,9 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         artifacts::insert_artifacts(&mut tx, locked.job.id, &done.artifacts, now).await?;
         if let Some(key) = &done.part_key {
             record_part_key(&mut tx, locked.job.id, key).await?;
+        }
+        if let Some(identifiers) = &done.identifiers {
+            record_identifiers(&mut tx, locked.job.id, identifiers).await?;
         }
         if let Some(part) = &done.part {
             sqlx::query!(
@@ -1929,24 +1974,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     }
 
     async fn job(&self, job: JobId) -> Result<Option<JobRecord>, StoreError> {
-        let row = sqlx::query!(
-            "SELECT id, kind, status, error, tasks_total, tasks_done FROM tabula.jobs WHERE id = $1",
-            job.as_uuid(),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(backend)?;
-        row.map(|r| {
-            Ok(JobRecord {
-                id: JobId::from_uuid(r.id),
-                kind: JobKind::parse(&r.kind).ok_or_else(|| corrupt(&r.kind))?,
-                status: JobStatus::parse(&r.status).ok_or_else(|| corrupt(&r.status))?,
-                error: r.error,
-                tasks_total: to_u64(r.tasks_total),
-                tasks_done: to_u64(r.tasks_done),
-            })
-        })
-        .transpose()
+        self.job_record(job).await
     }
 
     async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError> {
@@ -2228,6 +2256,44 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             }
         }
         tokio::time::sleep_until(deadline).await;
+    }
+
+    async fn record_erasure(
+        &self,
+        tx: &mut dyn StoreTx,
+        entry: &LedgerEntry,
+    ) -> Result<(), StoreError> {
+        self.record_ledger(tx, entry).await
+    }
+
+    async fn erasures(
+        &self,
+        after: Option<&LedgerEntry>,
+        limit: u32,
+    ) -> Result<Vec<LedgerEntry>, StoreError> {
+        self.ledger_page(after, limit).await
+    }
+
+    async fn sweep_erasures(&self, cutoff: OffsetDateTime) -> Result<u64, StoreError> {
+        self.sweep_ledger(cutoff).await
+    }
+
+    async fn extend_deadline(
+        &self,
+        job: JobId,
+        until: OffsetDateTime,
+        reason: &ExtensionReason,
+        now: OffsetDateTime,
+    ) -> Result<ExtendOutcome, StoreError> {
+        self.extend(job, until, reason, now).await
+    }
+
+    async fn due_jobs(
+        &self,
+        before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        self.due(before, limit).await
     }
 }
 

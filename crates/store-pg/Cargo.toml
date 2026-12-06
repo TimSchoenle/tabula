@@ -24,6 +24,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tabula-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["full"] }
 futures = { workspace = true }
 secrecy = { workspace = true }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT ON (external_ref)\n                    id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at\n             FROM tabula.jobs WHERE tenant_id = $3 AND external_ref = ANY($1) AND kind = $2\n             ORDER BY external_ref, created_at DESC, id DESC",
+  "query": "SELECT DISTINCT ON (external_ref)\n                    id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,\n                    deadline_extended_at, extension_reason\n             FROM tabula.jobs WHERE tenant_id = $3 AND external_ref = ANY($1) AND kind = $2\n             ORDER BY external_ref, created_at DESC, id DESC",
   "describe": {
     "columns": [
       {
@@ -145,6 +145,50 @@
             "name": "delivered_at"
           }
         }
+      },
+      {
+        "ordinal": 13,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "original_deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "original_deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "deadline_extended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline_extended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "extension_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "extension_reason"
+          }
+        }
       }
     ],
     "parameters": {
@@ -167,8 +211,12 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "744694eca0575d0b1dac13121c59b2be6586ef3700aaa5dd39545f9e693a7505"
+  "hash": "49d4561e1bac85b8e0348fafe2b872b5d93ce8a9cb9583b3c857f6659b73f7b1"
 }

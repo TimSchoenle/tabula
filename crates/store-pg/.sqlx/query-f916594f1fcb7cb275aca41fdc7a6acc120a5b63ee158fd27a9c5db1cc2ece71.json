@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs\n             SET original_deadline = deadline, deadline = $2, deadline_extended_at = $3,\n                 extension_reason = $4, updated_at = $3\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f916594f1fcb7cb275aca41fdc7a6acc120a5b63ee158fd27a9c5db1cc2ece71"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at\n             FROM tabula.jobs WHERE id = $1",
+  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, deadline,\n                    original_deadline, deadline_extended_at, extension_reason\n             FROM tabula.jobs WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -71,78 +71,45 @@
       },
       {
         "ordinal": 6,
-        "name": "tenant_id",
-        "type_info": "Text",
+        "name": "deadline",
+        "type_info": "Timestamptz",
         "origin": {
           "Table": {
             "table": "tabula.jobs",
-            "name": "tenant_id"
+            "name": "deadline"
           }
         }
       },
       {
         "ordinal": 7,
-        "name": "subject_ref",
-        "type_info": "Text",
+        "name": "original_deadline",
+        "type_info": "Timestamptz",
         "origin": {
           "Table": {
             "table": "tabula.jobs",
-            "name": "subject_ref"
+            "name": "original_deadline"
           }
         }
       },
       {
         "ordinal": 8,
-        "name": "external_ref",
-        "type_info": "Text",
+        "name": "deadline_extended_at",
+        "type_info": "Timestamptz",
         "origin": {
           "Table": {
             "table": "tabula.jobs",
-            "name": "external_ref"
+            "name": "deadline_extended_at"
           }
         }
       },
       {
         "ordinal": 9,
-        "name": "as_of",
-        "type_info": "Timestamptz",
+        "name": "extension_reason",
+        "type_info": "Text",
         "origin": {
           "Table": {
             "table": "tabula.jobs",
-            "name": "as_of"
-          }
-        }
-      },
-      {
-        "ordinal": 10,
-        "name": "created_at",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "tabula.jobs",
-            "name": "created_at"
-          }
-        }
-      },
-      {
-        "ordinal": 11,
-        "name": "finished_at",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "tabula.jobs",
-            "name": "finished_at"
-          }
-        }
-      },
-      {
-        "ordinal": 12,
-        "name": "delivered_at",
-        "type_info": "Timestamptz",
-        "origin": {
-          "Table": {
-            "table": "tabula.jobs",
-            "name": "delivered_at"
+            "name": "extension_reason"
           }
         }
       }
@@ -159,14 +126,11 @@
       true,
       false,
       false,
-      false,
       true,
-      false,
-      false,
-      false,
+      true,
       true,
       true
     ]
   },
-  "hash": "1d8a32708a6bf5d02594c9c04aaf860a14aadbcdb4db085ffb1efc03c393698d"
+  "hash": "cf1c1e05b56022aef92b73a0afb30febf095a2cb8b16292685e35776ab591645"
 }

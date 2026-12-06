@@ -1,0 +1,67 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tenant_id, subject_digest, job_id, erased_at FROM tabula.erasure_ledger\n             WHERE $1::timestamptz IS NULL\n                OR (erased_at, tenant_id, subject_digest) > ($1, $2::text, $3::text)\n             ORDER BY erased_at, tenant_id, subject_digest\n             LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_ledger",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "subject_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_ledger",
+            "name": "subject_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_ledger",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "erased_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_ledger",
+            "name": "erased_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "980423dacc560b26ffe1cd2a6cb50db8d284b97d194521200908d1584b64e541"
+}

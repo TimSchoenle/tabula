@@ -1,5 +1,6 @@
 //! The worker loop: claim within the profile, run each task under a heartbeat, settle, shut down.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,9 +8,10 @@ use async_trait::async_trait;
 use tabula_core::{
     BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, EraseContext, ErasePolicy,
     ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider,
-    LeaseId, NewArtifact, NewTask, PlanContext, ProfileError, Section, SectionEraser, SectionError,
-    SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId,
-    TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
+    LeaseId, LedgerEntry, LedgerKey, Namespace, NewArtifact, NewTask, PlanContext, ProfileError,
+    ResolveContext, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry,
+    Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef, SubjectResolver, TaskClass,
+    TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -201,6 +203,8 @@ struct Inner {
     finisher: Arc<dyn Finisher>,
     finalizer: Arc<dyn Finalizer>,
     part_keys: Option<Arc<dyn KeyProvider>>,
+    resolver: Option<Arc<dyn SubjectResolver>>,
+    ledger: Option<Arc<LedgerKey>>,
 }
 
 /// How a task ended, before it is settled with the store.
@@ -251,6 +255,8 @@ impl Worker {
                 finisher: Arc::new(MissingFinisher),
                 finalizer: Arc::new(MissingFinalizer),
                 part_keys: None,
+                resolver: None,
+                ledger: None,
             },
         }
     }
@@ -269,6 +275,26 @@ impl Worker {
     #[must_use]
     pub fn with_part_keys(mut self, keys: Arc<dyn KeyProvider>) -> Self {
         self.inner.part_keys = Some(keys);
+        self
+    }
+
+    /// Sets the resolver that finds a subject's identifiers in the namespaces sections key their
+    /// data by. Without one, a job must carry every identifier its sections need, or it fails at
+    /// planning. The resolver bounds its own calls: planning waits for it.
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn SubjectResolver>) -> Self {
+        self.inner.resolver = Some(resolver);
+        self
+    }
+
+    /// Records every finalised erasure in the store's erasure ledger, under a keyed digest of
+    /// the subject, in the finalize transaction. The [`crate::LedgerKeeper`] copies the entries
+    /// to the blob store, from which [`crate::reapply_erasures`] erases restored subjects again.
+    /// Without a key nothing is recorded, and a restore can bring an erased subject back
+    /// unnoticed.
+    #[must_use]
+    pub fn with_erasure_ledger(mut self, key: Arc<LedgerKey>) -> Self {
+        self.inner.ledger = Some(key);
         self
     }
 
@@ -829,7 +855,7 @@ impl Inner {
         cancel: CancellationToken,
     ) -> Result<Completion, SectionError> {
         match task.phase {
-            TaskPhase::Plan => self.plan(task).await,
+            TaskPhase::Plan => self.plan(task, cancel).await,
             TaskPhase::SectionPlan => self.plan_section(task, cancel).await,
             TaskPhase::Extract => {
                 let (section, subject, partition) = self.scoped(task)?;
@@ -925,9 +951,22 @@ impl Inner {
         }
     }
 
-    /// Runs the host's finalise in one store transaction and commits it.
+    /// Records the erasure in the ledger and runs the host's finalise, in one store transaction,
+    /// and commits it.
     async fn finalize(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
         let mut tx = self.store.begin().await.map_err(|e| store_failure(&e))?;
+        if let Some(key) = &self.ledger {
+            let entry = LedgerEntry {
+                tenant: subject_of(task)?.tenant().clone(),
+                digest: key.digest(subject_of(task)?),
+                job: task.job_id,
+                erased_at: self.clock.now(),
+            };
+            self.store
+                .record_erasure(tx.as_mut(), &entry)
+                .await
+                .map_err(|e| store_failure(&e))?;
+        }
         // An error drops `tx`, which rolls back the host's writes with the store's.
         self.finalizer
             .finalize(task, self.store.as_ref(), tx.as_mut())
@@ -956,20 +995,23 @@ impl Inner {
     /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores.
     ///
     /// Fails permanently, before any section runs, when an exported section keys its data by a
-    /// namespace the job has no identifier in.
-    async fn plan(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+    /// namespace the job has no identifier in, and the resolver cannot find one.
+    async fn plan(
+        &self,
+        task: &ClaimedTask,
+        cancel: CancellationToken,
+    ) -> Result<Completion, SectionError> {
         if task.kind == JobKind::Erase {
-            return self.plan_erasure(task).await;
+            return self.plan_erasure(task, cancel).await;
         }
         subject_of(task)?;
         let exported: Vec<_> = self
             .registry
             .iter()
             .filter(|section| section.export_policy() == ExportPolicy::Exported)
+            .cloned()
             .collect();
-        for section in &exported {
-            identifier_for(section.as_ref(), task)?;
-        }
+        let identifiers = self.resolve(task, &exported, cancel).await?;
         let next = exported
             .into_iter()
             .map(|section| NewTask {
@@ -995,8 +1037,48 @@ impl Inner {
         Ok(Completion {
             next,
             part_key,
+            identifiers,
             ..Completion::default()
         })
+    }
+
+    /// The job's identifiers plus what the resolver finds for the namespaces `sections` need and
+    /// the job has none in; `None` when nothing was missing. Then checks that every section has
+    /// its identifier, so a job that still lacks one fails before any section runs.
+    async fn resolve(
+        &self,
+        task: &ClaimedTask,
+        sections: &[Arc<dyn Section>],
+        cancel: CancellationToken,
+    ) -> Result<Option<SubjectIdentifiers>, SectionError> {
+        let wanted: BTreeSet<Namespace> = sections
+            .iter()
+            .filter_map(|section| section.namespace())
+            .filter(|namespace| task.identifiers.get(namespace).is_none())
+            .collect();
+        let resolved = match &self.resolver {
+            Some(resolver) if !wanted.is_empty() => {
+                let cx = ResolveContext::new(
+                    subject_of(task)?,
+                    &task.identifiers,
+                    &wanted,
+                    task.as_of,
+                    task.job_id,
+                    cancel,
+                );
+                let found = resolver.resolve(&cx).await?;
+                let merged = task.identifiers.clone().merged(found).map_err(|e| {
+                    SectionError::permanent(format!("the resolved identifiers: {e}"))
+                })?;
+                Some(merged)
+            }
+            _ => None,
+        };
+        let identifiers = resolved.as_ref().unwrap_or(&task.identifiers);
+        for section in sections {
+            identifier_in(section.as_ref(), identifiers)?;
+        }
+        Ok(resolved)
     }
 
     /// Asks one section for its partitions and returns one extract task per partition.
@@ -1064,7 +1146,11 @@ impl Inner {
     /// every section with an eraser an identifier in its namespace, if it names one; both are
     /// checked before anything is deleted. A `RetainedPseudonymised` section gets a task only if
     /// it declares an eraser, that is, something to pseudonymise.
-    async fn plan_erasure(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+    async fn plan_erasure(
+        &self,
+        task: &ClaimedTask,
+        cancel: CancellationToken,
+    ) -> Result<Completion, SectionError> {
         let subject = subject_of(task)?;
         for section in self.registry.iter() {
             match section.erase_policy() {
@@ -1080,9 +1166,14 @@ impl Inner {
                 }
             }
         }
-        for name in self.registry.erase_levels().iter().flatten() {
-            identifier_for(self.section_for(name)?.as_ref(), task)?;
-        }
+        let erased = self
+            .registry
+            .erase_levels()
+            .iter()
+            .flatten()
+            .map(|name| self.section_for(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let identifiers = self.resolve(task, &erased, cancel).await?;
         self.end_exports(subject).await?;
         let mut next = Vec::new();
         for (level, names) in self.registry.erase_levels().iter().enumerate() {
@@ -1109,6 +1200,7 @@ impl Inner {
         }
         Ok(Completion {
             next,
+            identifiers,
             ..Completion::default()
         })
     }
@@ -1225,10 +1317,18 @@ fn identifier_for<'a>(
     section: &dyn Section,
     task: &'a ClaimedTask,
 ) -> Result<Option<&'a str>, SectionError> {
+    identifier_in(section, &task.identifiers)
+}
+
+/// As [`identifier_for`], from `identifiers`.
+fn identifier_in<'a>(
+    section: &dyn Section,
+    identifiers: &'a SubjectIdentifiers,
+) -> Result<Option<&'a str>, SectionError> {
     let Some(namespace) = section.namespace() else {
         return Ok(None);
     };
-    task.identifiers.get(&namespace).map(Some).ok_or_else(|| {
+    identifiers.get(&namespace).map(Some).ok_or_else(|| {
         SectionError::permanent(format!(
             "section {} keys its data by namespace {namespace}, and the job has no identifier in it",
             section.name()

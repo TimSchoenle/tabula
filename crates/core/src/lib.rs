@@ -6,12 +6,15 @@
 pub mod artifact;
 pub mod blob;
 pub mod clock;
+pub mod deadline;
 pub mod id;
 pub mod keys;
+pub mod ledger;
 pub mod model;
 pub mod namespace;
 pub mod profile;
 pub mod registry;
+pub mod resolve;
 pub mod restriction;
 pub mod section;
 pub mod state;
@@ -25,17 +28,26 @@ pub use blob::{
     BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream, slice_stream,
 };
 pub use clock::Clock;
+pub use deadline::{
+    DeadlineExtension, ExtendOutcome, ExtensionReason, InvalidReason, add_months, check_extension,
+    latest_extension, statutory_deadline,
+};
 pub use id::{
     ArtifactId, InvalidTenantId, JobId, LeaseId, SectionName, SubjectRef, TaskId, TenantId,
     WorkerId,
 };
 pub use keys::{KeyError, KeyProvider, WrappedKey};
+pub use ledger::{
+    InvalidSubjectDigest, LedgerEntry, LedgerKey, MIN_LEDGER_KEY_BYTES, ShortLedgerKey,
+    SubjectDigest,
+};
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
 pub use namespace::{
     InvalidIdentifiers, InvalidNamespace, MAX_IDENTIFIERS, Namespace, SubjectIdentifiers,
 };
 pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};
+pub use resolve::{ResolveContext, SubjectResolver};
 pub use restriction::{
     InvalidPurpose, NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId,
     RestrictionStore,

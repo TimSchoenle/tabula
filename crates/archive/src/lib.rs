@@ -14,6 +14,8 @@ mod part;
 mod plan;
 mod readme;
 mod seal;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod zip;
 
 pub use assemble::{
