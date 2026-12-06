@@ -131,13 +131,14 @@ cost it takes, and its lease. `RuntimeConfig` names the light and heavy extract 
 cost that separates them. Typical splits:
 
 - **One process:** claims the control class (plan, assemble, verify, deliver, finalize), light and
-  heavy.
+  heavy. The control class runs engine work and the host's `Finisher` and `Finalizer`, never a
+  section: plans, extracts, erase batches and erasure checks are tasks in the section's class.
 - **Scaled:** small workers take control and light work; a few large ones take heavy partitions
   with a high `max_task_cost`. Every class must be claimed by some process, or its tasks wait
   forever.
 - **Per section:** a section whose `Section::task_class` names a class (one that calls a
-  rate-limited API, say) runs only on workers that claim it: its plan (cost 1), its extracts and
-  its erase batches. An export's plan only fans out one `section_plan` task per exported section,
+  rate-limited API, say) runs only on workers that claim it: its plan and erasure check (cost 1),
+  its extracts and its erase batches. An export's plan only fans out one `section_plan` task per exported section,
   so each section plans on its own workers, in parallel with the others. Each such class needs a
   process that claims it too, or that section's tasks wait like any unclaimed class.
 

@@ -634,7 +634,7 @@ async fn insert_task(
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,
                      $13, $13 > 0, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
              ON CONFLICT (job_id, phase, section, seq)
-                 WHERE phase IN ('section_plan', 'extract', 'erase')
+                 WHERE phase IN ('section_plan', 'extract', 'erase', 'section_verify')
              DO NOTHING",
             task.id,
             job.id,

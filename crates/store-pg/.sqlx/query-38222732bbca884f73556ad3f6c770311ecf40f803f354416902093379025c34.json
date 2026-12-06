@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.tasks\n                 (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,\n                  priority, deadline, available_at, created_at, updated_at, level, held, tenant_id)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,\n                     $13, $13 > 0, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))\n             ON CONFLICT (job_id, phase, section, seq)\n                 WHERE phase IN ('section_plan', 'extract', 'erase', 'section_verify')\n             DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int4",
+        "Int8",
+        "Int4",
+        "Int4",
+        "Timestamptz",
+        "Timestamptz",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "38222732bbca884f73556ad3f6c770311ecf40f803f354416902093379025c34"
+}

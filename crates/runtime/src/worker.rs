@@ -881,7 +881,10 @@ impl Inner {
                 }
                 Ok(Completion::default())
             }
-            TaskPhase::Verify => {
+            TaskPhase::Verify => Ok(self.plan_verification()),
+            TaskPhase::SectionVerify => {
+                let section = self.section_of(task)?;
+                let eraser = self.eraser_for(section.name())?;
                 let cx = EraseContext::new(
                     subject_of(task)?,
                     task.as_of,
@@ -889,14 +892,11 @@ impl Inner {
                     task.attempts,
                     cancel,
                 );
-                for section in self.registry.iter().filter(|s| verifies(s.as_ref())) {
-                    let eraser = self.eraser_for(section.name())?;
-                    if !bounded(section.as_ref(), eraser.verify_erased(&cx)).await? {
-                        return Err(SectionError::transient(format!(
-                            "section {} still holds the subject's data",
-                            section.name()
-                        )));
-                    }
+                if !bounded(section.as_ref(), eraser.verify_erased(&cx)).await? {
+                    return Err(SectionError::transient(format!(
+                        "section {} still holds the subject's data",
+                        section.name()
+                    )));
                 }
                 Ok(Completion::default())
             }
@@ -1092,6 +1092,31 @@ impl Inner {
         })
     }
 
+    /// One [`TaskPhase::SectionVerify`] task per section whose data must be gone, each in the
+    /// section's class.
+    fn plan_verification(&self) -> Completion {
+        let next = self
+            .registry
+            .iter()
+            .filter(|section| verifies(section.as_ref()))
+            .map(|section| NewTask {
+                id: TaskId::new(),
+                phase: TaskPhase::SectionVerify,
+                class: section
+                    .task_class(1)
+                    .unwrap_or_else(|| self.config.class_for(1)),
+                section: Some(section.name().to_owned()),
+                partition: None,
+                seq: 0,
+                level: 0,
+            })
+            .collect();
+        Completion {
+            next,
+            ..Completion::default()
+        }
+    }
+
     /// Cancels the subject's running exports, makes their artifacts unreadable and deletes
     /// every blob under their jobs. A failed delete fails the plan, which retries it.
     async fn end_exports(&self, subject: &SubjectRef) -> Result<(), SectionError> {
@@ -1130,10 +1155,7 @@ impl Inner {
             .section
             .as_deref()
             .ok_or_else(|| SectionError::permanent("task names no section"))?;
-        self.registry
-            .get(name)
-            .cloned()
-            .ok_or_else(|| SectionError::permanent(format!("section {name} is not registered")))
+        self.section_for(name)
     }
 
     fn scoped<'t>(

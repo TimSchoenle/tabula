@@ -762,7 +762,7 @@ async fn an_empty_plan_skips_straight_to_assemble() {
 }
 
 #[tokio::test]
-async fn an_erase_job_runs_plan_erase_verify_finalize_to_success() {
+async fn an_erase_job_runs_plan_erase_verify_section_verify_finalize_to_success() {
     let pool = support::fresh_pool().await;
     let store = store(pool.clone(), 8);
     let job = job_with_tasks(&store, JobKind::Erase, 3, &[1, 1], "erase").await;
@@ -785,8 +785,29 @@ async fn an_erase_job_runs_plan_erase_verify_finalize_to_success() {
         .expect("claim")
         .expect("verify");
     assert_eq!(verify.phase, TaskPhase::Verify);
+    let mut checks = fan_out(TaskPhase::SectionVerify, &[1], "erase");
+    checks[0].partition = None;
     store
-        .complete(verify.id, verify.lease, Completion::default(), t0())
+        .complete(
+            verify.id,
+            verify.lease,
+            Completion {
+                next: checks,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete");
+    let check = store
+        .claim(&worker("e"), &eraser, t0())
+        .await
+        .expect("claim")
+        .expect("section verify");
+    assert_eq!(check.phase, TaskPhase::SectionVerify);
+    assert_eq!(check.section.as_deref(), Some("orders"));
+    store
+        .complete(check.id, check.lease, Completion::default(), t0())
         .await
         .expect("complete");
     let record = store.job(job).await.expect("read").expect("job");
