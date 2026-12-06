@@ -1,0 +1,62 @@
+# A workspace of its own, like `fuzz/`: criterion and gungraun bring a dependency tree (plotting,
+# CLI parsing, a valgrind runner protocol) that has no business in the libraries' `Cargo.lock`,
+# their `cargo deny` budget of duplicate versions, or the `msrv` job.
+[workspace]
+
+[package]
+name = "tabula-bench"
+version = "0.0.0"
+edition = "2024"
+authors = ["Tim Schönle"]
+license = "MIT"
+publish = false
+description = "Benchmarks for the tabula engine: wall-clock (criterion) and instruction counts (gungraun)."
+
+[lib]
+name = "tabula_bench"
+path = "src/lib.rs"
+
+[dependencies]
+tabula-archive = { path = "../crates/archive" }
+tabula-core = { path = "../crates/core" }
+tabula-testkit = { path = "../crates/testkit" }
+
+# Restated rather than inherited; must not drift below the root manifest's.
+async-trait = "0.1"
+base64 = "0.23"
+bytes = "1"
+futures = "0.3"
+secrecy = "0.10"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt"] }
+time = "0.3"
+
+[dev-dependencies]
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+gungraun = "=0.20.1"
+
+[[bench]]
+name = "wall"
+harness = false
+
+[[bench]]
+name = "instructions"
+harness = false
+
+# Benchmarks measure what ships: the release profile, with debug info for profilers and
+# callgrind's per-function attribution.
+[profile.bench]
+debug = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+must_use_candidate = "allow"
