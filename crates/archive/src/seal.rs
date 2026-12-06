@@ -60,13 +60,18 @@ impl Format {
         header
     }
 
-    /// The associated data of every chunk.
+    /// The associated data of every chunk of a volume.
     fn aad(self, artifact: ArtifactId, volume: u32) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(HEADER + 20);
+        self.aad_for(&context(artifact, volume))
+    }
+
+    /// The associated data of every chunk of a stream bound to `binding`.
+    fn aad_for(self, binding: &[u8]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(HEADER + binding.len());
         if self == Self::V1 {
             aad.extend_from_slice(&Self::header());
         }
-        aad.extend_from_slice(&context(artifact, volume));
+        aad.extend_from_slice(binding);
         aad
     }
 
@@ -187,15 +192,26 @@ impl Sealer {
         artifact: ArtifactId,
         volume: u32,
     ) -> Result<Self, WrongKeyLength> {
+        Self::bound(format, data_key, format.aad(artifact, volume))
+    }
+
+    /// A format-1 sealer whose chunks are bound to `binding` rather than to a volume.
+    pub(crate) fn for_binding(
+        data_key: &SecretSlice<u8>,
+        binding: &[u8],
+    ) -> Result<Self, WrongKeyLength> {
+        Self::bound(Format::V1, data_key, Format::V1.aad_for(binding))
+    }
+
+    fn bound(
+        format: Format,
+        data_key: &SecretSlice<u8>,
+        aad: Vec<u8>,
+    ) -> Result<Self, WrongKeyLength> {
         let prefix: [u8; PREFIX] = rand::rng().random();
         Ok(Self {
             format,
-            framing: Framing::new(
-                cipher_for(data_key)?,
-                prefix,
-                format.aad(artifact, volume),
-                0,
-            ),
+            framing: Framing::new(cipher_for(data_key)?, prefix, aad, 0),
             prefix,
             buf: BytesMut::new(),
             started: false,
@@ -460,11 +476,29 @@ fn open_stream(
     artifact: ArtifactId,
     volume: u32,
 ) -> Result<ByteStream, WrongKeyLength> {
+    open_bound(body, format, data_key, format.aad(artifact, volume))
+}
+
+/// Authenticates and decrypts a format-1 stream sealed by [`Sealer::for_binding`].
+pub(crate) fn open_binding(
+    body: ByteStream,
+    data_key: &SecretSlice<u8>,
+    binding: &[u8],
+) -> Result<ByteStream, WrongKeyLength> {
+    open_bound(body, Format::V1, data_key, Format::V1.aad_for(binding))
+}
+
+fn open_bound(
+    body: ByteStream,
+    format: Format,
+    data_key: &SecretSlice<u8>,
+    aad: Vec<u8>,
+) -> Result<ByteStream, WrongKeyLength> {
     let opener = Opener {
         cipher: Some(cipher_for(data_key)?),
         framing: None,
         format,
-        aad: format.aad(artifact, volume),
+        aad,
         body,
         buf: BytesMut::new(),
         prefix_read: false,

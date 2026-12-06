@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError, SubjectRef,
-    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, WrappedKey,
 };
 use tabula_store_pg::{CreateOutcome, PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
@@ -1718,4 +1718,59 @@ async fn ending_a_subjects_exports_withdraws_the_failed_ones() {
         JobStatus::Cancelled
     );
     assert!(!store.retry_job(failed, t0()).await.expect("retry"));
+}
+
+#[tokio::test]
+async fn the_plans_part_key_reaches_every_later_task() {
+    let store = store(support::fresh_pool().await, 4);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    assert_eq!(plan.part_key, None, "a new job has no part key yet");
+
+    let key = WrappedKey {
+        key_id: "kek-1".to_owned(),
+        bytes: vec![7; 60],
+    };
+    let settled = store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
+                part_key: Some(key.clone()),
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete plan");
+    assert_eq!(settled, Settle::Applied);
+
+    let extract = store
+        .claim(&worker("w"), &profile(&["extract.light"], 10), t0())
+        .await
+        .expect("claim")
+        .expect("extract is queued");
+    assert_eq!(extract.part_key, Some(key));
+
+    let refused = store
+        .complete(
+            extract.id,
+            extract.lease,
+            Completion {
+                part_key: Some(WrappedKey {
+                    key_id: "kek-1".to_owned(),
+                    bytes: vec![8; 60],
+                }),
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Corrupt(_))),
+        "only the plan records a part key: {refused:?}"
+    );
 }
