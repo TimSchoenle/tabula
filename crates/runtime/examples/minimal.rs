@@ -25,9 +25,9 @@ use secrecy::SecretString;
 use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
 use tabula_core::{
-    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
-    JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo,
-    SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
+    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
+    JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError,
+    SectionInfo, SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
@@ -84,12 +84,11 @@ impl Section for Notes {
     /// Writes one partition's rows; the runtime turns them into an NDJSON part.
     async fn extract(
         &self,
-        subject: &SubjectRef,
-        _partition: &Partition,
+        cx: &ExtractContext<'_>,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
         for (owner, note) in &self.rows {
-            if *owner == subject.id() {
+            if *owner == cx.subject.id() {
                 sink.push(serde_json::json!({ "note": note })).await?;
             }
         }

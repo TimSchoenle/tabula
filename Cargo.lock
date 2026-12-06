@@ -2999,6 +2999,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "time",
+ "tokio-util",
  "uuid",
 ]
 

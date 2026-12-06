@@ -37,8 +37,8 @@ pub use restriction::{
     RestrictionStore,
 };
 pub use section::{
-    ErasePolicy, ExportPolicy, RowSink, Section, SectionEraser, SectionError, SectionErrorKind,
-    SectionInfo,
+    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, RowSink, Section, SectionEraser,
+    SectionError, SectionErrorKind, SectionInfo,
 };
 pub use state::{TransitionError, job_transition, next_phase, task_transition};
 pub use store::{

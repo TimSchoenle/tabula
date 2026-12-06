@@ -652,8 +652,8 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use tabula_blob::FsBlobStore;
     use tabula_core::{
-        BlobMeta, ErasePolicy, ExportPolicy, PartRecord, Partition, RowSink, Section,
-        SectionErrorKind, SectionInfo, SubjectRef,
+        BlobMeta, ErasePolicy, ExportPolicy, ExtractContext, PartRecord, Partition, RowSink,
+        Section, SectionErrorKind, SectionInfo, SubjectRef,
     };
     use time::macros::datetime;
 
@@ -720,8 +720,7 @@ pub(crate) mod tests {
         }
         async fn extract(
             &self,
-            _subject: &SubjectRef,
-            _partition: &Partition,
+            _cx: &ExtractContext<'_>,
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())
@@ -1212,8 +1211,7 @@ pub(crate) mod tests {
         }
         async fn extract(
             &self,
-            _subject: &SubjectRef,
-            _partition: &Partition,
+            _cx: &ExtractContext<'_>,
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())

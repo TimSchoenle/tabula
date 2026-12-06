@@ -1,13 +1,94 @@
 //! The contract a host implements for each data area it can export or erase.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
-use crate::id::SubjectRef;
+use crate::id::{JobId, SubjectRef};
 use crate::model::Partition;
+
+/// What [`Section::extract`] works on, and how it learns that it should stop.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ExtractContext<'a> {
+    /// The data subject.
+    pub subject: &'a SubjectRef,
+    /// The partition to extract, as [`Section::plan`] returned it.
+    pub partition: &'a Partition,
+    /// When the job was requested. A source that can answer "as of" a time should use it, so a
+    /// retry sees the same data.
+    pub as_of: OffsetDateTime,
+    /// The job the task belongs to, for idempotency keys and logs.
+    pub job: JobId,
+    /// The attempt this is, from 1.
+    pub attempt: u32,
+    /// Fires when the worker lost the task's lease or is shutting down. The task is aborted
+    /// shortly after, so watching it only matters for work that outlives an abort, such as a
+    /// blocking thread or a request the section wants to cancel at the remote end.
+    pub cancel: CancellationToken,
+}
+
+impl<'a> ExtractContext<'a> {
+    /// A context for one extract attempt.
+    #[must_use]
+    pub const fn new(
+        subject: &'a SubjectRef,
+        partition: &'a Partition,
+        as_of: OffsetDateTime,
+        job: JobId,
+        attempt: u32,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            subject,
+            partition,
+            as_of,
+            job,
+            attempt,
+            cancel,
+        }
+    }
+}
+
+/// What [`SectionEraser::erase`] and [`SectionEraser::verify_erased`] work on.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct EraseContext<'a> {
+    /// The data subject.
+    pub subject: &'a SubjectRef,
+    /// When the erasure was requested.
+    pub as_of: OffsetDateTime,
+    /// The job the task belongs to, for idempotency keys and logs.
+    pub job: JobId,
+    /// The attempt this is, from 1.
+    pub attempt: u32,
+    /// As [`ExtractContext::cancel`].
+    pub cancel: CancellationToken,
+}
+
+impl<'a> EraseContext<'a> {
+    /// A context for one erase or verify attempt.
+    #[must_use]
+    pub const fn new(
+        subject: &'a SubjectRef,
+        as_of: OffsetDateTime,
+        job: JobId,
+        attempt: u32,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            subject,
+            as_of,
+            job,
+            attempt,
+            cancel,
+        }
+    }
+}
 
 /// Plain-language description of a section, shown in an export's index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +232,13 @@ pub trait Section: Send + Sync {
     /// What erasure does to the section.
     fn erase_policy(&self) -> ErasePolicy;
 
+    /// The longest one extract attempt, one erase batch or one verify call may take; past it
+    /// the attempt fails as transient and is retried. `None`, the default, sets no limit, and a
+    /// call that hangs then holds its task until the worker shuts down.
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// Splits the subject's data into partitions. Each partition becomes one extract task.
     ///
     /// Called for exports only. Erasure does not plan: see [`SectionEraser::erase`] for what an
@@ -164,14 +252,13 @@ pub trait Section: Send + Sync {
         as_of: OffsetDateTime,
     ) -> Result<Vec<Partition>, SectionError>;
 
-    /// Streams one partition's rows into `sink`. A retry starts the partition over.
+    /// Streams the rows of `cx.partition` into `sink`. A retry starts the partition over.
     ///
     /// # Errors
     /// The section's own failure, or the error `sink` returned.
     async fn extract(
         &self,
-        subject: &SubjectRef,
-        partition: &Partition,
+        cx: &ExtractContext<'_>,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError>;
 }
@@ -201,13 +288,13 @@ pub trait SectionEraser: Send + Sync {
     ///
     /// # Errors
     /// The section's own failure.
-    async fn erase(&self, subject: &SubjectRef, batch: &Partition) -> Result<u64, SectionError>;
+    async fn erase(&self, cx: &EraseContext<'_>, batch: &Partition) -> Result<u64, SectionError>;
 
-    /// Returns `true` when no row of the subject remains in the section.
+    /// Returns `true` when no row of `cx.subject` remains in the section.
     ///
     /// # Errors
     /// The section's own failure; `Ok(false)` is not an error but fails the verify attempt.
-    async fn verify_erased(&self, subject: &SubjectRef) -> Result<bool, SectionError>;
+    async fn verify_erased(&self, cx: &EraseContext<'_>) -> Result<bool, SectionError>;
 }
 
 impl fmt::Debug for dyn Section {

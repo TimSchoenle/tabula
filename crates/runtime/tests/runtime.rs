@@ -18,9 +18,9 @@ use sha2::{Digest as _, Sha256};
 use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
 use tabula_core::{
-    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
-    JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo,
-    SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
+    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
+    JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError,
+    SectionInfo, SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
@@ -82,12 +82,11 @@ impl Section for MemSection {
 
     async fn extract(
         &self,
-        _subject: &SubjectRef,
-        partition: &Partition,
+        cx: &ExtractContext<'_>,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
-        let p = partition.bounds["p"].as_u64().expect("partition index");
-        for k in 0..partition.cost {
+        let p = cx.partition.bounds["p"].as_u64().expect("partition index");
+        for k in 0..cx.partition.cost {
             sink.push(row(self.name, p, k)).await?;
         }
         Ok(())

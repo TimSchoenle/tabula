@@ -10,8 +10,8 @@ use futures::stream;
 use sha2::{Digest as _, Sha256};
 use tabula_archive::{PartKey, sealed_part_len};
 use tabula_core::{
-    BlobKey, BlobStore, ByteStream, JobId, LeaseId, PartRecord, Partition, RowSink, Section,
-    SectionError, SectionErrorKind, SubjectRef,
+    BlobKey, BlobStore, ByteStream, ExtractContext, JobId, LeaseId, PartRecord, RowSink, Section,
+    SectionError, SectionErrorKind,
 };
 use tokio::sync::mpsc;
 
@@ -96,8 +96,7 @@ impl RowSink for NdjsonSink {
 /// sealed) they are written in plaintext. The record describes the rows, not the stored bytes.
 pub(crate) async fn extract_part(
     section: &dyn Section,
-    subject: &SubjectRef,
-    partition: &Partition,
+    cx: &ExtractContext<'_>,
     blobs: &dyn BlobStore,
     key: BlobKey,
     part_key: Option<&PartKey>,
@@ -123,7 +122,7 @@ pub(crate) async fn extract_part(
     // effect of it rather than as the cause.
     let section_failed = AtomicBool::new(false);
     let produce = async {
-        let mut result = section.extract(subject, partition, &mut sink).await;
+        let mut result = section.extract(cx, &mut sink).await;
         if result.is_ok() {
             result = sink.flush().await;
         }
@@ -205,8 +204,12 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use std::time::Duration;
 
-    use tabula_core::{BlobError, BlobMeta, ErasePolicy, ExportPolicy, KeyStream, SectionInfo};
+    use tabula_core::{
+        BlobError, BlobMeta, ErasePolicy, ExportPolicy, KeyStream, Partition, SectionInfo,
+        SubjectRef,
+    };
     use time::OffsetDateTime;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -271,8 +274,7 @@ mod tests {
         }
         async fn extract(
             &self,
-            _: &SubjectRef,
-            _: &Partition,
+            _: &ExtractContext<'_>,
             sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             match sink.push(serde_json::json!({ "id": 1 })).await {
@@ -292,16 +294,18 @@ mod tests {
             cost: 1,
         };
         let key = BlobKey::new("jobs/j/sections/orders/part-00000.ndjson").expect("key");
-        let err = extract_part(
-            &PermanentOnSinkError,
-            &SubjectRef::new("subject-1").expect("subject"),
+        let subject = SubjectRef::new("subject-1").expect("subject");
+        let cx = ExtractContext::new(
+            &subject,
             &partition,
-            &LateFailingBlobs,
-            key,
-            None,
-        )
-        .await
-        .expect_err("the extract fails");
+            OffsetDateTime::UNIX_EPOCH,
+            JobId::new(),
+            1,
+            CancellationToken::new(),
+        );
+        let err = extract_part(&PermanentOnSinkError, &cx, &LateFailingBlobs, key, None)
+            .await
+            .expect_err("the extract fails");
         assert_eq!(err.kind, SectionErrorKind::Permanent, "{err:?}");
         assert_eq!(err.message, "partition bounds are invalid");
     }
