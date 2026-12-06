@@ -1,0 +1,3 @@
+[env]
+# Every `query!` compiles against the committed `.sqlx` caches; `cargo sqlx prepare` refreshes them.
+SQLX_OFFLINE = "true"

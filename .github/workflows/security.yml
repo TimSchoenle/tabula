@@ -1,0 +1,62 @@
+name: security
+
+# Static analysis of the workflows themselves: the one body of code in this repository with
+# write access to it, and the one nothing else checks. Catches unpinned actions, over-broad
+# `permissions`, credentials persisted into `.git/config`, and `${{ }}` interpolated into a
+# `run:` block, which is a shell injection rather than a template.
+#
+# jactionlint keeps every check of actionlint and has a rule for every zizmor audit. The
+# `pedantic` profile on purpose: the default reports only what is provably exploitable today,
+# pedantic reports the shape that becomes exploitable after one careless edit. It runs online, so
+# it also asks GitHub about the actions in use (impostor commits, vulnerable versions, moved tags,
+# archived repositories), and strict-exit fails it on findings of every level.
+# .github/jactionlint.yaml holds the turned-off rules and accepted findings, and the SARIF goes to
+# code scanning under the category jactionlint.
+#
+# Dependency advisories are not here. `cargo deny check` in ci.yml already covers them against
+# the committed `Cargo.lock`, on every push and pull request. Two gates reading two configurations for
+# one advisory database is how they end up disagreeing.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly: what the online audits learnt since the last change is reported.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  action-lint:
+    name: Action Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # to check out the workflows
+      security-events: write # to upload the SARIF findings to code scanning
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run jactionlint
+        uses: TimSchoenle/actions/actions/security/jactionlint@0103074813f9108bc51142caa830d66809db4c06 # tag=actions-security-jactionlint-v1.1.8
+        with:
+          # Offline on pull requests: every run in the repository shares the job token's 1,000 API
+          # requests an hour, a stack of pull requests exhausts them, and a lookup skipped for the
+          # rate limit turns the run red. The push to the default branch, the weekly run and a
+          # manual run still check online.
+          online: ${{ github.event_name == 'pull_request' && 'false' || 'true' }}
+          strict-exit: 'true'

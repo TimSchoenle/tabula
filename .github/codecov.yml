@@ -1,0 +1,67 @@
+# Codecov reads this file from the commit it is processing, so a change here takes effect on the
+# pull request that makes it; `.github/CODEOWNERS` keeps a pull request from lowering its own
+# thresholds.
+
+codecov:
+  require_ci_to_pass: true
+  notify:
+    wait_for_ci: true
+    # One upload per commit, from the `coverage` job in ci.yml, which runs the integration suites.
+    after_n_builds: 1
+
+coverage:
+  precision: 2
+  round: down
+  range: '60...90'
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+        if_ci_failed: error
+        informational: false
+    patch:
+      default:
+        target: 80%
+        # A pull request that changes no measured line, such as a lockfile update, passes.
+        if_not_found: success
+        informational: false
+
+comment:
+  layout: 'condensed_header, diff, flags, components, condensed_files, condensed_footer'
+  behavior: default
+  require_changes: 'coverage_drop OR uncovered_patch'
+
+github_checks:
+  annotations: false
+
+flag_management:
+  default_rules:
+    carryforward: true
+
+ignore:
+  - 'crates/*/examples/**'
+
+flags:
+  rust:
+    paths:
+      - crates/
+
+# One component per crate, so a pull request's comment shows which one its coverage moved in.
+component_management:
+  individual_components:
+    - component_id: tabula_archive
+      name: tabula-archive
+      paths: ['crates/archive/**']
+    - component_id: tabula_blob
+      name: tabula-blob
+      paths: ['crates/blob/**']
+    - component_id: tabula_core
+      name: tabula-core
+      paths: ['crates/core/**']
+    - component_id: tabula_runtime
+      name: tabula-runtime
+      paths: ['crates/runtime/**']
+    - component_id: tabula_store_pg
+      name: tabula-store-pg
+      paths: ['crates/store-pg/**']

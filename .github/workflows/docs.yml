@@ -1,0 +1,55 @@
+name: docs
+
+# `README.md` is generated from `.github/templates/README.md.hbs`. On a pull request the `render`
+# job in generate.yaml renders it and generate-commit.yaml commits the result, so nothing the README
+# quotes about itself is edited by hand.
+#
+# This workflow is the other direction. On every event it renders in `check` mode, writing nothing
+# and failing if the committed README is stale. Without it, editing a README directly would appear to
+# work right up until the next pull request silently reverted it.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  check:
+    name: readme
+    # Runs on every event. On a same-repository pull request whose README is stale it fails on
+    # that commit; generate-commit.yaml then pushes the rendered file with the App token, which
+    # starts a new run where it passes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Collect the README payload
+        id: variables
+        uses: TimSchoenle/actions/actions/common/readme-variables@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-readme-variables-v2.1.9
+        with:
+          branch: ${{ github.event.repository.default_branch }}
+
+      - name: Verify README.md is current
+        uses: TimSchoenle/actions/actions/common/render-template@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-render-template-v3.0.9
+        with:
+          template: .github/templates/README.md.hbs
+          output: README.md
+          variables: ${{ steps.variables.outputs.variables }}
+          check: true

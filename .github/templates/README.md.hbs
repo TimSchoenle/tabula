@@ -1,0 +1,130 @@
+<!--
+Generated from .github/templates/README.md.hbs. Edit that file, not this one.
+
+CI renders it on every pull request and commits the result back to the branch. A push to `{{ repo.branch }}`
+whose README.md does not match its template fails the `readme` job in .github/workflows/docs.yml,
+which is a required check.
+
+The payload is collected by TimSchoenle/actions/actions/common/readme-variables, which reads
+{{ repo.manifest }} and walks docs/. The tag the install snippets pin, the MSRV and the licence all
+come from there, so the release pull request is the commit that corrects them.
+
+Nothing in this comment may contain a mustache that is not a real reference.
+-->
+
+# {{ repo.name }}
+
+{{ repo.description }}
+
+[![Release](https://img.shields.io/github/v/release/{{ repo.slug }}?sort=semver&filter=v*)]({{ repo.url }}/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/{{ repo.slug }}/ci.yml?branch={{ repo.branch }}&label=ci)]({{ repo.url }}/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/{{ repo.slug }}/graph/badge.svg)](https://codecov.io/gh/{{ repo.slug }})
+[![Licence](https://img.shields.io/github/license/{{ repo.slug }})](LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-{{ toolchain.msrv }}-blue)](Cargo.toml)
+
+## What this is
+
+A host-agnostic engine for GDPR data-subject requests: exports (Art. 15 and 20), erasures
+(Art. 17), and the record of restrictions and objections (Art. 18 and 21). It knows no host
+tables. A host describes its data as **sections**, and the engine plans, runs, retries, seals and
+sweeps the work.
+
+tabula was extracted from TankoVault's `crates/dsr`. Until the first release nothing here is
+stable, and the crates are not published: depend on a git tag.
+
+| Crate | Owns | I/O |
+|---|---|---|
+| `tabula-core` | types, the job and task state machine, the traits below, key validation | none |
+| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
+| `tabula-blob` | `BlobStore`: filesystem; with feature `s3`, any S3-compatible bucket | disk / HTTP |
+| `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
+| `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
+
+`crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
+`TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
+
+## Integrating it into a host
+
+### What a host implements
+
+| Trait | Crate | What it is for |
+|---|---|---|
+| `Section` | core | One data area. `plan` splits a subject's rows into partitions, each costed in rows. `extract` writes one partition's rows to a `RowSink`. `describe` gives purpose, legal basis, retention and recipients for the export's README. `export_policy` and `erase_policy` declare what happens to the data. |
+| `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
+| `Finisher` | runtime | `assemble` turns a job's parts into deliverables, usually through `tabula_archive::assemble`, which writes sealed volumes. `deliver` tells the subject (the "delivery" step). |
+| `Finalizer` | runtime | An erasure's last phase: the host's final writes (delete the account, write a ledger entry), in the store's transaction, together with `JobStore::complete_finalize`. |
+| `KeyProvider` | core | Wraps and unwraps the per-volume data key under the host's key-encryption keys. `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation. |
+| `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
+| `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
+
+A host uses, but does not implement, `JobStore`, `ArtifactStore` and `RestrictionStore`
+(`tabula_store_pg::PgJobStore` implements all three), and `BlobStore` (`tabula_blob`).
+
+### Restrictions
+
+`RestrictionStore` records which host-defined `Purpose`s a subject restricted or objected to.
+The engine enforces nothing itself: the host decides what each purpose stops. The record is the
+table `tabula.processing_restrictions`, so a processing site should **join it in the statement that
+selects whom to process**, not ask the store once per subject:
+
+```sql
+… AND NOT EXISTS (SELECT 1 FROM tabula.processing_restrictions r
+                  WHERE r.purpose = $1 AND r.subject_ref = <subject>::text AND r.lifted_at IS NULL)
+```
+
+The partial index `(purpose, subject_ref) WHERE lifted_at IS NULL` serves exactly that query.
+`restricted_subjects(purpose)` is for a batch job that cannot join. Writes take a `StoreTx` from
+`begin()`, so the host can commit its own record of the request in the same transaction.
+`schedule_lift` and `lift_due` exist for Art. 18(3), which requires telling the subject before a
+lift: schedule the lift, notify the subject, and run `lift_due` periodically.
+
+### Migrations
+
+`tabula_store_pg::migrate(&pool)` creates schema `tabula` and keeps its history in
+`tabula._sqlx_migrations`, apart from the host's own. Run it from the host's migration step,
+**before** any host migration that refers to `tabula` (a `GRANT USAGE ON SCHEMA tabula`, say): it
+is what creates the schema, so on a fresh database such a host migration fails if it runs first.
+A host that must not compile
+`tabula-store-pg`'s checked queries (a tool binary, say) can embed the same directory with
+`sqlx::migrate!` and the same schema and table name.
+
+### Worker profiles
+
+A `WorkerProfile` is what one process claims: task classes, concurrency, the largest partition
+cost it takes, and its lease. `RuntimeConfig` names the light and heavy extract classes and the
+cost that separates them. Typical splits:
+
+- **One process:** claims the control class (plan, assemble, verify, deliver, finalize), light and
+  heavy.
+- **Scaled:** small workers take control and light work; a few large ones take heavy partitions
+  with a high `max_task_cost`. Every class must be claimed by some process, or its tasks wait
+  forever.
+
+`PgStoreConfig::max_in_flight_per_job` stops one large job from taking every slot.
+
+### Blob backends
+
+- `FsBlobStore::new(root)` writes atomically and refuses symlinks and paths outside the root. The
+  root must belong to the engine alone. A reader that must not write (an API serving downloads)
+  uses `open_read_only`.
+- `S3BlobStore::new(&S3Settings)` (feature `s3`) uses single `PutObject` for small blobs and
+  multipart above 8 MiB, with the upload aborted on failure or cancellation. It also does ranged
+  `GetObject`, paginated listing and `DeleteObjects` batches. Give the bucket an
+  `AbortIncompleteMultipartUpload` lifecycle rule as the backstop for an abort that itself failed.
+- Both pass the conformance suite in `crates/blob/tests/conformance.rs`. Run a new backend
+  through it.
+
+## Contributing
+
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers the commit
+convention and the checks CI runs. This README is generated from
+`.github/templates/README.md.hbs`; an edit to the output is overwritten by CI.
+
+## Security
+
+Do not open a public issue for a vulnerability. [SECURITY.md](SECURITY.md) has the reporting
+instructions and the supported versions.
+
+## Licence
+
+{{#if repo.license}}`{{ repo.license }}`. {{/if}}See [LICENSE](LICENSE) for the terms.

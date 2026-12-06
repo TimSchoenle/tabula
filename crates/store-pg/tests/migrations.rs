@@ -1,0 +1,68 @@
+//! Applied migrations never change.
+//!
+//! sqlx records each migration's SHA-384 in `tabula._sqlx_migrations` and refuses to start when a
+//! file it already applied no longer matches, so editing a released migration breaks every
+//! existing deployment. Needs no database: it reads the migrations embedded at compile time.
+
+/// Version and SHA-384 of every migration. Append a line for a new migration; never edit one.
+const APPLIED: &[(i64, &str)] = &[
+    (
+        1,
+        "5f911e9173ba35ea63c4b7f887ffa028bedda2e670c76506a8126d5434094972b707dbc07de265e34a98b11fbd4a0463",
+    ),
+    (
+        2,
+        "57e725487c958f078be913399d95e218c1543359ec02b0605d3e671daafdd0c5468edda924aabbd29394303fa12bd52f",
+    ),
+    (
+        3,
+        "50ab67f6adb4a3c8304ede505f08fc46bfcf052735b55f1514d47d5449c0102bac1933fc05e0e06b82bfebf6febfde7a",
+    ),
+    (
+        4,
+        "2708b31b0a7591668d4b2a45d3fd03879a698d7a31d2dba2cfd74cb7579c3f02465302899869fc716aec89d009b5ca54",
+    ),
+    (
+        5,
+        "aa73a5195b02c97fba70fb826fe723bac853339f02693cb6df12f86062b10ae3186cceae399fbfca1bb01a2cfe4ef6b6",
+    ),
+    (
+        6,
+        "b65e7d36e18a32258cfb971cefbd6feea993b96fc45a3753fbce27bd4ef1318cffafde4d5508d2c70e7b673bd927e63c",
+    ),
+    (
+        7,
+        "f1a7d16d6dcd01e0e6c1a0ca803394f033ea90345dfbae7cd010b1467f51f88dee2d545c54ef014d2548eddbdd5f75b1",
+    ),
+    (
+        8,
+        "bb03bd98f02e1bcc8e113cb1b87f9702f96fccca089f255328fa918db580faecdb08c388404cc2f45ef4c49849825315",
+    ),
+];
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+            out
+        })
+}
+
+#[test]
+fn migrations_are_unchanged() {
+    let migrator = sqlx::migrate!("./migrations");
+    let embedded: Vec<(i64, String)> = migrator
+        .iter()
+        .map(|migration| (migration.version, hex(&migration.checksum)))
+        .collect();
+    let pinned: Vec<(i64, String)> = APPLIED
+        .iter()
+        .map(|&(version, checksum)| (version, checksum.to_owned()))
+        .collect();
+    assert_eq!(
+        embedded, pinned,
+        "a migration was edited, removed or added without pinning it in APPLIED"
+    );
+}

@@ -1,0 +1,456 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Nothing granted by default: each job requests only the scopes it needs.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  # Every `query!` compiles against the committed `.sqlx` caches; the `sqlx` job verifies them.
+  SQLX_OFFLINE: "true"
+  # Must match the `sqlx` in `Cargo.lock`: a CLI from another minor writes a cache the crates reject.
+  # renovate: datasource=crate depName=sqlx-cli
+  SQLX_CLI_VERSION: 0.9.1
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      heavy: ${{ steps.stack.outputs.heavy }}
+      rust: ${{ steps.paths.outputs.rust }}
+      deny: ${{ steps.paths.outputs.deny }}
+      sqlx: ${{ steps.paths.outputs.sqlx }}
+      fmt: ${{ steps.paths.outputs.fmt }}
+      release: ${{ steps.release.outputs.release }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # A release-please pull request only bumps the version and writes the changelog, and every
+      # suite below already ran on the commits being released, so it selects none of them; only
+      # `consumer smoke test` runs, building the crates by git URL at the new version. Decided
+      # once, here: a `release-please--` branch of this repository (a fork cannot claim the name),
+      # opened by the release App. Skipped jobs pass `ci`, so the pull request stays mergeable.
+      - name: release pull request
+        id: release
+        env:
+          # automatic-release-manager[bot], the GitHub App that opens the release-please pull
+          # requests. Its user id, not its login: an id cannot be taken over by renaming.
+          RELEASE_BOT_USER_ID: "248313786"
+          AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          release=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] \
+            && [[ "$HEAD_REF" == release-please--* ]] \
+            && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] \
+            && [ "$AUTHOR_ID" = "$RELEASE_BOT_USER_ID" ]; then
+            release=true
+            echo "::notice::release-please pull request: suites skipped"
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+      # Each output names a set of jobs; see the `if:` of each job for which. A path no pattern
+      # matches (docs, README, other workflows) runs none of them.
+      - name: changed paths
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE: ${{ steps.release.outputs.release }}
+        run: |
+          set -euo pipefail
+          areas=(rust deny sqlx fmt)
+          declare -A hit
+          if [ "$RELEASE" = "true" ]; then
+            : # every area stays false
+          elif [ "$EVENT" != "pull_request" ]; then
+            for area in "${areas[@]}"; do hit[$area]=true; done
+          else
+            changed="$(git diff --name-only HEAD^1 HEAD)"
+            while IFS= read -r path; do
+              [ -n "$path" ] || continue
+              case "$path" in
+                Cargo.toml | Cargo.lock | rust-toolchain.toml | clippy.toml | .cargo/* | .github/workflows/ci.yml)
+                  for area in "${areas[@]}"; do hit[$area]=true; done ;;
+                deny.toml)
+                  hit[deny]=true ;;
+                crates/*)
+                  hit[rust]=true; hit[fmt]=true
+                  case "$path" in
+                    crates/*/Cargo.toml) hit[deny]=true ;;
+                  esac
+                  case "$path" in
+                    crates/store-pg/*) hit[sqlx]=true ;;
+                  esac ;;
+              esac
+            done <<< "$changed"
+            printf '%s\n' "$changed" | sed 's/^/changed: /'
+          fi
+          for area in "${areas[@]}"; do
+            echo "$area=${hit[$area]:-false}" | tee -a "$GITHUB_OUTPUT"
+          done
+      - name: stack tier
+        id: stack
+        env:
+          STACKED: ${{ github.event.pull_request.stack != null }}
+          LOWEST: ${{ github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref }}
+          TOP: ${{ github.event.pull_request.stack.position == github.event.pull_request.stack.size }}
+          POSITION: ${{ github.event.pull_request.stack.position }}
+          SIZE: ${{ github.event.pull_request.stack.size }}
+        run: |
+          set -euo pipefail
+          if [ "$STACKED" != "true" ] || [ "$LOWEST" = "true" ] || [ "$TOP" = "true" ]; then
+            heavy=true
+          else
+            heavy=false
+          fi
+          echo "heavy=$heavy" >> "$GITHUB_OUTPUT"
+          if [ "$STACKED" = "true" ]; then
+            echo "::notice::stacked pull request $POSITION of $SIZE: expensive tier $heavy"
+          fi
+
+  fmt:
+    name: fmt
+    needs: changes
+    if: needs.changes.outputs.fmt == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `integration` compiles the Docker-gated suites; a test file whose `cfg` is not met is
+          # silently empty, so it is linted on its own.
+          - name: workspace
+            args: --workspace --all-targets
+          - name: all features
+            args: --workspace --all-targets --all-features
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: TimSchoenle/actions/actions/rust/clippy@ded012bb09f11e42381c9b1b7c3ff0dbc09156bf # tag=actions-rust-clippy-v2.0.1
+        with:
+          source_directory: .
+          clippy_arguments: ${{ matrix.args }}
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: TimSchoenle/actions/actions/rust/test@0103074813f9108bc51142caa830d66809db4c06 # tag=actions-rust-test-v2.0.4
+        with:
+          source_directory: .
+          test_arguments: --workspace --locked
+
+  # Postgres and RustFS (S3) through testcontainers: the store, worker and sweeper suites against a
+  # real database, and the S3 backend through the blob conformance suite.
+  integration:
+    name: integration
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - run: cargo test --workspace --locked --all-features
+
+  # Kept apart from `test` and out of `ci`'s `needs`, so a Codecov outage fails this job alone.
+  # The upload authenticates with this job's OIDC token.
+  coverage:
+    name: coverage
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # Required to checkout the code
+      id-token: write # Required to authenticate the Codecov upload with OIDC
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Run Coverage
+        uses: TimSchoenle/actions/actions/rust/coverage-codecov@0103074813f9108bc51142caa830d66809db4c06 # tag=actions-rust-coverage-codecov-v2.1.4
+        with:
+          source_directory: .
+          test_arguments: --workspace --all-features
+          flags: rust
+          name: tabula
+
+  # Each crate built on its own, with no dev-dependencies in the graph: catches a feature only
+  # unified in by a dev-dependency or a sibling crate.
+  features:
+    name: features (${{ matrix.args }})
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        args:
+          - -p tabula-core
+          - -p tabula-store-pg
+          - -p tabula-blob
+          - -p tabula-blob --features s3
+          - -p tabula-runtime
+          - -p tabula-archive
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: TimSchoenle/actions/actions/rust/cargo-check@49acdef9979f343817ec2a85ddd25e5f34befc8b # tag=actions-rust-cargo-check-v2.0.0
+        with:
+          source_directory: .
+          check_arguments: --lib ${{ matrix.args }}
+
+  doc:
+    name: doc
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - run: cargo doc --workspace --no-deps --all-features
+      - run: cargo test --doc --workspace
+
+  # Recompiles every `query!` against a migrated database and fails if a `.sqlx` cache is stale.
+  # Every other job only consumes the caches offline, so this is what keeps the SQL verified.
+  sqlx:
+    name: sqlx offline cache
+    needs: changes
+    if: needs.changes.outputs.sqlx == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # Digest-pinned: the cache is only verified against a known database. Renovate moves it.
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tabula
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      SQLX_OFFLINE: "false"
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - name: install sqlx-cli
+        run: cargo install sqlx-cli --no-default-features --features rustls,postgres --locked --version "$SQLX_CLI_VERSION"
+      # `tabula_store_pg::migrate` creates the `tabula` schema and keeps its history in
+      # `tabula._sqlx_migrations`; the CLI does neither, so the schema is created first and the
+      # migrations run with `tabula` as the search path, which puts the CLI's history table there.
+      - name: tabula-store-pg cache is up to date
+        working-directory: crates/store-pg
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/tabula
+          PGPASSWORD: postgres
+        run: |
+          set -euo pipefail
+          psql -h localhost -U postgres -d tabula -c 'CREATE SCHEMA tabula'
+          cargo sqlx migrate run --source migrations \
+            --database-url "${DATABASE_URL}?options=-c%20search_path%3Dtabula"
+          cargo sqlx prepare --check -- --all-targets --all-features
+
+  deny:
+    name: deny
+    needs: changes
+    if: needs.changes.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          command-arguments: -D unnecessary-skip
+
+  msrv:
+    name: msrv
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: msrv
+        run: echo "version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      # `rust-toolchain.toml` would otherwise win over the toolchain installed above.
+      - run: cargo check --workspace --all-targets --all-features
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+
+  consumer-smoke-test:
+    name: consumer smoke test
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - name: Build a throwaway crate depending on this checkout by git URL
+        run: |
+          set -euo pipefail
+          # A consumer sets neither: the `query!` macros must fall back to the committed caches.
+          unset SQLX_OFFLINE DATABASE_URL
+          cargo new --bin "${RUNNER_TEMP}/consumer"
+          # Outside this checkout, so it would build on the runner's default toolchain.
+          cp rust-toolchain.toml "${RUNNER_TEMP}/consumer/"
+          cd "${RUNNER_TEMP}/consumer"
+          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive; do
+            cargo add "$crate" --git "file://${GITHUB_WORKSPACE}"
+          done
+          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\n\nfn main() {}\n' > src/main.rs
+          cargo build
+
+  ci:
+    name: ci
+    if: always()
+    needs:
+      [
+        changes,
+        fmt,
+        clippy,
+        test,
+        integration,
+        features,
+        doc,
+        sqlx,
+        deny,
+        msrv,
+        consumer-smoke-test,
+      ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail if any job failed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo "all gates green"
