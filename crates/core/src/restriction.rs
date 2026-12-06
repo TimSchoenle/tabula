@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::id::SubjectRef;
+use crate::id::{SubjectRef, TenantId};
 use crate::store::{StoreError, StoreTx};
 
 /// Longest accepted purpose, in bytes.
@@ -251,10 +251,14 @@ pub trait RestrictionStore: Send + Sync {
     /// Every restriction `subject` has had, in force and lifted, newest first.
     async fn history_for(&self, subject: &SubjectRef) -> Result<Vec<Restriction>, StoreError>;
 
-    /// Every subject with a restriction in force for `purpose`, for a batch job to exclude in
-    /// one step. Processing sites that read their own tables should join the store's table
-    /// instead, so the exclusion and the read are one statement.
-    async fn restricted_subjects(&self, purpose: &Purpose) -> Result<Vec<SubjectRef>, StoreError>;
+    /// Every subject of `tenant` with a restriction in force for `purpose`, for a batch job to
+    /// exclude in one step. Processing sites that read their own tables should join the store's
+    /// table instead, so the exclusion and the read are one statement.
+    async fn restricted_subjects(
+        &self,
+        tenant: &TenantId,
+        purpose: &Purpose,
+    ) -> Result<Vec<SubjectRef>, StoreError>;
 }
 
 #[cfg(test)]

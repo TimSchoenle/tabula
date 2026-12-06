@@ -105,8 +105,8 @@ impl Rig {
         let job = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO tabula.jobs (id, kind, external_ref, status, as_of, singleton_class,
-                                   max_attempts, finished_at)
-             VALUES ($1, 'export', 'r', 'succeeded', now(), 'control', 3, now())",
+                                   max_attempts, finished_at, tenant_id)
+             VALUES ($1, 'export', 'r', 'succeeded', now(), 'control', 3, now(), 'default')",
         )
         .bind(job)
         .execute(&pool)
@@ -151,8 +151,9 @@ impl Rig {
         sqlx::query(
             "INSERT INTO tabula.artifacts (id, job_id, volume, blob_key, wrapped_key, key_id, sha256,
                                         bytes, created_at, expires_at, max_downloads, downloads,
-                                        last_download_at)
-             VALUES ($1, $2, $3, $4, '\\x01', 'k', repeat('a', 64), 1, now(), $5, 2, $6, $7)",
+                                        last_download_at, tenant_id)
+             VALUES ($1, $2, $3, $4, '\\x01', 'k', repeat('a', 64), 1, now(), $5, 2, $6, $7,
+                     'default')",
         )
         .bind(Uuid::now_v7())
         .bind(self.job)

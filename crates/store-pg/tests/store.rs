@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
     JobKind, JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError,
-    SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, WrappedKey,
+    SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId, WorkerProfile, WrappedKey,
 };
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
@@ -1788,4 +1788,62 @@ async fn the_plans_part_key_reaches_every_later_task() {
         matches!(refused, Err(StoreError::Corrupt(_))),
         "only the plan records a part key: {refused:?}"
     );
+}
+
+#[tokio::test]
+async fn the_same_subject_id_in_two_tenants_is_two_subjects() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    let acme = TenantId::new("acme").expect("tenant");
+    let in_acme = SubjectRef::in_tenant(acme, "subject-1").expect("subject");
+    let mut acme_job = new_job(JobKind::Export, 3);
+    acme_job.subject = Some(in_acme.clone());
+    let acme_id = acme_job.id;
+    let default_job = new_job(JobKind::Export, 3);
+    let default_id = default_job.id;
+    for job in [acme_job, default_job] {
+        assert_eq!(
+            store.create_job_unless_active(job, t0()).await,
+            Ok(CreateOutcome::Created),
+            "an active job in another tenant does not block"
+        );
+    }
+    assert_eq!(
+        store.active_job(JobKind::Export, &in_acme).await,
+        Ok(Some(acme_id))
+    );
+    let default_subject = SubjectRef::new("subject-1").expect("subject");
+    assert_eq!(
+        store.active_job(JobKind::Export, &default_subject).await,
+        Ok(Some(default_id))
+    );
+
+    // Every child row carries its job's tenant, and cannot carry another.
+    let tenants: Vec<String> = sqlx::query_scalar!(
+        "SELECT tenant_id FROM tabula.tasks WHERE job_id = $1",
+        acme_id.as_uuid()
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(tenants, vec!["acme".to_owned()]);
+    let moved = sqlx::query!(
+        "UPDATE tabula.tasks SET tenant_id = 'default' WHERE job_id = $1",
+        acme_id.as_uuid()
+    )
+    .execute(&pool)
+    .await;
+    assert!(moved.is_err(), "a task cannot leave its job's tenant");
+
+    // A claim reports the subject with its tenant.
+    let mut subjects = Vec::new();
+    for _ in 0..2 {
+        let plan = store
+            .claim(&worker("planner"), &control(), t0())
+            .await
+            .expect("claim")
+            .expect("plan");
+        subjects.push(plan.subject.expect("subject"));
+    }
+    assert!(subjects.contains(&in_acme) && subjects.contains(&default_subject));
 }

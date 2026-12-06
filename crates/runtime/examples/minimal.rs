@@ -73,7 +73,7 @@ impl Section for Notes {
         let count = self
             .rows
             .iter()
-            .filter(|(owner, _)| *owner == subject.as_str())
+            .filter(|(owner, _)| *owner == subject.id())
             .count();
         Ok(vec![Partition {
             bounds: serde_json::json!({}),
@@ -89,7 +89,7 @@ impl Section for Notes {
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
         for (owner, note) in &self.rows {
-            if *owner == subject.as_str() {
+            if *owner == subject.id() {
                 sink.push(serde_json::json!({ "note": note })).await?;
             }
         }

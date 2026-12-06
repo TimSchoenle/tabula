@@ -8,7 +8,7 @@ use sqlx::{Postgres, Transaction};
 use tabula_core::{
     ArtifactId, ArtifactStore, DownloadGrant, JobId, JobKind, JobStatus, JobStore as _,
     MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, SubjectRef,
-    TicketDigest, TicketStore, WrappedKey,
+    TenantId, TicketDigest, TicketStore, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -70,8 +70,9 @@ pub(crate) async fn insert_artifacts(
         sqlx::query!(
             "INSERT INTO tabula.artifacts
                  (id, job_id, volume, blob_key, wrapped_key, key_id, sha256, bytes, created_at,
-                  expires_at, max_downloads)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                  expires_at, max_downloads, tenant_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2))",
             artifact.id.as_uuid(),
             job,
             i32::try_from(artifact.volume).map_err(corrupt)?,
@@ -139,8 +140,9 @@ impl PgJobStore {
         subject: &SubjectRef,
     ) -> Result<(), sqlx::Error> {
         sqlx::query!(
-            "DELETE FROM tabula.download_tickets WHERE subject_ref = $1",
-            subject.as_str(),
+            "DELETE FROM tabula.download_tickets WHERE tenant_id = $2 AND subject_ref = $1",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .execute(exec)
         .await?;
@@ -273,8 +275,10 @@ impl PgJobStore {
         now: OffsetDateTime,
     ) -> Result<u64, StoreError> {
         let jobs = sqlx::query_scalar!(
-            "SELECT id FROM tabula.jobs WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
-            subject.as_str(),
+            "SELECT id FROM tabula.jobs
+             WHERE kind = 'export' AND tenant_id = $2 AND subject_ref = $1 ORDER BY id",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -306,7 +310,7 @@ impl PgJobStore {
     ) -> Result<ResumeReport, StoreError> {
         // Newest first: of a subject's jobs only the newest is resumed.
         let waiting = sqlx::query!(
-            "SELECT id, subject_ref FROM tabula.jobs
+            "SELECT id, tenant_id, subject_ref FROM tabula.jobs
              WHERE kind = 'export' AND status = 'failed' AND error = $1
              ORDER BY created_at DESC, id DESC",
             error,
@@ -319,7 +323,7 @@ impl PgJobStore {
             let mut tx = self.pool.begin().await.map_err(backend)?;
             let subject = job.subject_ref.unwrap_or_default();
             // The lock a new export is created under, so the two cannot both become active.
-            crate::lock_active(&mut tx, JobKind::Export, &subject).await?;
+            crate::lock_active(&mut tx, JobKind::Export, &job.tenant_id, &subject).await?;
             let resumed = sqlx::query_scalar!(
                 "WITH job AS (
                      SELECT j.id FROM tabula.jobs j
@@ -327,11 +331,12 @@ impl PgJobStore {
                        AND j.blob_sweeps = 0 AND NOT j.blob_sweep_begun
                        AND NOT EXISTS (
                            SELECT 1 FROM tabula.jobs other
-                           WHERE other.kind = 'export' AND other.subject_ref = $3
-                             AND other.status IN ('queued', 'running'))
+                           WHERE other.kind = 'export' AND other.tenant_id = j.tenant_id
+                             AND other.subject_ref = $3 AND other.status IN ('queued', 'running'))
                        AND NOT EXISTS (
                            SELECT 1 FROM tabula.jobs newer
-                           WHERE newer.kind = 'export' AND newer.subject_ref = $3
+                           WHERE newer.kind = 'export' AND newer.tenant_id = j.tenant_id
+                             AND newer.subject_ref = $3
                              AND (newer.created_at, newer.id) > (j.created_at, j.id))
                      FOR UPDATE
                  ), task AS (
@@ -429,12 +434,13 @@ impl TicketStore for PgJobStore {
                       (a.purged_at IS NULL AND a.expires_at > $4 AND a.downloads < a.max_downloads)
                           AS "available!"
                FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
-               WHERE a.job_id = $1 AND a.volume = $2 AND j.subject_ref = $3
+               WHERE a.job_id = $1 AND a.volume = $2 AND j.tenant_id = $5 AND j.subject_ref = $3
                FOR SHARE OF a"#,
             job.as_uuid(),
             volume,
-            subject.as_str(),
+            subject.id(),
             now,
+            subject.tenant().as_str(),
         )
         .fetch_optional(&mut *tx)
         .await
@@ -456,12 +462,14 @@ impl TicketStore for PgJobStore {
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "INSERT INTO tabula.download_tickets (digest, artifact_id, subject_ref, expires_at)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO tabula.download_tickets
+                 (digest, artifact_id, subject_ref, expires_at, tenant_id)
+             VALUES ($1, $2, $3, $4, $5)",
             digest.as_str(),
             artifact.id,
-            subject.as_str(),
+            subject.id(),
             expires(now, ttl)?,
+            subject.tenant().as_str(),
         )
         .execute(&mut *tx)
         .await
@@ -480,7 +488,7 @@ impl TicketStore for PgJobStore {
         // gets the row back.
         let ticket = sqlx::query!(
             "DELETE FROM tabula.download_tickets WHERE digest = $1
-             RETURNING artifact_id, subject_ref, expires_at",
+             RETURNING artifact_id, tenant_id, subject_ref, expires_at",
             digest.as_str(),
         )
         .fetch_optional(&mut *tx)
@@ -497,7 +505,8 @@ impl TicketStore for PgJobStore {
                        last_download_at = GREATEST(a.last_download_at, $2),
                        first_download_at = COALESCE(a.first_download_at, $2)
                    FROM tabula.jobs j
-                   WHERE a.id = $1 AND j.id = a.job_id AND j.subject_ref = $3
+                   WHERE a.id = $1 AND j.id = a.job_id AND j.tenant_id = $4
+                     AND j.subject_ref = $3
                      AND a.purged_at IS NULL AND a.expires_at > $2
                      AND a.downloads < a.max_downloads
                    RETURNING a.id, a.job_id, a.volume, a.blob_key,
@@ -505,6 +514,7 @@ impl TicketStore for PgJobStore {
                 ticket.artifact_id,
                 now,
                 ticket.subject_ref,
+                ticket.tenant_id,
             )
             .fetch_optional(&mut *tx)
             .await
@@ -519,7 +529,11 @@ impl TicketStore for PgJobStore {
                     artifact: ArtifactId::from_uuid(row.id),
                     job: JobId::from_uuid(row.job_id),
                     volume: u32::try_from(row.volume).map_err(corrupt)?,
-                    subject: SubjectRef::new(ticket.subject_ref).map_err(corrupt)?,
+                    subject: SubjectRef::in_tenant(
+                        TenantId::new(ticket.tenant_id.clone()).map_err(corrupt)?,
+                        ticket.subject_ref.clone(),
+                    )
+                    .map_err(corrupt)?,
                     blob_key: row.blob_key,
                     wrapped_key: WrappedKey {
                         key_id: row.key_id,
