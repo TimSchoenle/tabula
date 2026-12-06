@@ -1,3 +1,16 @@
+<!--
+Generated from .github/templates/README.md.hbs. Edit that file, not this one.
+
+CI renders it on every pull request and commits the result back to the branch. A push to `main`
+whose README.md does not match its template fails the `readme` job in .github/workflows/docs.yml,
+which is a required check.
+
+The payload is collected by TimSchoenle/actions/actions/common/readme-variables, which reads
+Cargo.toml and walks docs/. The tag the install snippets pin, the MSRV and the licence all
+come from there, so the release pull request is the commit that corrects them.
+
+Nothing in this comment may contain a mustache that is not a real reference.
+-->
 
 # tabula
 
