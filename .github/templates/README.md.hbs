@@ -39,7 +39,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-blob` | `BlobStore`: filesystem; with feature `s3`, any S3-compatible bucket | disk / HTTP |
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
-| `tabula-testkit` | test helpers for hosts: the section conformance kit | via the traits |
+| `tabula-testkit` | test helpers for hosts: in-memory stores and the section conformance kit | memory |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -71,6 +71,13 @@ twice and expects the same partitions, then extracts every one. `check_erasure` 
 answer `true`, and, for a section whose rows are deleted, expects an export afterwards to find
 none. Both report an error message that contains the subject's id, so give the test subject an
 id that cannot occur by chance.
+
+`tabula_testkit::memory` runs the worker without Postgres or a bucket: `MemoryStore` implements
+`JobStore`, `ArtifactStore` and `TicketStore` with the Postgres store's semantics, and
+`MemoryBlobStore` implements `BlobStore`. Workers that share a queue share one
+`Arc<MemoryStore>`. In a finalizer, `MemoryTx::on_commit` stands in for the host's own writes,
+which run only if the transaction commits. Restrictions and the Postgres-only operator methods
+(listing, retry, purge on request) have no in-memory version yet.
 
 ### Download tickets
 

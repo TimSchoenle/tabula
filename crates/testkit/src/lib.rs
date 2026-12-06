@@ -3,5 +3,9 @@
 //! [`conformance`] checks that a host's [`tabula_core::Section`] and
 //! [`tabula_core::SectionEraser`] keep the contract the engine relies on: deterministic plans,
 //! complete and idempotent erasure, and no subject data in error messages.
+//!
+//! [`memory`] holds in-memory stores with the semantics of `tabula-store-pg` and `tabula-blob`,
+//! so a host can run the worker in its tests without Postgres or a bucket.
 
 pub mod conformance;
+pub mod memory;
