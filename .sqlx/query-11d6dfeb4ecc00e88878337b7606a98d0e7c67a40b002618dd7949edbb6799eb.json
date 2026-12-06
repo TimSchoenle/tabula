@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET in_flight = in_flight - 1 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "11d6dfeb4ecc00e88878337b7606a98d0e7c67a40b002618dd7949edbb6799eb"
+}

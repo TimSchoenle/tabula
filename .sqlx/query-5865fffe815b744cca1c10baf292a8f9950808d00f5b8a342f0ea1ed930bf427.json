@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks\n             SET status = 'done', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,\n                 updated_at = $2\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5865fffe815b744cca1c10baf292a8f9950808d00f5b8a342f0ea1ed930bf427"
+}

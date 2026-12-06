@@ -90,6 +90,19 @@ cost that separates them. Typical splits:
 - Both pass the conformance suite in `crates/blob/tests/conformance.rs`. Run a new backend
   through it.
 
+## Developing
+
+The checked queries in `tabula-store-pg` and its tests compile against `.sqlx/`, so a build
+needs no database. After changing a query or a migration, apply the migrations to a scratch
+database and regenerate:
+
+```sh
+DATABASE_URL=postgres://… cargo sqlx prepare --workspace -- --all-targets --all-features
+```
+
+`SQLX_OFFLINE=true cargo check --workspace --all-targets --all-features` then proves the data is
+complete.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,162 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at\n             FROM tabula.jobs\n             WHERE subject_ref = $1 AND kind = $2\n             ORDER BY created_at DESC, id DESC\n             LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "tasks_total",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tasks_total"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "tasks_done",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tasks_done"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "subject_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "external_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "external_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "as_of",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "as_of"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "delivered_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "delivered_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "6d15b30b5dc4e4d9f94e8457aa4eca1cbcba1941b53e488d3667500f7ea56773"
+}

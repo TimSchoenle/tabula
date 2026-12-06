@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT t.section, t.seq, p.blob_key, p.sha256, p.rows, p.bytes\n             FROM tabula.parts p JOIN tabula.tasks t ON t.id = p.task_id\n             WHERE p.job_id = $1\n             ORDER BY t.section, t.seq",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "section",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.tasks",
+            "name": "section"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.tasks",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "blob_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.parts",
+            "name": "blob_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.parts",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "rows",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.parts",
+            "name": "rows"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.parts",
+            "name": "bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e529bba22c2b90ad7860ab536a74a4cdd43249ca12b8f49461f9f7d42a869771"
+}

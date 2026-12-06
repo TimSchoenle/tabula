@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, lease_expires_at AS \"expires!\" FROM tabula.tasks\n                 WHERE status = 'leased' AND lease_expires_at < $1\n                   AND ($2::timestamptz IS NULL OR lease_expires_at >= $2)\n                 ORDER BY lease_expires_at, id\n                 LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "expires!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.tasks",
+            "name": "lease_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "58d973935897120e2e6fdbc280a29bede62e3490ab4aca445a337f5ea862a558"
+}

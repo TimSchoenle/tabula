@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT subject_ref FROM tabula.processing_restrictions WHERE purpose = $1 AND lifted_at IS NULL ORDER BY subject_ref",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "subject_ref"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "63ce62d09f8f691403db71ff67322f0d477b60d2df556768724ff19e43c4063b"
+}

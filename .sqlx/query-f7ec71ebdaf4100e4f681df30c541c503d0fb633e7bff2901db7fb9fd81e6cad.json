@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks SET status = 'cancelled', updated_at = $1\n             WHERE id IN (\n                 SELECT t.id FROM tabula.tasks t JOIN tabula.jobs j ON j.id = t.job_id\n                 WHERE t.status = 'queued' AND j.status NOT IN ('queued', 'running')\n                   AND NOT (j.status = 'succeeded' AND t.phase = 'deliver' AND NOT j.delivery_withdrawn)\n                 FOR UPDATE OF t SKIP LOCKED\n                 FOR SHARE OF j SKIP LOCKED\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f7ec71ebdaf4100e4f681df30c541c503d0fb633e7bff2901db7fb9fd81e6cad"
+}

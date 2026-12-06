@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tabula.download_tickets WHERE digest IN (\n                 SELECT digest FROM tabula.download_tickets WHERE expires_at <= $1\n                 FOR UPDATE SKIP LOCKED\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f7c85b666a9a73cd8a96e7239e32dbb13ee86020a8df28c2574500b96078752a"
+}

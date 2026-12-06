@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind, singleton_class, blob_sweep_begun, blob_sweep_until FROM tabula.jobs\n             WHERE id = $1 AND status = 'failed' FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "singleton_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "singleton_class"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "blob_sweep_begun",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "blob_sweep_begun"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "blob_sweep_until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "blob_sweep_until"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "cb98ce44b8a40301432993414277460ca0b8d72b94e6e66ad4bfc901f51d5957"
+}

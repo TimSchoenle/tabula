@@ -1,0 +1,114 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.artifacts a\n                   SET downloads = a.downloads + 1,\n                       -- Never backwards: concurrent redemptions commit in any order.\n                       last_download_at = GREATEST(a.last_download_at, $2),\n                       first_download_at = COALESCE(a.first_download_at, $2)\n                   FROM tabula.jobs j\n                   WHERE a.id = $1 AND j.id = a.job_id AND j.subject_ref = $3\n                     AND a.purged_at IS NULL AND a.expires_at > $2\n                     AND a.downloads < a.max_downloads\n                   RETURNING a.id, a.job_id, a.volume, a.blob_key,\n                             a.wrapped_key AS \"wrapped_key!\", a.key_id, a.sha256, a.bytes",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "volume",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "volume"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "blob_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "blob_key"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "wrapped_key!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "wrapped_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a19dd88555dc5c66dfab739b23abb30f5f4dbe11abfd993c5c46e457b5a05ddc"
+}

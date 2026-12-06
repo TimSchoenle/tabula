@@ -1,0 +1,124 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref FROM tabula.processing_restrictions WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "subject_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "purpose",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "purpose"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "basis",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "basis"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "since"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lifted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "lifted_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "lift_due_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "lift_due_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "lift_note",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "lift_note"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "external_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "external_ref"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "162755e868722f960e86b9caba264a922400ec1ebcaab593bb556ce2a4bac0da"
+}

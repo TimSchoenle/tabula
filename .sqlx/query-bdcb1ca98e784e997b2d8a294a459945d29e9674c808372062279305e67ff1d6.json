@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET delivery_withdrawn = true, updated_at = $2\n             WHERE id = $1 AND kind = 'export' AND NOT delivery_withdrawn",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bdcb1ca98e784e997b2d8a294a459945d29e9674c808372062279305e67ff1d6"
+}

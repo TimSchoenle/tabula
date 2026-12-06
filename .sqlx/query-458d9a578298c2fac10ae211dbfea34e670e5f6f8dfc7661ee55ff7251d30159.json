@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs\n             SET status = 'queued', error = NULL, finished_at = NULL, blob_sweeps = 0,\n                 blob_sweep_retry_at = NULL, updated_at = $2\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "458d9a578298c2fac10ae211dbfea34e670e5f6f8dfc7661ee55ff7251d30159"
+}

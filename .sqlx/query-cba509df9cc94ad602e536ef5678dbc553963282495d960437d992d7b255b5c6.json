@@ -1,0 +1,73 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.in_flight, j.tasks_total, j.tasks_done,\n                  (SELECT count(*) FROM tabula.tasks t WHERE t.job_id = j.id AND t.status = 'leased') AS \"leased!\",\n                  (SELECT count(*) FROM tabula.tasks t WHERE t.job_id = j.id) AS \"total!\",\n                  (SELECT count(*) FROM tabula.tasks t WHERE t.job_id = j.id AND t.status = 'done') AS \"done!\"\n           FROM tabula.jobs j WHERE j.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "in_flight",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "in_flight"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tasks_total",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tasks_total"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "tasks_done",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tasks_done"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "leased!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "total!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "done!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "cba509df9cc94ad602e536ef5678dbc553963282495d960437d992d7b255b5c6"
+}

@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.processing_restrictions (id, subject_ref, purpose, basis, since, external_ref) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (purpose, subject_ref) WHERE lifted_at IS NULL DO UPDATE SET basis = CASE WHEN EXCLUDED.basis = 'objection' THEN 'objection' ELSE tabula.processing_restrictions.basis END, lift_due_at = CASE WHEN EXCLUDED.basis = 'objection' AND tabula.processing_restrictions.basis <> 'objection' THEN NULL ELSE tabula.processing_restrictions.lift_due_at END, lift_note = CASE WHEN EXCLUDED.basis = 'objection' AND tabula.processing_restrictions.basis <> 'objection' THEN NULL ELSE tabula.processing_restrictions.lift_note END RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3dafe63244ca9aa7fbe6042ffe8493e780f41a5c9a5e26f9667df0142f91be1d"
+}

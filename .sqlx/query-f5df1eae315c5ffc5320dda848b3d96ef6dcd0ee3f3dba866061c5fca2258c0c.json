@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks SET held = false, available_at = $2, updated_at = $2\n         WHERE job_id = $1 AND held AND status = 'queued' AND level = (\n             SELECT min(level) FROM tabula.tasks\n             WHERE job_id = $1 AND held AND status = 'queued'\n         )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f5df1eae315c5ffc5320dda848b3d96ef6dcd0ee3f3dba866061c5fca2258c0c"
+}
