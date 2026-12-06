@@ -67,7 +67,13 @@ fn hasher(key: u8) -> TicketHasher {
 
 fn ticket(text: &str) {
     let parsed = Ticket::parse(text);
-    assert_eq!(parsed.is_ok(), ticket_ok(text), "Ticket::parse({text:?})");
+    // The message leaves the text out: a generated ticket is a live credential,
+    // and a fuzz input is already saved by the fuzzer.
+    assert_eq!(
+        parsed.is_ok(),
+        ticket_ok(text),
+        "Ticket::parse disagrees with the ticket grammar"
+    );
     let Ok(parsed) = parsed else {
         return;
     };
