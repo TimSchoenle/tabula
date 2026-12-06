@@ -26,6 +26,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
 futures = { workspace = true }
+secrecy = { workspace = true }
 # Postgres for the `integration` tests. `reusable-containers` keeps one container across test
 # binaries.
 testcontainers-modules = { workspace = true, features = ["postgres"] }

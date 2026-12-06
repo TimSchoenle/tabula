@@ -12,6 +12,15 @@ use crate::keys::WrappedKey;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
 use crate::profile::WorkerProfile;
 
+/// Outcome of [`JobStore::create_job_unless_active`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// The job was created.
+    Created,
+    /// A queued or running job of the same kind for the same subject exists; nothing was written.
+    Active(JobId),
+}
+
 /// Failure of a store operation.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
@@ -250,6 +259,25 @@ pub trait StoreTx: Send {
 pub trait JobStore: Send + Sync {
     /// Creates a job and enqueues its `Plan` task.
     async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError>;
+
+    /// Creates `job` unless its subject already has a queued or running job of the same kind,
+    /// which is then returned and nothing is written. Concurrent calls for one subject and kind
+    /// create at most one job.
+    ///
+    /// # Errors
+    /// Also [`StoreError::Corrupt`] when `job` has no subject.
+    async fn create_job_unless_active(
+        &self,
+        job: NewJob,
+        now: OffsetDateTime,
+    ) -> Result<CreateOutcome, StoreError>;
+
+    /// The newest queued or running job of `kind` for `subject`.
+    async fn active_job(
+        &self,
+        kind: JobKind,
+        subject: &SubjectRef,
+    ) -> Result<Option<JobId>, StoreError>;
 
     /// Claims one task that `profile` can run, or returns `None` when none is available.
     /// A task whose lease expired is claimable once [`JobStore::reap`] has requeued it; that

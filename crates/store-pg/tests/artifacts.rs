@@ -7,13 +7,15 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+use secrecy::SecretBox;
 use sqlx::PgPool;
 use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
-    JobStatus, JobStore, NewArtifact, NewJob, PurgeReason, ReapReport, Settle, StoreError,
-    SubjectRef, TaskClass, TaskPhase, WorkerId, WorkerProfile, WrappedKey,
+    JobStatus, JobStore, MintOutcome, Minted, NewArtifact, NewJob, PurgeReason, ReapReport, Settle,
+    StoreError, SubjectRef, TaskClass, TaskPhase, Ticket, TicketDigest, TicketHasher, TicketScheme,
+    TicketStore, VolumeRef, WorkerId, WorkerProfile, WrappedKey,
 };
-use tabula_store_pg::{MintOutcome, PgJobStore, PgStoreConfig, ResumeReport};
+use tabula_store_pg::{PgJobStore, PgStoreConfig, ResumeReport};
 use time::OffsetDateTime;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -118,9 +120,17 @@ async fn status(store: &PgJobStore, job: JobId) -> JobStatus {
     store.job(job).await.expect("read").expect("job").status
 }
 
-async fn mint(store: &PgJobStore, job: JobId, volume: u32, digest: &str) -> MintOutcome {
+/// A distinct, well-formed digest per label (labels up to 15 bytes).
+fn digest_of(label: &str) -> TicketDigest {
+    let n = label
+        .bytes()
+        .fold(0u128, |acc, b| acc * 257 + u128::from(b) + 1);
+    TicketDigest::new(format!("{n:064x}")).expect("digest")
+}
+
+async fn mint(store: &PgJobStore, job: JobId, volume: u32, label: &str) -> MintOutcome {
     store
-        .mint_ticket(job, volume, &subject("a"), digest, TTL, t0())
+        .mint_ticket(job, volume, &subject("a"), &digest_of(label), TTL, t0())
         .await
         .expect("mint")
 }
@@ -130,7 +140,10 @@ async fn download(store: &PgJobStore, job: JobId, times: usize) {
     for i in 0..times {
         let digest = format!("download-{i}");
         assert_eq!(mint(store, job, 1, &digest).await, MintOutcome::Minted);
-        let grant = store.redeem_ticket(&digest, t0()).await.expect("redeem");
+        let grant = store
+            .redeem_ticket(&digest_of(&digest), t0())
+            .await
+            .expect("redeem");
         assert!(grant.is_some());
     }
 }
@@ -348,7 +361,7 @@ async fn a_ticket_is_redeemed_once() {
     let mut calls = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let store = Arc::clone(&store);
-        calls.spawn(async move { store.redeem_ticket("d", t0()).await });
+        calls.spawn(async move { store.redeem_ticket(&digest_of("d"), t0()).await });
     }
     let mut grants = Vec::new();
     while let Some(call) = calls.join_next().await {
@@ -368,8 +381,8 @@ async fn an_expired_ticket_is_spent_without_a_download() {
     let (_, store) = setup().await;
     let job = exported(&store).await;
     mint(&store, job, 1, "d").await;
-    assert_eq!(store.redeem_ticket("d", at(60)).await, Ok(None));
-    assert_eq!(store.redeem_ticket("d", t0()).await, Ok(None));
+    assert_eq!(store.redeem_ticket(&digest_of("d"), at(60)).await, Ok(None));
+    assert_eq!(store.redeem_ticket(&digest_of("d"), t0()).await, Ok(None));
     let volumes = store.artifacts(&[job]).await.expect("artifacts");
     assert_eq!(volumes[&job][0].downloads_left, 2);
 }
@@ -380,7 +393,7 @@ async fn a_ticket_for_another_subjects_job_looks_like_a_missing_job() {
     let (_, store) = setup().await;
     let job = exported(&store).await;
     let foreign = store
-        .mint_ticket(job, 1, &subject("b"), "d", TTL, t0())
+        .mint_ticket(job, 1, &subject("b"), &digest_of("d"), TTL, t0())
         .await;
     assert_eq!(foreign, Ok(MintOutcome::NotFound));
     assert_eq!(
@@ -403,7 +416,7 @@ async fn a_purge_shreds_the_key_and_voids_tickets() {
     mint(&store, job, 1, "d").await;
     let purged = store.cancel_or_purge(job, PENDING, t0()).await;
     assert_eq!(purged, Ok((JobStatus::Succeeded, 2)));
-    assert_eq!(store.redeem_ticket("d", t0()).await, Ok(None));
+    assert_eq!(store.redeem_ticket(&digest_of("d"), t0()).await, Ok(None));
     assert_eq!(mint(&store, job, 1, "e").await, MintOutcome::Unavailable);
     let keys: i64 =
         sqlx::query_scalar("SELECT count(*) FROM tabula.artifacts WHERE wrapped_key IS NOT NULL")
@@ -428,7 +441,7 @@ async fn an_expired_or_exhausted_artifact_mints_no_ticket() {
     assert_eq!(mint(&store, job, 1, "d").await, MintOutcome::Unavailable);
     assert_eq!(mint(&store, job, 2, "d").await, MintOutcome::Minted);
     let late = store
-        .mint_ticket(job, 2, &subject("a"), "e", TTL, at(3600))
+        .mint_ticket(job, 2, &subject("a"), &digest_of("e"), TTL, at(3600))
         .await;
     assert_eq!(late, Ok(MintOutcome::Unavailable));
 }
@@ -809,11 +822,14 @@ async fn the_last_download_time_never_moves_back() {
     for (digest, when) in [("late", at(20)), ("early", at(10))] {
         assert_eq!(
             store
-                .mint_ticket(job, 1, &subject("a"), digest, TTL, t0())
+                .mint_ticket(job, 1, &subject("a"), &digest_of(digest), TTL, t0())
                 .await,
             Ok(MintOutcome::Minted)
         );
-        let grant = store.redeem_ticket(digest, when).await.expect("redeem");
+        let grant = store
+            .redeem_ticket(&digest_of(digest), when)
+            .await
+            .expect("redeem");
         assert!(grant.is_some());
     }
     let last: Option<OffsetDateTime> =
@@ -822,4 +838,66 @@ async fn the_last_download_time_never_moves_back() {
             .await
             .expect("last");
     assert_eq!(last, Some(at(20)));
+}
+
+fn hmac(byte: u8) -> TicketScheme {
+    TicketScheme::hmac(SecretBox::new(vec![byte; 32].into_boxed_slice())).expect("key")
+}
+
+async fn mint_with(hasher: &TicketHasher, store: &PgJobStore, job: JobId) -> Ticket {
+    let volume = VolumeRef {
+        job,
+        volume: 1,
+        subject: &subject("a"),
+    };
+    match hasher.mint(store, volume, TTL, t0()).await.expect("mint") {
+        Minted::Ticket(ticket) => ticket,
+        other => panic!("not minted: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_minted_before_a_scheme_switch_still_redeems_once() {
+    let (_, store) = setup().await;
+    let job = exported(&store).await;
+    let before = TicketHasher::default();
+    let old = mint_with(&before, &store, job).await;
+
+    let after = TicketHasher::new(hmac(1), Some(TicketScheme::Sha256));
+    let new = mint_with(&after, &store, job).await;
+    assert!(
+        before
+            .redeem(store.as_ref(), &new, t0())
+            .await
+            .expect("redeem")
+            .is_none(),
+        "the old scheme does not know the new ticket"
+    );
+    let grant = after
+        .redeem(store.as_ref(), &old, t0())
+        .await
+        .expect("redeem");
+    assert_eq!(grant.map(|g| g.job), Some(job));
+    assert_eq!(after.redeem(store.as_ref(), &old, t0()).await, Ok(None));
+
+    let rotated = TicketHasher::new(hmac(2), Some(hmac(1)));
+    let grant = rotated
+        .redeem(store.as_ref(), &new, t0())
+        .await
+        .expect("redeem");
+    assert_eq!(grant.map(|g| g.volume), Some(1));
+}
+
+#[tokio::test]
+async fn a_minted_ticket_is_not_its_digest() {
+    let (pool, store) = setup().await;
+    let job = exported(&store).await;
+    let hasher = TicketHasher::default();
+    let ticket = mint_with(&hasher, &store, job).await;
+    let stored: Vec<String> = sqlx::query_scalar!("SELECT digest FROM tabula.download_tickets")
+        .fetch_all(&pool)
+        .await
+        .expect("read");
+    assert_eq!(stored, vec![hasher.digest(&ticket).as_str().to_owned()]);
+    assert_ne!(stored[0], ticket.expose());
 }

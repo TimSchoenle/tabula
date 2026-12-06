@@ -6,8 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
-    ArtifactId, ArtifactStore, JobId, JobKind, JobStatus, JobStore as _, NewArtifact, OrphanLock,
-    PurgeClaim, PurgeReason, StoreError, SubjectRef, WrappedKey,
+    ArtifactId, ArtifactStore, DownloadGrant, JobId, JobKind, JobStatus, JobStore as _,
+    MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, SubjectRef,
+    TicketDigest, TicketStore, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -35,38 +36,6 @@ pub struct ArtifactSummary {
     pub first_download_at: Option<OffsetDateTime>,
     /// When it was purged.
     pub purged_at: Option<OffsetDateTime>,
-}
-
-/// Outcome of [`PgJobStore::mint_ticket`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MintOutcome {
-    /// The ticket is stored.
-    Minted,
-    /// The subject has no such job or volume.
-    NotFound,
-    /// The volume is purged, expired or out of downloads.
-    Unavailable,
-}
-
-/// A redeemed ticket: the right to one download of one volume.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadGrant {
-    /// The artifact.
-    pub artifact: ArtifactId,
-    /// The job it belongs to.
-    pub job: JobId,
-    /// Its volume number.
-    pub volume: u32,
-    /// The subject the ticket was minted for.
-    pub subject: SubjectRef,
-    /// Where the sealed volume is stored.
-    pub blob_key: String,
-    /// The key that opens it, wrapped.
-    pub wrapped_key: WrappedKey,
-    /// Lowercase hex sha256 of the plaintext archive.
-    pub sha256: String,
-    /// Size of the plaintext archive in bytes.
-    pub bytes: u64,
 }
 
 /// What [`PgJobStore::resume_failed_assembly`] changed.
@@ -160,149 +129,7 @@ impl PgJobStore {
         Ok(by_job)
     }
 
-    /// Stores a ticket for one volume of one of `subject`'s jobs, by its digest. The ticket
-    /// itself never reaches the store.
-    ///
-    /// # Errors
-    /// [`StoreError::Backend`], or [`StoreError::Corrupt`] when `ttl` is too long.
-    pub async fn mint_ticket(
-        &self,
-        job: JobId,
-        volume: u32,
-        subject: &SubjectRef,
-        digest: &str,
-        ttl: Duration,
-        now: OffsetDateTime,
-    ) -> Result<MintOutcome, StoreError> {
-        let Ok(volume) = i32::try_from(volume) else {
-            return Ok(MintOutcome::NotFound);
-        };
-        let mut tx = self.pool.begin().await.map_err(backend)?;
-        let artifact = sqlx::query!(
-            r#"SELECT a.id,
-                      (a.purged_at IS NULL AND a.expires_at > $4 AND a.downloads < a.max_downloads)
-                          AS "available!"
-               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
-               WHERE a.job_id = $1 AND a.volume = $2 AND j.subject_ref = $3
-               FOR SHARE OF a"#,
-            job.as_uuid(),
-            volume,
-            subject.as_str(),
-            now,
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
-        let Some(artifact) = artifact else {
-            return Ok(MintOutcome::NotFound);
-        };
-        if !artifact.available {
-            return Ok(MintOutcome::Unavailable);
-        }
-        sqlx::query!(
-            "DELETE FROM tabula.download_tickets WHERE digest IN (
-                 SELECT digest FROM tabula.download_tickets WHERE expires_at <= $1
-                 FOR UPDATE SKIP LOCKED
-             )",
-            now,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        sqlx::query!(
-            "INSERT INTO tabula.download_tickets (digest, artifact_id, subject_ref, expires_at)
-             VALUES ($1, $2, $3, $4)",
-            digest,
-            artifact.id,
-            subject.as_str(),
-            expires(now, ttl)?,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(backend)?;
-        tx.commit().await.map_err(backend)?;
-        Ok(MintOutcome::Minted)
-    }
-
-    /// Consumes the ticket with this digest and counts one download. `None` when there is no such
-    /// ticket, it expired, or its volume is no longer available; the ticket is spent either way.
-    ///
-    /// # Errors
-    /// [`StoreError::Backend`] or [`StoreError::Corrupt`].
-    pub async fn redeem_ticket(
-        &self,
-        digest: &str,
-        now: OffsetDateTime,
-    ) -> Result<Option<DownloadGrant>, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(backend)?;
-        // Deleting is what makes the ticket single-use: of two concurrent redemptions, only one
-        // gets the row back.
-        let ticket = sqlx::query!(
-            "DELETE FROM tabula.download_tickets WHERE digest = $1
-             RETURNING artifact_id, subject_ref, expires_at",
-            digest,
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
-        let Some(ticket) = ticket else {
-            return Ok(None);
-        };
-        let granted = if ticket.expires_at > now {
-            sqlx::query!(
-                r#"UPDATE tabula.artifacts a
-                   SET downloads = a.downloads + 1,
-                       -- Never backwards: concurrent redemptions commit in any order.
-                       last_download_at = GREATEST(a.last_download_at, $2),
-                       first_download_at = COALESCE(a.first_download_at, $2)
-                   FROM tabula.jobs j
-                   WHERE a.id = $1 AND j.id = a.job_id AND j.subject_ref = $3
-                     AND a.purged_at IS NULL AND a.expires_at > $2
-                     AND a.downloads < a.max_downloads
-                   RETURNING a.id, a.job_id, a.volume, a.blob_key,
-                             a.wrapped_key AS "wrapped_key!", a.key_id, a.sha256, a.bytes"#,
-                ticket.artifact_id,
-                now,
-                ticket.subject_ref,
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(backend)?
-        } else {
-            None
-        };
-        tx.commit().await.map_err(backend)?;
-        granted
-            .map(|row| {
-                Ok(DownloadGrant {
-                    artifact: ArtifactId::from_uuid(row.id),
-                    job: JobId::from_uuid(row.job_id),
-                    volume: u32::try_from(row.volume).map_err(corrupt)?,
-                    subject: SubjectRef::new(ticket.subject_ref).map_err(corrupt)?,
-                    blob_key: row.blob_key,
-                    wrapped_key: WrappedKey {
-                        key_id: row.key_id,
-                        bytes: row.wrapped_key,
-                    },
-                    sha256: row.sha256,
-                    bytes: to_u64(row.bytes),
-                })
-            })
-            .transpose()
-    }
-
-    /// Deletes every unspent ticket of `subject`, for a host that ends the sessions they were
-    /// minted from.
-    ///
-    /// # Errors
-    /// [`StoreError::Backend`].
-    pub async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError> {
-        Self::void_tickets_in(&self.pool, subject)
-            .await
-            .map_err(backend)
-    }
-
-    /// [`Self::void_tickets`] in the caller's transaction, so ending the sessions the tickets were
+    /// [`TicketStore::void_tickets`] in the caller's transaction, so ending the sessions the tickets were
     /// minted from and voiding them commit together.
     ///
     /// # Errors
@@ -379,25 +206,6 @@ impl PgJobStore {
         .map_err(backend)?;
         tx.commit().await.map_err(backend)?;
         Ok(purged)
-    }
-
-    /// Gives back the download a redemption counted, for a volume that then could not be opened.
-    /// The ticket stays spent.
-    ///
-    /// # Errors
-    /// [`StoreError::Backend`].
-    pub async fn refund_download(&self, artifact: ArtifactId) -> Result<(), StoreError> {
-        sqlx::query!(
-            "UPDATE tabula.artifacts
-             SET downloads = downloads - 1,
-                 first_download_at = CASE WHEN downloads > 1 THEN first_download_at END
-             WHERE id = $1 AND purged_at IS NULL AND downloads > 0",
-            artifact.as_uuid(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(backend)?;
-        Ok(())
     }
 
     /// Cancels a job that has not ended, or purges the artifacts of one that has, and returns the
@@ -598,6 +406,150 @@ impl OrphanLock for PgOrphanLock {
         .fetch_all(&mut *self.tx)
         .await
         .map_err(backend)
+    }
+}
+
+#[async_trait]
+impl TicketStore for PgJobStore {
+    async fn mint_ticket(
+        &self,
+        job: JobId,
+        volume: u32,
+        subject: &SubjectRef,
+        digest: &TicketDigest,
+        ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<MintOutcome, StoreError> {
+        let Ok(volume) = i32::try_from(volume) else {
+            return Ok(MintOutcome::NotFound);
+        };
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let artifact = sqlx::query!(
+            r#"SELECT a.id,
+                      (a.purged_at IS NULL AND a.expires_at > $4 AND a.downloads < a.max_downloads)
+                          AS "available!"
+               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
+               WHERE a.job_id = $1 AND a.volume = $2 AND j.subject_ref = $3
+               FOR SHARE OF a"#,
+            job.as_uuid(),
+            volume,
+            subject.as_str(),
+            now,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(artifact) = artifact else {
+            return Ok(MintOutcome::NotFound);
+        };
+        if !artifact.available {
+            return Ok(MintOutcome::Unavailable);
+        }
+        sqlx::query!(
+            "DELETE FROM tabula.download_tickets WHERE digest IN (
+                 SELECT digest FROM tabula.download_tickets WHERE expires_at <= $1
+                 FOR UPDATE SKIP LOCKED
+             )",
+            now,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query!(
+            "INSERT INTO tabula.download_tickets (digest, artifact_id, subject_ref, expires_at)
+             VALUES ($1, $2, $3, $4)",
+            digest.as_str(),
+            artifact.id,
+            subject.as_str(),
+            expires(now, ttl)?,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)?;
+        Ok(MintOutcome::Minted)
+    }
+
+    async fn redeem_ticket(
+        &self,
+        digest: &TicketDigest,
+        now: OffsetDateTime,
+    ) -> Result<Option<DownloadGrant>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        // Deleting is what makes the ticket single-use: of two concurrent redemptions, only one
+        // gets the row back.
+        let ticket = sqlx::query!(
+            "DELETE FROM tabula.download_tickets WHERE digest = $1
+             RETURNING artifact_id, subject_ref, expires_at",
+            digest.as_str(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let Some(ticket) = ticket else {
+            return Ok(None);
+        };
+        let granted = if ticket.expires_at > now {
+            sqlx::query!(
+                r#"UPDATE tabula.artifacts a
+                   SET downloads = a.downloads + 1,
+                       -- Never backwards: concurrent redemptions commit in any order.
+                       last_download_at = GREATEST(a.last_download_at, $2),
+                       first_download_at = COALESCE(a.first_download_at, $2)
+                   FROM tabula.jobs j
+                   WHERE a.id = $1 AND j.id = a.job_id AND j.subject_ref = $3
+                     AND a.purged_at IS NULL AND a.expires_at > $2
+                     AND a.downloads < a.max_downloads
+                   RETURNING a.id, a.job_id, a.volume, a.blob_key,
+                             a.wrapped_key AS "wrapped_key!", a.key_id, a.sha256, a.bytes"#,
+                ticket.artifact_id,
+                now,
+                ticket.subject_ref,
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(backend)?
+        } else {
+            None
+        };
+        tx.commit().await.map_err(backend)?;
+        granted
+            .map(|row| {
+                Ok(DownloadGrant {
+                    artifact: ArtifactId::from_uuid(row.id),
+                    job: JobId::from_uuid(row.job_id),
+                    volume: u32::try_from(row.volume).map_err(corrupt)?,
+                    subject: SubjectRef::new(ticket.subject_ref).map_err(corrupt)?,
+                    blob_key: row.blob_key,
+                    wrapped_key: WrappedKey {
+                        key_id: row.key_id,
+                        bytes: row.wrapped_key,
+                    },
+                    sha256: row.sha256,
+                    bytes: to_u64(row.bytes),
+                })
+            })
+            .transpose()
+    }
+
+    async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError> {
+        Self::void_tickets_in(&self.pool, subject)
+            .await
+            .map_err(backend)
+    }
+
+    async fn refund_download(&self, artifact: ArtifactId) -> Result<(), StoreError> {
+        sqlx::query!(
+            "UPDATE tabula.artifacts
+             SET downloads = downloads - 1,
+                 first_download_at = CASE WHEN downloads > 1 THEN first_download_at END
+             WHERE id = $1 AND purged_at IS NULL AND downloads > 0",
+            artifact.as_uuid(),
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
     }
 }
 

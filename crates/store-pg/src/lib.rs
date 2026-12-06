@@ -28,16 +28,16 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgListener, PgPool};
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
-    JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord, Partition,
-    ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId,
-    WorkerProfile, WrappedKey, next_phase,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
+    JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord,
+    Partition, ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase,
+    WorkerId, WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub use artifacts::{ArtifactSummary, DownloadGrant, MintOutcome, ResumeReport};
+pub use artifacts::{ArtifactSummary, ResumeReport};
 
 /// Channel notified whenever tasks are enqueued.
 pub const NOTIFY_CHANNEL: &str = "tabula_tasks";
@@ -963,11 +963,11 @@ pub struct TaskProgress {
     pub last_error: Option<String>,
 }
 
-/// [`PgJobStore::create_job_unless_active`] inside the host's transaction `tx`, so the job and
+/// [`JobStore::create_job_unless_active`] inside the host's transaction `tx`, so the job and
 /// the host's own writes (an erasure's freeze) commit together.
 ///
 /// # Errors
-/// As [`PgJobStore::create_job_unless_active`].
+/// As [`JobStore::create_job_unless_active`].
 pub async fn create_job_unless_active_in(
     tx: &mut Transaction<'_, Postgres>,
     job: NewJob,
@@ -1030,15 +1030,6 @@ pub struct FailedJob {
     pub finished_at: OffsetDateTime,
 }
 
-/// Outcome of [`PgJobStore::create_job_unless_active`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CreateOutcome {
-    /// The job was created.
-    Created,
-    /// A queued or running job of the same kind for the same subject exists; nothing was written.
-    Active(JobId),
-}
-
 struct SummaryRow {
     id: Uuid,
     kind: String,
@@ -1080,27 +1071,6 @@ impl SummaryRow {
 }
 
 impl PgJobStore {
-    /// Creates `job` unless its subject already has a queued or running job of the same kind.
-    ///
-    /// A transaction-scoped advisory lock on `(kind, subject)` serialises concurrent creators, so
-    /// two requests cannot both pass the existence check.
-    ///
-    /// # Errors
-    /// [`StoreError::Backend`] when the database fails; [`StoreError::Corrupt`] when `job` has
-    /// no subject.
-    pub async fn create_job_unless_active(
-        &self,
-        job: NewJob,
-        now: OffsetDateTime,
-    ) -> Result<CreateOutcome, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(backend)?;
-        let outcome = create_job_unless_active_in(&mut tx, job, now).await?;
-        if outcome == CreateOutcome::Created {
-            tx.commit().await.map_err(backend)?;
-        }
-        Ok(outcome)
-    }
-
     /// Re-runs a failed job: its failed and cancelled tasks are queued again with fresh attempts,
     /// keeping their erase levels. An export whose blob sweep has begun is planned again
     /// instead, since its parts may be gone. `false` when the job is not failed.
@@ -1470,6 +1440,31 @@ impl JobStore for PgJobStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         insert_job(&mut tx, job, now).await?;
         tx.commit().await.map_err(backend)
+    }
+
+    async fn create_job_unless_active(
+        &self,
+        job: NewJob,
+        now: OffsetDateTime,
+    ) -> Result<CreateOutcome, StoreError> {
+        // A transaction-scoped advisory lock on `(kind, subject)` serialises concurrent creators.
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let outcome = create_job_unless_active_in(&mut tx, job, now).await?;
+        if outcome == CreateOutcome::Created {
+            tx.commit().await.map_err(backend)?;
+        }
+        Ok(outcome)
+    }
+
+    async fn active_job(
+        &self,
+        kind: JobKind,
+        subject: &SubjectRef,
+    ) -> Result<Option<JobId>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let active = active_job_in(&mut tx, kind, subject).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(active)
     }
 
     async fn claim(
