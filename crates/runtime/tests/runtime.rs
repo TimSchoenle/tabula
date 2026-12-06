@@ -95,6 +95,9 @@ impl Section for MemSection {
 #[derive(Default)]
 struct ReadingFinisher {
     parts: Mutex<Vec<(JobPart, Vec<u8>)>>,
+    /// The jobs whose delivery ran, each with a signal: success only queues the delivery.
+    delivered: Mutex<Vec<JobId>>,
+    delivery: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -119,8 +122,23 @@ impl Finisher for ReadingFinisher {
         Ok(Vec::new())
     }
 
-    async fn deliver(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
+    async fn deliver(&self, task: &ClaimedTask) -> Result<(), SectionError> {
+        self.delivered.lock().expect("lock").push(task.job_id);
+        self.delivery.notify_waiters();
         Ok(())
+    }
+}
+
+impl ReadingFinisher {
+    /// Waits until `job`'s delivery has run.
+    async fn delivered(&self, job: JobId) {
+        loop {
+            let signal = self.delivery.notified();
+            if self.delivered.lock().expect("lock").contains(&job) {
+                return;
+            }
+            signal.await;
+        }
     }
 }
 
@@ -256,6 +274,13 @@ async fn two_differently_sized_workers_complete_an_export() {
     })
     .await
     .expect("job finishes within a minute");
+    // The job succeeds when the assembly commits and queues the delivery; the delivery itself
+    // must still run, for this job, before the workers stop.
+    if outcome.status == JobStatus::Succeeded {
+        tokio::time::timeout(Duration::from_secs(30), finisher.delivered(job))
+            .await
+            .expect("the delivery ran");
+    }
     shutdown.cancel();
     for runner in runners {
         runner.await.expect("worker task").expect("worker run");

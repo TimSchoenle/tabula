@@ -18,9 +18,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dsr_blob::FsBlobStore;
 use dsr_core::{
-    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStore,
-    NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo, SectionRegistry,
-    SubjectRef, TaskClass, WorkerProfile,
+    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
+    JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo,
+    SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
 use dsr_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
 use dsr_store_pg::{PgJobStore, PgStoreConfig};
@@ -95,6 +95,8 @@ impl Section for Notes {
 #[derive(Default)]
 struct PrintingFinisher {
     parts: Mutex<usize>,
+    /// Signalled once delivery ran: a succeeded export has only queued it.
+    delivered: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -132,6 +134,8 @@ impl Finisher for PrintingFinisher {
 
     async fn deliver(&self, task: &ClaimedTask) -> Result<(), SectionError> {
         println!("job {}: tell the subject it is ready", task.job_id);
+        // `notify_one` keeps the signal if `main` is not waiting yet.
+        self.delivered.notify_one();
         Ok(())
     }
 }
@@ -205,6 +209,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    // The export succeeds when its volumes are recorded, in the same transaction that queues
+    // the delivery; wait for that to run before stopping the worker.
+    if record.status == JobStatus::Succeeded {
+        tokio::time::timeout(Duration::from_secs(30), finisher.delivered.notified())
+            .await
+            .map_err(|_| "the delivery did not run")?;
+    }
     shutdown.cancel();
     running.await??;
     let _ = std::fs::remove_dir_all(&root);

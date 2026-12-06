@@ -1,5 +1,5 @@
 //! Postgres job store for the data-subject-request engine, in its own `dsr` schema.
-//! See `crates/dsr/README.md` for how a host integrates the engine.
+//! See `crates/README.md` for how a host integrates the engine.
 //!
 //! Lock order: an operation that settles a task locks the job row first, then the task row, and
 //! may wait for both. The claim is the one exception: it locks a queued task with `SKIP LOCKED`
@@ -152,8 +152,11 @@ impl PgJobStore {
 /// Runs this crate's migrations.
 ///
 /// The history lives in `dsr._sqlx_migrations`, not the host's `public._sqlx_migrations`, so the
-/// two migrators never see each other's versions. `xtask sqlx-prepare` and the `bootstrap`
-/// image's `migrate` repeat this setup.
+/// two migrators never see each other's versions. A tool that embeds the same migrations with
+/// `sqlx::migrate!` must use the same schema and table name.
+///
+/// Run it before any host migration that refers to schema `dsr` (a `GRANT`, say): this creates
+/// the schema.
 ///
 /// # Errors
 /// Returns the migration error from sqlx.

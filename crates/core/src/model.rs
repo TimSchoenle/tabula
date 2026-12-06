@@ -43,7 +43,12 @@ pub enum JobStatus {
     Queued,
     /// At least one task has been claimed.
     Running,
-    /// Every task finished.
+    /// The job's work is done: an erasure has finalized, an export has assembled its volumes.
+    ///
+    /// For an export this does not mean the subject was told: the store sets it in the same
+    /// transaction that queues the `Deliver` task, which can still be pending, retrying or
+    /// failing afterwards. Track delivery through the host's own
+    /// `Finisher::deliver`, not through this status.
     Succeeded,
     /// A task exhausted its attempts.
     Failed,

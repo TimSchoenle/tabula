@@ -73,7 +73,10 @@ pub enum ErasePolicy {
         /// Why the data is kept.
         reason: String,
     },
-    /// Held outside the host's database and not erased by the engine.
+    /// Held outside the host's database. The engine deletes nothing there itself, but it still
+    /// erases the section through its [`SectionEraser`], which must be registered (erasure fails
+    /// at planning without one): `erase` has the data removed where it is held, by a call to the
+    /// system that holds it, say, and `verify_erased` confirms it is gone there.
     External {
         /// Where the data is held and who handles it.
         reason: String,
@@ -148,7 +151,10 @@ pub trait Section: Send + Sync {
     /// What erasure does to the section.
     fn erase_policy(&self) -> ErasePolicy;
 
-    /// Splits the subject's data into partitions. Each partition becomes one task.
+    /// Splits the subject's data into partitions. Each partition becomes one extract task.
+    ///
+    /// Called for exports only. Erasure does not plan: see [`SectionEraser::erase`] for what an
+    /// eraser receives instead.
     ///
     /// # Errors
     /// The section's own failure; a permanent one fails the job without a retry.
@@ -188,6 +194,10 @@ pub trait SectionEraser: Send + Sync {
     ///
     /// A lost lease or a failed settle replays the call after it may already have run, so it
     /// must be idempotent: a replay finds nothing left and returns `Ok(0)`, not an error.
+    ///
+    /// `batch` is not a partition from [`Section::plan`], which erasure never calls: every call
+    /// gets the same placeholder, `bounds = {}` and `cost = 1`. The eraser chooses its own batch,
+    /// for example the first thousand matching rows.
     ///
     /// # Errors
     /// The section's own failure.

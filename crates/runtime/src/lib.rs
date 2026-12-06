@@ -5,7 +5,7 @@
 //! [`dsr_core::JobStore`], runs each phase (plan, extract, assemble, erase, verify, deliver,
 //! finalize) through the host's sections, [`Finisher`] and [`Finalizer`], and keeps its lease
 //! alive while it works. The [`Sweeper`] deletes expired deliverables and orphaned blobs. The
-//! integration guide is `crates/dsr/README.md`.
+//! integration guide is `crates/README.md`.
 
 mod extract;
 pub mod metrics;

@@ -277,8 +277,10 @@ pub trait JobStore: Send + Sync {
 
     /// Records a failed attempt. A [`FailureKind::Transient`] failure is retried with backoff
     /// until the attempts run out; a [`FailureKind::Permanent`] one, or the last attempt, fails
-    /// the task and its job at once. On a job that already ended the task is cancelled instead.
-    /// A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
+    /// the task and its job at once. On a job that already ended the task is cancelled instead,
+    /// except the `Deliver` task of a `Succeeded` export: it is retried like any other task, and
+    /// when it fails for good it fails alone, leaving the job `Succeeded` (the volumes exist and
+    /// can be downloaded). A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
     async fn fail(
         &self,
         task: TaskId,
@@ -289,8 +291,9 @@ pub trait JobStore: Send + Sync {
     ) -> Result<Settle, StoreError>;
 
     /// Returns a claimed task to the queue immediately, without counting the attempt. Used on
-    /// shutdown. On a job that already ended the task is cancelled instead. A stale lease token
-    /// yields [`Settle::LeaseLost`] and writes nothing.
+    /// shutdown. On a job that already ended the task is cancelled instead, except the `Deliver`
+    /// task of a `Succeeded` export, which is requeued. A stale lease token yields
+    /// [`Settle::LeaseLost`] and writes nothing.
     async fn release(
         &self,
         task: TaskId,
@@ -299,7 +302,9 @@ pub trait JobStore: Send + Sync {
     ) -> Result<Settle, StoreError>;
 
     /// Repairs leases whose holder stopped heartbeating: expired leases are requeued, failed when
-    /// their attempts ran out, and cancelled when their job has ended. Hosts call this on a timer.
+    /// their attempts ran out, and cancelled when their job has ended, except the `Deliver` task
+    /// of a `Succeeded` export, which is requeued or failed like the task of a running job.
+    /// Hosts call this on a timer.
     async fn reap(&self, now: OffsetDateTime) -> Result<ReapReport, StoreError>;
 
     /// Cancels a job: queued tasks are cancelled, and leased tasks stop at their next heartbeat.

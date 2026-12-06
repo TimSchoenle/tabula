@@ -41,37 +41,44 @@ impl PurgeAudit for Recorder {
     }
 }
 
-/// Fails every delete of a key that ends in `stuck`, and lists an unreadable entry first.
-struct Faulty(Arc<FsBlobStore>);
+/// Fails every delete of a key that ends in `stuck`, and, when `unreadable` is set, lists an
+/// unreadable entry first.
+struct Faulty {
+    inner: Arc<FsBlobStore>,
+    unreadable: bool,
+}
 
 #[async_trait]
 impl BlobStore for Faulty {
     async fn put_stream(&self, key: &BlobKey, body: ByteStream) -> Result<BlobMeta, BlobError> {
-        self.0.put_stream(key, body).await
+        self.inner.put_stream(key, body).await
     }
     async fn get_stream(&self, key: &BlobKey) -> Result<ByteStream, BlobError> {
-        self.0.get_stream(key).await
+        self.inner.get_stream(key).await
     }
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
-        self.0.head(key).await
+        self.inner.head(key).await
     }
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         if key.as_str().ends_with("stuck") {
             return Err(std::io::Error::other("stuck").into());
         }
-        self.0.delete(key).await
+        self.inner.delete(key).await
     }
     async fn list_before(
         &self,
         prefix: &BlobKey,
         cutoff: OffsetDateTime,
     ) -> Result<KeyStream, BlobError> {
+        let listed = self.inner.list_before(prefix, cutoff).await?;
+        if !self.unreadable {
+            return Ok(listed);
+        }
         let unreadable = stream::iter([Err(std::io::Error::other("unreadable"))]);
-        let listed = self.0.list_before(prefix, cutoff).await?;
         Ok(Box::pin(unreadable.chain(listed)))
     }
     async fn delete_prefix(&self, prefix: &BlobKey) -> Result<u64, BlobError> {
-        self.0.delete_prefix(prefix).await
+        self.inner.delete_prefix(prefix).await
     }
 }
 
@@ -243,21 +250,34 @@ async fn orphans_are_deleted_past_the_grace_period_only() {
 }
 
 /// Pins one bad entry that shields every orphan listed after it, on every pass: personal data that
-/// is never deleted.
+/// is never deleted. Run with and without a listing error, so the failed delete alone must still
+/// be reported, not only the listing error beside it.
 #[tokio::test]
 async fn a_blob_that_cannot_be_deleted_does_not_stop_the_orphan_pass() {
-    let rig = Rig::new().await;
-    for name in ["a", "b-stuck", "c"] {
-        rig.put(name).await;
-    }
-    let faulty = Arc::new(Faulty(Arc::clone(&rig.blobs)));
-    let swept = rig
-        .sweeper_over(faulty, time::Duration::hours(25))
-        .sweep_once()
-        .await;
-    assert!(swept.is_err(), "the failure is still reported");
-    for (name, kept) in [("a", false), ("b-stuck", true), ("c", false)] {
-        assert_eq!(rig.exists(name).await, kept, "{name}");
+    for unreadable in [false, true] {
+        let rig = Rig::new().await;
+        for name in ["a", "b-stuck", "c"] {
+            rig.put(name).await;
+        }
+        let faulty = Arc::new(Faulty {
+            inner: Arc::clone(&rig.blobs),
+            unreadable,
+        });
+        let swept = rig
+            .sweeper_over(faulty, time::Duration::hours(25))
+            .sweep_once()
+            .await;
+        let err = swept.expect_err("the failure is still reported");
+        if !unreadable {
+            assert!(err.to_string().contains("stuck"), "{err}");
+        }
+        for (name, kept) in [("a", false), ("b-stuck", true), ("c", false)] {
+            assert_eq!(
+                rig.exists(name).await,
+                kept,
+                "{name} (unreadable: {unreadable})"
+            );
+        }
     }
 }
 

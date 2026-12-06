@@ -17,7 +17,7 @@ through anything else, dev-dependencies included.
 | `dsr-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `dsr-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
 
-`crates/dsr/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
+`crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `DSR_DATABASE_URL=… cargo run -p dsr-runtime --example minimal`.
 
 ## Integrating it into a host
@@ -58,8 +58,9 @@ lift: schedule the lift, notify the subject, and run `lift_due` periodically.
 ### Migrations
 
 `dsr_store_pg::migrate(&pool)` creates schema `dsr` and keeps its history in
-`dsr._sqlx_migrations`, apart from the host's own. Run it from the host's migration step, after
-the host's migrations if any host migration grants on `dsr`. A host that must not compile
+`dsr._sqlx_migrations`, apart from the host's own. Run it from the host's migration step,
+**before** any host migration that refers to `dsr` (a `GRANT USAGE ON SCHEMA dsr`, say): it is
+what creates the schema, so on a fresh database such a host migration fails if it runs first. A host that must not compile
 `dsr-store-pg`'s checked queries (a tool binary, say) can embed the same directory with
 `sqlx::migrate!` and the same schema and table name, as `services/bootstrap` does.
 
@@ -86,7 +87,7 @@ cost that separates them. Typical splits:
   multipart above 8 MiB, with the upload aborted on failure or cancellation. It also does ranged
   `GetObject`, paginated listing and `DeleteObjects` batches. Give the bucket an
   `AbortIncompleteMultipartUpload` lifecycle rule as the backstop for an abort that itself failed.
-- Both pass the conformance suite in `crates/dsr/blob/tests/conformance.rs`. Run a new backend
+- Both pass the conformance suite in `crates/blob/tests/conformance.rs`. Run a new backend
   through it.
 
 ## Extraction checklist
