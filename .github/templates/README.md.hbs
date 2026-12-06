@@ -39,6 +39,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-blob` | `BlobStore`: filesystem; with feature `s3`, any S3-compatible bucket | disk / HTTP |
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
+| `tabula-testkit` | test helpers for hosts: the section conformance kit | via the traits |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -60,6 +61,16 @@ stable, and the crates are not published: depend on a git tag.
 A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore` and
 `RestrictionStore` (`tabula_store_pg::PgJobStore` implements all four), and `BlobStore`
 (`tabula_blob`).
+
+### Testing sections
+
+`tabula_testkit::conformance` checks a host's sections against the contract the engine relies
+on, from the host's own tests and against data seeded for a test subject. `check_export` plans
+twice and expects the same partitions, then extracts every one. `check_erasure` erases until
+`erase` returns 0, replays it (it must remove nothing and succeed), expects `verify_erased` to
+answer `true`, and, for a section whose rows are deleted, expects an export afterwards to find
+none. Both report an error message that contains the subject's id, so give the test subject an
+id that cannot occur by chance.
 
 ### Download tickets
 
