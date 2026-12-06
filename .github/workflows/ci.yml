@@ -200,8 +200,8 @@ jobs:
           source_directory: .
           test_arguments: --workspace --locked
 
-  # Postgres and RustFS (S3) through testcontainers: the store, worker and sweeper suites against a
-  # real database, and the S3 backend through the blob conformance suite.
+  # The store, worker and sweeper suites against a real Postgres (a service container), and the S3
+  # backend against RustFS (testcontainers) through the blob conformance suite.
   integration:
     name: integration
     needs: changes
@@ -210,6 +210,25 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    services:
+      postgres:
+        # Digest-pinned like the sqlx job's. Large shared memory: Postgres keeps the statistics of
+        # every database there, and the suites create one per test.
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=512m
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # One server for every test process instead of a testcontainers Postgres per binary.
+      TABULA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -232,6 +251,25 @@ jobs:
     permissions:
       contents: read # Required to checkout the code
       id-token: write # Required to authenticate the Codecov upload with OIDC
+    services:
+      postgres:
+        # Digest-pinned like the sqlx job's. Large shared memory: Postgres keeps the statistics of
+        # every database there, and the suites create one per test.
+        image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=512m
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # One server for every test process instead of a testcontainers Postgres per binary.
+      TABULA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
