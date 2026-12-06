@@ -1,0 +1,560 @@
+//! The worker runs an export and an erasure end to end over the in-memory stores, and the
+//! stores keep the contract details a host relies on.
+
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use bytes::Bytes;
+use futures::stream;
+use secrecy::SecretString;
+use tabula_archive::AesKeyRing;
+use tabula_core::{
+    ArtifactStore, BlobKey, BlobStore, ClaimedTask, CreateOutcome, EraseContext, ErasePolicy,
+    ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobStatus,
+    JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionEraser, SectionError,
+    SectionInfo, SectionRegistry, Settle, StoreTx, SubjectRef, TaskClass, TicketHasher, VolumeRef,
+    WorkerId, WorkerProfile, WrappedKey, artifact_prefix,
+};
+use tabula_runtime::{Finalizer, Finisher, RuntimeConfig, SystemClock, Worker};
+use tabula_testkit::memory::{MemoryBlobStore, MemoryStore, MemoryStoreConfig, MemoryTx};
+use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
+
+const SUBJECT: &str = "subject-3f9d";
+
+fn class(name: &str) -> TaskClass {
+    TaskClass::new(name).expect("valid class")
+}
+
+fn subject() -> SubjectRef {
+    SubjectRef::new(SUBJECT).expect("subject")
+}
+
+fn new_job(kind: JobKind) -> NewJob {
+    NewJob {
+        id: JobId::new(),
+        kind,
+        subject: Some(subject()),
+        external_ref: "request".to_owned(),
+        priority: 0,
+        deadline: None,
+        as_of: OffsetDateTime::now_utc(),
+        options: serde_json::json!({}),
+        max_attempts: 3,
+        singleton_class: class("control"),
+    }
+}
+
+/// Rows of the subject, erased one per batch.
+struct Orders {
+    rows: AtomicU64,
+}
+
+#[async_trait]
+impl Section for Orders {
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "the signature is the trait's"
+    )]
+    fn name(&self) -> &str {
+        "orders"
+    }
+
+    fn describe(&self) -> SectionInfo {
+        SectionInfo::new("test", "test", "test", "none")
+    }
+
+    fn export_policy(&self) -> ExportPolicy {
+        ExportPolicy::Exported
+    }
+
+    fn erase_policy(&self) -> ErasePolicy {
+        ErasePolicy::Explicit
+    }
+
+    async fn plan(
+        &self,
+        _subject: &SubjectRef,
+        _as_of: OffsetDateTime,
+    ) -> Result<Vec<Partition>, SectionError> {
+        let rows = self.rows.load(Ordering::SeqCst);
+        Ok((0..rows.div_ceil(5))
+            .map(|p| Partition {
+                bounds: serde_json::json!({ "from": p * 5 }),
+                cost: 5,
+            })
+            .collect())
+    }
+
+    async fn extract(
+        &self,
+        cx: &ExtractContext<'_>,
+        sink: &mut dyn RowSink,
+    ) -> Result<(), SectionError> {
+        let from = cx.partition.bounds["from"].as_u64().unwrap_or(0);
+        for k in from..self.rows.load(Ordering::SeqCst).min(from + 5) {
+            sink.push(serde_json::json!({ "k": k })).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SectionEraser for Orders {
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "the signature is the trait's"
+    )]
+    fn name(&self) -> &str {
+        "orders"
+    }
+
+    async fn erase(&self, _cx: &EraseContext<'_>, _batch: &Partition) -> Result<u64, SectionError> {
+        let taken = self
+            .rows
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        Ok(u64::from(taken.is_ok()))
+    }
+
+    async fn verify_erased(&self, _cx: &EraseContext<'_>) -> Result<bool, SectionError> {
+        Ok(self.rows.load(Ordering::SeqCst) == 0)
+    }
+}
+
+/// Writes one volume per export, holding the part count, under the claim's prefix.
+#[derive(Default)]
+struct OneVolume {
+    parts: Mutex<Vec<JobPart>>,
+    delivered: AtomicBool,
+}
+
+#[async_trait]
+impl Finisher for OneVolume {
+    async fn assemble(
+        &self,
+        task: &ClaimedTask,
+        parts: &[JobPart],
+        blobs: &dyn BlobStore,
+    ) -> Result<Vec<NewArtifact>, SectionError> {
+        *self.parts.lock().expect("lock") = parts.to_vec();
+        let prefix = artifact_prefix(task.job_id, task.lease).expect("prefix");
+        let key = BlobKey::new(format!("{}/volume-1", prefix.as_str())).expect("key");
+        let body = Bytes::from(parts.len().to_string());
+        blobs
+            .put_stream(&key, Box::pin(stream::iter([Ok(body)])))
+            .await
+            .map_err(|e| SectionError::transient(e.to_string()))?;
+        Ok(vec![NewArtifact {
+            id: tabula_core::ArtifactId::new(),
+            volume: 1,
+            blob_key: key.as_str().to_owned(),
+            wrapped_key: WrappedKey {
+                key_id: "test".to_owned(),
+                bytes: vec![1, 2, 3],
+            },
+            sha256: "0".repeat(64),
+            bytes: 1,
+            expires_at: OffsetDateTime::now_utc() + time::Duration::days(7),
+            max_downloads: 2,
+        }])
+    }
+
+    async fn deliver(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
+        self.delivered.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Forgets the subject and marks the host's own write, both in the store's transaction.
+#[derive(Default)]
+struct Forget {
+    committed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Finalizer for Forget {
+    async fn finalize(
+        &self,
+        task: &ClaimedTask,
+        store: &dyn JobStore,
+        tx: &mut dyn StoreTx,
+    ) -> Result<(), SectionError> {
+        let fail = |e: tabula_core::StoreError| SectionError::transient(e.to_string());
+        let subject = task.subject.clone().expect("an erasure has a subject");
+        store.forget_subject(tx, &subject).await.map_err(fail)?;
+        let committed = Arc::clone(&self.committed);
+        tx.as_any()
+            .downcast_mut::<MemoryTx>()
+            .expect("the memory store's transaction")
+            .on_commit(move || committed.store(true, Ordering::SeqCst));
+        store
+            .complete_finalize(tx, task.id, task.lease, OffsetDateTime::now_utc())
+            .await
+            .map_err(fail)?;
+        Ok(())
+    }
+}
+
+fn key_ring() -> Arc<AesKeyRing> {
+    let key: Vec<u8> = (0..32).collect();
+    let key = SecretString::from(base64::engine::general_purpose::STANDARD.encode(key));
+    Arc::new(AesKeyRing::from_base64("test", [("test", &key)]).expect("ring"))
+}
+
+async fn until_ended(store: &MemoryStore, job: JobId) -> JobStatus {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let record = store.job(job).await.expect("read").expect("job exists");
+            if record.status.is_terminal() {
+                return record.status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the job ends")
+}
+
+fn start(
+    store: &Arc<MemoryStore>,
+    blobs: &Arc<MemoryBlobStore>,
+    orders: &Arc<Orders>,
+    finisher: &Arc<OneVolume>,
+    finalizer: &Arc<Forget>,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), tabula_runtime::WorkerError>>,
+) {
+    let registry = SectionRegistry::new(vec![Arc::clone(orders) as Arc<dyn Section>])
+        .expect("registry")
+        .with_erasers(vec![Arc::clone(orders) as Arc<dyn SectionEraser>])
+        .expect("erasers");
+    let profile = WorkerProfile {
+        classes: vec![class("control"), class("light"), class("heavy")],
+        concurrency: NonZeroU32::new(4).expect("nonzero"),
+        max_task_cost: 1_000,
+        lease: Duration::from_secs(5),
+    };
+    let config = RuntimeConfig {
+        poll_max: Duration::from_millis(50),
+        ..RuntimeConfig::new(class("light"), class("heavy"), 100)
+    };
+    let worker = Worker::new(
+        Arc::clone(store) as Arc<dyn JobStore>,
+        Arc::clone(blobs) as Arc<dyn BlobStore>,
+        registry,
+        profile,
+        Arc::new(SystemClock),
+        config,
+    )
+    .with_finisher(Arc::clone(finisher) as Arc<dyn Finisher>)
+    .with_finalizer(Arc::clone(finalizer) as Arc<dyn Finalizer>)
+    .with_part_keys(key_ring());
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(worker.run(shutdown.clone()));
+    (shutdown, run)
+}
+
+async fn sweeps_and_purges(store: &MemoryStore, export_id: JobId, erase_id: JobId) {
+    // The erasure purged the volume on request; the sweeper deletes its blob once.
+    let later = OffsetDateTime::now_utc();
+    let claims = store
+        .claim_purges(Duration::ZERO, Duration::from_secs(60), later, 10)
+        .await
+        .expect("claim purges");
+    assert_eq!(
+        claims.iter().map(|c| (c.job, c.reason)).collect::<Vec<_>>(),
+        vec![(export_id, tabula_core::PurgeReason::Requested)]
+    );
+    assert_eq!(store.finish_purge(&claims[0], later).await, Ok(true));
+    assert_eq!(store.finish_purge(&claims[0], later).await, Ok(false));
+
+    // Both ended jobs are due for their first blob sweep, which one worker reserves at a time.
+    let due = store
+        .blob_sweeps_due(Duration::ZERO, later, 10)
+        .await
+        .expect("due");
+    assert_eq!(
+        due.iter().map(|s| (s.job, s.done)).collect::<Vec<_>>(),
+        vec![(export_id, 0), (erase_id, 0)]
+    );
+    let hold = Duration::from_secs(60);
+    assert_eq!(store.begin_blob_sweep(due[0], hold, later).await, Ok(true));
+    assert_eq!(store.begin_blob_sweep(due[0], hold, later).await, Ok(false));
+    store
+        .record_blob_sweep(due[0], later)
+        .await
+        .expect("record");
+    let due = store
+        .blob_sweeps_due(Duration::ZERO, later, 10)
+        .await
+        .expect("due");
+    assert_eq!(due[0].done, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_worker_runs_an_export_and_an_erasure() {
+    let store = Arc::new(MemoryStore::default());
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let orders = Arc::new(Orders {
+        rows: AtomicU64::new(12),
+    });
+    let finisher = Arc::new(OneVolume::default());
+    let finalizer = Arc::new(Forget::default());
+    let (shutdown, run) = start(&store, &blobs, &orders, &finisher, &finalizer);
+
+    let export = new_job(JobKind::Export);
+    let export_id = export.id;
+    store
+        .create_job(export, OffsetDateTime::now_utc())
+        .await
+        .expect("create export");
+    assert_eq!(until_ended(&store, export_id).await, JobStatus::Succeeded);
+    let parts = finisher.parts.lock().expect("lock").clone();
+    assert_eq!(
+        parts
+            .iter()
+            .map(|p| (p.section.as_str(), p.seq, p.record.rows))
+            .collect::<Vec<_>>(),
+        vec![("orders", 0, 5), ("orders", 1, 5), ("orders", 2, 2)]
+    );
+
+    // A ticket for the volume redeems once.
+    let hasher = TicketHasher::default();
+    let volume = VolumeRef {
+        job: export_id,
+        volume: 1,
+        subject: &subject(),
+    };
+    let now = OffsetDateTime::now_utc();
+    let tabula_core::Minted::Ticket(ticket) = hasher
+        .mint(store.as_ref(), volume, Duration::from_secs(60), now)
+        .await
+        .expect("mint")
+    else {
+        panic!("the volume is available");
+    };
+    let grant = hasher
+        .redeem(store.as_ref(), &ticket, now)
+        .await
+        .expect("redeem")
+        .expect("granted");
+    assert_eq!((grant.job, grant.volume), (export_id, 1));
+    assert_eq!(
+        hasher.redeem(store.as_ref(), &ticket, now).await,
+        Ok(None),
+        "a ticket redeems once"
+    );
+
+    let erase = new_job(JobKind::Erase);
+    let erase_id = erase.id;
+    assert_eq!(
+        store
+            .create_job_unless_active(erase, OffsetDateTime::now_utc())
+            .await,
+        Ok(CreateOutcome::Created)
+    );
+    assert_eq!(until_ended(&store, erase_id).await, JobStatus::Succeeded);
+    shutdown.cancel();
+    run.await.expect("worker task").expect("worker run");
+
+    assert_eq!(orders.rows.load(Ordering::SeqCst), 0);
+    assert!(finalizer.committed.load(Ordering::SeqCst));
+    assert!(finisher.delivered.load(Ordering::SeqCst));
+    // The erasure ended the export: its volume can no longer be ticketed, and its subject is
+    // forgotten.
+    let minted = hasher
+        .mint(store.as_ref(), volume, Duration::from_secs(60), now)
+        .await
+        .expect("mint");
+    assert!(
+        matches!(minted, tabula_core::Minted::NotFound),
+        "{minted:?}"
+    );
+    assert_eq!(
+        store.active_job(JobKind::Export, &subject()).await,
+        Ok(None)
+    );
+
+    sweeps_and_purges(&store, export_id, erase_id).await;
+}
+
+fn profile() -> WorkerProfile {
+    WorkerProfile {
+        classes: vec![class("control")],
+        concurrency: NonZeroU32::MIN,
+        max_task_cost: 10,
+        lease: Duration::from_secs(10),
+    }
+}
+
+fn worker() -> WorkerId {
+    WorkerId::new("w1").expect("worker id")
+}
+
+#[tokio::test]
+async fn a_stale_lease_writes_nothing_and_an_expired_one_is_requeued() {
+    let store = MemoryStore::default();
+    let job = new_job(JobKind::Export);
+    let t0 = OffsetDateTime::now_utc();
+    store.create_job(job, t0).await.expect("create");
+    let first = store
+        .claim(&worker(), &profile(), t0)
+        .await
+        .expect("claim")
+        .expect("the plan task");
+    assert_eq!(
+        store
+            .reap(t0 + time::Duration::seconds(11))
+            .await
+            .expect("reap")
+            .requeued,
+        1
+    );
+    let second = store
+        .claim(&worker(), &profile(), t0 + time::Duration::seconds(11))
+        .await
+        .expect("claim")
+        .expect("requeued");
+    assert_eq!((second.id, second.attempts), (first.id, 2));
+    let later = t0 + time::Duration::seconds(12);
+    assert_eq!(
+        store
+            .heartbeat(first.id, first.lease, Duration::from_secs(10), later)
+            .await,
+        Ok(Heartbeat::Lost)
+    );
+    assert_eq!(
+        store
+            .fail(
+                first.id,
+                first.lease,
+                FailureKind::Permanent,
+                "x",
+                None,
+                later
+            )
+            .await,
+        Ok(Settle::LeaseLost)
+    );
+}
+
+#[tokio::test]
+async fn a_transient_failure_waits_out_its_hint_and_the_last_attempt_fails_the_job() {
+    let store = MemoryStore::new(MemoryStoreConfig {
+        retry_base: Duration::from_secs(1),
+        ..MemoryStoreConfig::default()
+    });
+    let mut job = new_job(JobKind::Export);
+    job.max_attempts = 2;
+    let id = job.id;
+    let t0 = OffsetDateTime::now_utc();
+    store.create_job(job, t0).await.expect("create");
+    let task = store
+        .claim(&worker(), &profile(), t0)
+        .await
+        .expect("claim")
+        .expect("task");
+    let hint = t0 + time::Duration::seconds(30);
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Transient,
+            "busy",
+            Some(hint),
+            t0,
+        )
+        .await
+        .expect("fail");
+    let early = t0 + time::Duration::seconds(29);
+    assert_eq!(store.claim(&worker(), &profile(), early).await, Ok(None));
+    let task = store
+        .claim(&worker(), &profile(), hint)
+        .await
+        .expect("claim")
+        .expect("retried");
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Transient,
+            "busy",
+            None,
+            hint,
+        )
+        .await
+        .expect("fail");
+    let record = store.job(id).await.expect("read").expect("job");
+    assert_eq!(
+        (record.status, record.error.as_deref()),
+        (JobStatus::Failed, Some("busy"))
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_export_stops_its_task_at_the_next_heartbeat() {
+    let store = MemoryStore::default();
+    let job = new_job(JobKind::Export);
+    let id = job.id;
+    let t0 = OffsetDateTime::now_utc();
+    store.create_job(job, t0).await.expect("create");
+    let task = store
+        .claim(&worker(), &profile(), t0)
+        .await
+        .expect("claim")
+        .expect("task");
+    store.cancel_job(id, t0).await.expect("cancel");
+    assert_eq!(
+        store
+            .heartbeat(task.id, task.lease, Duration::from_secs(10), t0)
+            .await,
+        Ok(Heartbeat::Cancelled)
+    );
+    let missing = JobId::new();
+    assert_eq!(
+        store.cancel_job(missing, t0).await,
+        Err(tabula_core::StoreError::JobNotFound(missing))
+    );
+}
+
+#[tokio::test]
+async fn the_orphan_lock_admits_one_sweep_at_a_time() {
+    let store = MemoryStore::default();
+    let held = store.lock_orphans().await.expect("lock").expect("free");
+    assert!(store.lock_orphans().await.expect("lock").is_none());
+    drop(held);
+    assert!(store.lock_orphans().await.expect("lock").is_some());
+}
+
+#[tokio::test]
+async fn a_failed_blob_write_leaves_nothing_and_prefixes_match_whole_segments() {
+    let blobs = MemoryBlobStore::new();
+    let key = |k: &str| BlobKey::new(k).expect("key");
+    let body = |b: &'static [u8]| -> tabula_core::ByteStream {
+        Box::pin(stream::iter([Ok(Bytes::from_static(b))]))
+    };
+    blobs
+        .put_stream(&key("jobs/a/x"), body(b"1"))
+        .await
+        .expect("put");
+    blobs
+        .put_stream(&key("jobs/ab/y"), body(b"2"))
+        .await
+        .expect("put");
+    let failing: tabula_core::ByteStream = Box::pin(stream::iter([
+        Ok(Bytes::from_static(b"3")),
+        Err(std::io::Error::other("dropped")),
+    ]));
+    assert!(blobs.put_stream(&key("jobs/a/z"), failing).await.is_err());
+    assert_eq!(blobs.keys(), vec!["jobs/a/x", "jobs/ab/y"]);
+    assert_eq!(
+        blobs.delete_prefix(&key("jobs/a")).await.expect("delete"),
+        1
+    );
+    assert_eq!(blobs.keys(), vec!["jobs/ab/y"]);
+}

@@ -3052,12 +3052,19 @@ name = "tabula-testkit"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "secrecy",
  "serde_json",
+ "tabula-archive",
  "tabula-core",
+ "tabula-runtime",
  "thiserror",
  "time",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
