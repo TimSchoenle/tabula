@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use secrecy::SecretString;
+use tabula_archive::AesKeyRing;
 use tabula_blob::FsBlobStore;
 use tabula_core::{
     BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, CreateOutcome, EraseContext,
@@ -68,6 +71,8 @@ struct FakeStore {
     beat_after: Option<Arc<AtomicUsize>>,
     /// The retry hint of the last failure, as `not_before - now`.
     hinted: Mutex<Option<Duration>>,
+    /// The classes of the tasks completions enqueued, in order.
+    enqueued: Mutex<Vec<TaskClass>>,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -104,6 +109,7 @@ impl FakeStore {
             commit_hold: Duration::ZERO,
             beat_after: None,
             hinted: Mutex::new(None),
+            enqueued: Mutex::new(Vec::new()),
         })
     }
 
@@ -223,9 +229,13 @@ impl JobStore for FakeStore {
         &self,
         task: TaskId,
         _lease_id: LeaseId,
-        _done: Completion,
+        done: Completion,
         _now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
+        self.enqueued
+            .lock()
+            .expect("lock")
+            .extend(done.next.into_iter().map(|next| next.class));
         if !self.complete_delay.is_zero() {
             tokio::time::sleep(self.complete_delay).await;
             let expired = self
@@ -408,6 +418,10 @@ struct TestSection {
     /// Set once an extract call's cancellation fired.
     cancelled: Arc<AtomicBool>,
     timeout: Option<Duration>,
+    /// The estimated costs of the partitions `plan` returns.
+    costs: Vec<u64>,
+    /// The class `task_class` answers with, for tasks costing more than 1.
+    class: Option<TaskClass>,
 }
 
 impl TestSection {
@@ -426,12 +440,22 @@ impl TestSection {
             seen: Mutex::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
             timeout: None,
+            costs: Vec::new(),
+            class: None,
         })
     }
 
     fn timing_out(behaviour: Behaviour, timeout: Duration) -> Arc<Self> {
         let mut section = Arc::into_inner(Self::new(behaviour)).expect("sole owner");
         section.timeout = Some(timeout);
+        Arc::new(section)
+    }
+
+    /// Plans one partition per cost, and puts the costlier than 1 on `class`.
+    fn classed(costs: Vec<u64>, class: Option<TaskClass>) -> Arc<Self> {
+        let mut section = Arc::into_inner(Self::new(Behaviour::Rows(0))).expect("sole owner");
+        section.costs = costs;
+        section.class = class;
         Arc::new(section)
     }
 }
@@ -462,12 +486,23 @@ impl Section for TestSection {
         self.timeout
     }
 
+    fn task_class(&self, cost: u64) -> Option<TaskClass> {
+        self.class.clone().filter(|_| cost > 1)
+    }
+
     async fn plan(
         &self,
         _subject: &SubjectRef,
         _as_of: OffsetDateTime,
     ) -> Result<Vec<Partition>, SectionError> {
-        Ok(Vec::new())
+        Ok(self
+            .costs
+            .iter()
+            .map(|&cost| Partition {
+                bounds: serde_json::json!({}),
+                cost,
+            })
+            .collect())
     }
 
     async fn extract(
@@ -625,6 +660,10 @@ fn start_with(
     if let Some(finalizer) = finalizer {
         worker = worker.with_finalizer(finalizer);
     }
+    let key: Vec<u8> = (0..32).collect();
+    let key = SecretString::from(base64::engine::general_purpose::STANDARD.encode(key));
+    let ring = AesKeyRing::from_base64("test", [("test", &key)]).expect("key ring");
+    worker = worker.with_part_keys(Arc::new(ring));
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let run = tokio::spawn(async move { worker.run(token).await.expect("worker runs") });
@@ -1512,4 +1551,44 @@ async fn a_transient_failure_passes_its_retry_hint_to_the_store() {
     ));
     let hinted = store.hinted.lock().expect("lock").expect("a hint");
     assert!(hinted > Duration::from_secs(29), "{hinted:?}");
+}
+
+fn plan_task() -> ClaimedTask {
+    ClaimedTask {
+        phase: TaskPhase::Plan,
+        section: None,
+        partition: None,
+        ..extract_task(0)
+    }
+}
+
+/// A section that names a class moves its tasks off the light/heavy split; one that answers
+/// `None` keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_section_class_overrides_the_cost_split() {
+    let h = start(
+        FakeStore::new(vec![plan_task()], Beat::Extend),
+        TestSection::classed(vec![1, 500], Some(class("extract.api"))),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        *store.enqueued.lock().expect("lock"),
+        vec![class("extract.light"), class("extract.api")]
+    );
+
+    let h = start(
+        FakeStore::new(vec![plan_task()], Beat::Extend),
+        TestSection::classed(vec![1, 500], None),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        *store.enqueued.lock().expect("lock"),
+        vec![class("extract.light"), class("extract.heavy")]
+    );
 }

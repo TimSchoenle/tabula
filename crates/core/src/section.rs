@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::id::{JobId, SubjectRef};
-use crate::model::Partition;
+use crate::model::{Partition, TaskClass};
 
 /// What [`Section::extract`] works on, and how it learns that it should stop.
 #[derive(Clone, Debug)]
@@ -261,6 +261,18 @@ pub trait Section: Send + Sync {
     /// the attempt fails as transient and is retried. `None`, the default, sets no limit, and a
     /// call that hangs then holds its task until the worker shuts down.
     fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The class of this section's tasks that cost `cost`, overriding the runtime's light/heavy
+    /// split. `None`, the default, keeps that split. Extract tasks pass their partition's
+    /// estimated cost; erase tasks pass 1.
+    ///
+    /// Use it to put a section on workers of its own, such as one that calls a rate-limited
+    /// API. Only workers whose [`crate::WorkerProfile`] claims the class run these tasks, so a
+    /// class no deployed worker claims leaves the job waiting until its deadline.
+    fn task_class(&self, cost: u64) -> Option<TaskClass> {
+        let _ = cost;
         None
     }
 

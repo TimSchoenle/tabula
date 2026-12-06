@@ -965,7 +965,9 @@ impl Inner {
                 next.push(NewTask {
                     id: TaskId::new(),
                     phase: TaskPhase::Extract,
-                    class: self.config.class_for(partition.cost),
+                    class: section
+                        .task_class(partition.cost)
+                        .unwrap_or_else(|| self.config.class_for(partition.cost)),
                     section: Some(section.name().to_owned()),
                     seq: u32::try_from(seq).map_err(|_| {
                         SectionError::permanent("too many partitions in one section")
@@ -1041,7 +1043,11 @@ impl Inner {
                 next.push(NewTask {
                     id: TaskId::new(),
                     phase: TaskPhase::Erase,
-                    class: self.config.class_for(1),
+                    class: self
+                        .registry
+                        .get(name)
+                        .and_then(|section| section.task_class(1))
+                        .unwrap_or_else(|| self.config.class_for(1)),
                     section: Some(name.clone()),
                     partition: Some(tabula_core::Partition {
                         bounds: serde_json::json!({}),

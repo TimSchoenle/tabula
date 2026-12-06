@@ -117,6 +117,9 @@ cost that separates them. Typical splits:
 - **Scaled:** small workers take control and light work; a few large ones take heavy partitions
   with a high `max_task_cost`. Every class must be claimed by some process, or its tasks wait
   forever.
+- **Per section:** a section whose `Section::task_class` names a class (one that calls a
+  rate-limited API, say) runs only on workers that claim it. Each such class needs a process that
+  claims it too, or that section's tasks wait like any unclaimed class.
 
 `PgStoreConfig::max_in_flight_per_job` stops one large job from taking every slot.
 
