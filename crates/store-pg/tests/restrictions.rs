@@ -226,3 +226,42 @@ async fn a_scheduled_lift_stays_in_force_until_it_is_due() {
     assert_eq!(lifted[0].lifted_at, Some(due));
     assert_eq!(store.active_for(&subject).await.expect("active").len(), 0);
 }
+
+/// Pins an objection over a restriction whose lift is already scheduled: the lift answered the
+/// restriction, so the objection withdraws it and the restriction stays in force.
+#[tokio::test]
+async fn an_objection_withdraws_a_scheduled_lift() {
+    let store = store().await;
+    let id = restrict(
+        &store,
+        &new("s1", "recsys.profiling", RestrictionBasis::Restriction),
+    )
+    .await;
+    let mut tx = store.begin().await.expect("begin");
+    let scheduled = store
+        .schedule_lift(
+            &mut *tx,
+            id,
+            "accuracy confirmed",
+            t0() + time::Duration::DAY,
+        )
+        .await
+        .expect("schedule");
+    assert!(scheduled.is_some());
+    RestrictionStore::commit(&store, tx).await.expect("commit");
+
+    restrict(
+        &store,
+        &new("s1", "recsys.profiling", RestrictionBasis::Objection),
+    )
+    .await;
+    let restriction = store.get(id).await.expect("get").expect("restriction");
+    assert_eq!(restriction.basis, RestrictionBasis::Objection);
+    assert_eq!(restriction.lift_due_at, None);
+    assert_eq!(restriction.lift_note, None);
+    let lifted = store
+        .lift_due(t0() + time::Duration::DAY * 2)
+        .await
+        .expect("lift due");
+    assert!(lifted.is_empty(), "the withdrawn lift still ran");
+}

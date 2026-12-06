@@ -8,7 +8,7 @@ use dsr_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{PgJobStore, PgStoreTx, backend, corrupt, pg_store_tx};
+use crate::{PgJobStore, TxRole, backend, corrupt};
 
 /// Longest lift note stored, matching the column's check.
 const MAX_NOTE: usize = 2000;
@@ -57,18 +57,12 @@ impl TryFrom<Row> for Restriction {
 impl RestrictionStore for PgJobStore {
     async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError> {
         let tx = self.pool.begin().await.map_err(backend)?;
-        Ok(Box::new(PgStoreTx {
-            tx,
-            finalized: false,
-        }))
+        Ok(Box::new(self.begin_tx(tx, TxRole::Restriction)))
     }
 
     async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError> {
-        let tx = tx
-            .into_any()
-            .downcast::<PgStoreTx>()
-            .map_err(|_| corrupt("not a Postgres store transaction"))?;
-        tx.tx.commit().await.map_err(backend)
+        let store_tx = self.own_boxed_tx(tx, TxRole::Restriction)?;
+        store_tx.tx.commit().await.map_err(backend)
     }
 
     async fn restrict(
@@ -77,9 +71,11 @@ impl RestrictionStore for PgJobStore {
         new: &NewRestriction,
         at: OffsetDateTime,
     ) -> Result<RestrictionId, StoreError> {
-        let tx = pg_store_tx(tx)?;
+        let tx = self.own_tx(tx)?;
         // The upsert's target is the partial unique index, so a second request for a purpose
-        // already restricted returns the restriction in force instead of failing.
+        // already restricted returns the restriction in force instead of failing. An objection
+        // that upgrades the basis withdraws a scheduled lift: that lift answered the
+        // restriction, and the objection needs a decision of its own.
         let id = sqlx::query_scalar!(
             "INSERT INTO dsr.processing_restrictions \
                  (id, subject_ref, purpose, basis, since, external_ref) \
@@ -87,7 +83,15 @@ impl RestrictionStore for PgJobStore {
              ON CONFLICT (purpose, subject_ref) WHERE lifted_at IS NULL \
              DO UPDATE SET basis = CASE WHEN EXCLUDED.basis = 'objection' \
                                         THEN 'objection' \
-                                        ELSE dsr.processing_restrictions.basis END \
+                                        ELSE dsr.processing_restrictions.basis END, \
+                 lift_due_at = CASE WHEN EXCLUDED.basis = 'objection' \
+                                         AND dsr.processing_restrictions.basis <> 'objection' \
+                                    THEN NULL \
+                                    ELSE dsr.processing_restrictions.lift_due_at END, \
+                 lift_note = CASE WHEN EXCLUDED.basis = 'objection' \
+                                       AND dsr.processing_restrictions.basis <> 'objection' \
+                                  THEN NULL \
+                                  ELSE dsr.processing_restrictions.lift_note END \
              RETURNING id",
             RestrictionId::new().as_uuid(),
             new.subject.as_str(),
@@ -110,7 +114,7 @@ impl RestrictionStore for PgJobStore {
         due: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError> {
         let note = checked_note(note)?;
-        let tx = pg_store_tx(tx)?;
+        let tx = self.own_tx(tx)?;
         let row = sqlx::query_as!(
             Row,
             "UPDATE dsr.processing_restrictions \
@@ -153,7 +157,7 @@ impl RestrictionStore for PgJobStore {
         at: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError> {
         let note = checked_note(note)?;
-        let tx = pg_store_tx(tx)?;
+        let tx = self.own_tx(tx)?;
         let row = sqlx::query_as!(
             Row,
             "UPDATE dsr.processing_restrictions \

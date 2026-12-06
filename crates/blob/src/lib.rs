@@ -29,7 +29,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Holds in-flight writes. Keys cannot start with `.`, so no key can name it, and
 /// `delete_prefix` never has to tell a temporary file from a blob.
 const TEMP_DIR: &str = ".tmp";
-/// Temporary files older than this are left by a crash and swept when a store opens.
+/// Temporary files older than this are left by a crash and swept when a store opens; the
+/// sweeper sweeps them on every pass with its own threshold.
 const STALE_TEMP: Duration = Duration::from_secs(3600);
 
 /// Keys buffered between the directory walk and the reader of a listing.
@@ -53,22 +54,8 @@ impl FsBlobStore {
             root: fs::canonicalize(root)?,
         };
         // Checked before anything is created there, so a planted link is never written through.
-        if fs::symlink_metadata(store.temp_dir()).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "temporary directory is a symlink",
-            ));
-        }
+        store.temp_dir_present()?;
         private_dirs(&store.temp_dir())?;
-        if fs::symlink_metadata(store.temp_dir())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "temporary directory is a symlink",
-            ));
-        }
         store.sweep_temp(STALE_TEMP)?;
         Ok(store)
     }
@@ -93,6 +80,11 @@ impl FsBlobStore {
     /// Returns the first I/O error when the temporary directory cannot be read or a stale file
     /// cannot be removed; the rest are still swept.
     pub fn sweep_temp(&self, max_age: Duration) -> io::Result<u64> {
+        // The directory itself is checked too: `read_dir` would follow a planted link out of
+        // the root, whichever constructor opened the store.
+        if !self.temp_dir_present()? {
+            return Ok(0);
+        }
         let now = SystemTime::now();
         let mut removed = 0;
         let mut first_error = None;
@@ -136,6 +128,19 @@ impl FsBlobStore {
 
     fn temp_dir(&self) -> PathBuf {
         self.root.join(TEMP_DIR)
+    }
+
+    /// Whether the temporary directory exists, refusing one that is a symlink.
+    fn temp_dir_present(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(self.temp_dir()) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "temporary directory is a symlink",
+            )),
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     async fn path_for(&self, key: &BlobKey) -> Result<PathBuf, BlobError> {
@@ -202,6 +207,14 @@ fn not_found(key: &BlobKey, err: io::Error) -> BlobError {
 
 #[async_trait]
 impl BlobStore for FsBlobStore {
+    async fn sweep_temporaries(&self, max_age: Duration) -> Result<u64, BlobError> {
+        let store = self.clone();
+        let removed = tokio::task::spawn_blocking(move || store.sweep_temp(max_age))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(removed)
+    }
+
     async fn put_stream(&self, key: &BlobKey, body: ByteStream) -> Result<BlobMeta, BlobError> {
         let target = self.path_for(key).await?;
         let parent = target.parent().ok_or_else(escape)?;

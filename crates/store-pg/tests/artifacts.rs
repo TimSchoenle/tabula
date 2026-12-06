@@ -416,7 +416,8 @@ async fn a_purge_shreds_the_key_and_voids_tickets() {
     assert_eq!(claims.len(), 2);
     assert!(claims.iter().all(|c| c.reason == PurgeReason::Requested));
     let key = artifact(1).blob_key;
-    assert_eq!(store.unreferenced(&[key]).await, Ok(Vec::new()));
+    let mut lock = store.lock_orphans().await.expect("lock").expect("free");
+    assert_eq!(lock.unreferenced(&[key], t0()).await, Ok(Vec::new()));
 }
 
 #[tokio::test]
@@ -463,10 +464,58 @@ async fn blobs_of_an_active_job_are_never_orphans() {
     let key = format!("jobs/{}/archive/x/volume-001.zip.enc", task.job_id);
     let stray = "jobs/unknown/archive/x".to_owned();
     let keys = [key.clone(), stray.clone()];
-    assert_eq!(store.unreferenced(&keys).await, Ok(vec![stray]));
+    let mut lock = store.lock_orphans().await.expect("lock").expect("free");
+    assert_eq!(lock.unreferenced(&keys, t0()).await, Ok(vec![stray]));
     store.cancel_job(task.job_id, t0()).await.expect("cancel");
-    let left = store.unreferenced(&keys).await.expect("unreferenced");
+    let left = lock.unreferenced(&keys, t0()).await.expect("unreferenced");
     assert!(left.contains(&key));
+}
+
+/// Pins the orphan check on a pool of one connection: it runs on the lock's own connection, so
+/// it does not wait for a second one while the lock holds the only one.
+#[tokio::test]
+async fn the_orphan_check_needs_no_second_connection() {
+    let (pool, _) = setup().await;
+    let options = pool.connect_options().as_ref().clone();
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("single-connection pool");
+    let store = PgJobStore::new(single, PgStoreConfig::default());
+    let mut lock = store.lock_orphans().await.expect("lock").expect("free");
+    let stray = "jobs/unknown/archive/x".to_owned();
+    assert_eq!(
+        lock.unreferenced(std::slice::from_ref(&stray), t0()).await,
+        Ok(vec![stray])
+    );
+}
+
+/// Pins an artifact purged while the orphan pass ran: its blob, deleted after the listing saw
+/// it, is not counted as an orphan as well.
+#[tokio::test]
+async fn a_blob_purged_after_the_listing_is_no_orphan() {
+    let (_, store) = setup().await;
+    exported(&store).await;
+    let claims = store
+        .claim_purges(TTL, TTL, at(3600), 10)
+        .await
+        .expect("claim");
+    let listed_at = at(3600);
+    assert_eq!(store.finish_purge(&claims[0], at(3601)).await, Ok(true));
+    let key = claims[0].blob_key.clone();
+    let mut lock = store.lock_orphans().await.expect("lock").expect("free");
+    assert_eq!(
+        lock.unreferenced(std::slice::from_ref(&key), listed_at)
+            .await,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        lock.unreferenced(std::slice::from_ref(&key), at(3602))
+            .await,
+        Ok(vec![key])
+    );
 }
 
 #[tokio::test]
@@ -487,17 +536,40 @@ async fn the_orphan_lock_is_exclusive_until_dropped() {
     assert!(retaken, "dropping the lock releases it");
 }
 
+/// A queued export of subject `a` for `external_ref`, created at `created`.
+async fn export_for(store: &PgJobStore, external_ref: &str, created: OffsetDateTime) -> JobId {
+    let job = NewJob {
+        id: JobId::new(),
+        kind: JobKind::Export,
+        subject: Some(subject("a")),
+        external_ref: external_ref.to_owned(),
+        priority: 0,
+        deadline: None,
+        as_of: created,
+        options: serde_json::json!({}),
+        max_attempts: 3,
+        singleton_class: TaskClass::new("control").expect("class"),
+    };
+    let id = job.id;
+    store.create_job(job, created).await.expect("create");
+    id
+}
+
+/// Pins the order: of two jobs for one request the newer is found, whichever was created first
+/// in the table, and each request gets its own.
 #[tokio::test]
 async fn the_newest_job_of_each_request_is_found() {
     let (_, store) = setup().await;
-    let job = exported(&store).await;
+    let newer = export_for(&store, "request-1", at(10)).await;
+    let _older = export_for(&store, "request-1", at(0)).await;
+    let second = export_for(&store, "request-2", at(5)).await;
     let refs = ["request-1".to_owned(), "request-2".to_owned()];
     let found = store
         .latest_jobs_for_refs(JobKind::Export, &refs)
         .await
         .expect("find");
     let ids: Vec<JobId> = found.iter().map(|j| j.record.id).collect();
-    assert_eq!(ids, [job]);
+    assert_eq!(ids, [newer, second]);
 }
 
 /// Pins two exports of one person running at once: only their newest waiting job is resumed, and
@@ -554,6 +626,14 @@ async fn claiming_a_purge_shreds_the_key_after_the_drain() {
         .await
         .expect("claim");
     assert_eq!(early.iter().map(|c| c.volume).collect::<Vec<_>>(), [2]);
+    // Only the claimed volume lost its key; the one still draining keeps it.
+    let keyed: Vec<i32> = sqlx::query_scalar(
+        "SELECT volume FROM dsr.artifacts WHERE wrapped_key IS NOT NULL ORDER BY volume",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("keyed");
+    assert_eq!(keyed, [1]);
     let later = store
         .claim_purges(TTL, TTL, at(61), 10)
         .await
@@ -577,6 +657,9 @@ async fn a_sweep_of_a_job_that_runs_again_is_not_recorded() {
         .resume_failed_assembly(PENDING, GONE, at(60))
         .await
         .expect("resume");
+    // The worker reserves the sweep before deleting anything, and the resumed job refuses it,
+    // so its parts stay for the assembly.
+    assert_eq!(store.begin_blob_sweep(due[0], at(61)).await, Ok(false));
     store
         .record_blob_sweep(due[0], at(61))
         .await
@@ -586,4 +669,86 @@ async fn a_sweep_of_a_job_that_runs_again_is_not_recorded() {
         .await
         .expect("count");
     assert_eq!(sweeps, 0);
+}
+
+/// Pins the other order: once a sweep is reserved the job is never resumed, even while the
+/// delete has yet to finish or is retried after failing.
+#[tokio::test]
+async fn a_job_whose_sweep_began_is_not_resumed() {
+    let (_, store) = setup().await;
+    let job = archive_pending(&store, "a").await;
+    let due = store.blob_sweeps_due(TTL, at(60), 10).await.expect("due");
+    assert_eq!(store.begin_blob_sweep(due[0], at(60)).await, Ok(true));
+    let report = store.resume_failed_assembly(PENDING, GONE, at(61)).await;
+    assert_eq!(
+        report,
+        Ok(ResumeReport {
+            resumed: 0,
+            expired: 1
+        })
+    );
+    assert_eq!(status(&store, job).await, JobStatus::Failed);
+}
+
+/// Pins a resume after a newer export of the same person already succeeded: the older one
+/// keeps its failure instead of producing a second export.
+#[tokio::test]
+async fn a_job_with_a_newer_finished_export_is_not_resumed() {
+    let (_, store) = setup().await;
+    let older = archive_pending(&store, "a").await;
+    let newer = exported(&store).await;
+    let report = store.resume_failed_assembly(PENDING, GONE, t0()).await;
+    assert_eq!(
+        report,
+        Ok(ResumeReport {
+            resumed: 0,
+            expired: 1
+        })
+    );
+    assert_eq!(status(&store, older).await, JobStatus::Failed);
+    assert_eq!(status(&store, newer).await, JobStatus::Succeeded);
+}
+
+/// Pins a withdrawn export whose delivery was still queued: the subject is not told about an
+/// export that can no longer be opened.
+#[tokio::test]
+async fn purging_an_export_cancels_its_queued_delivery() {
+    let (pool, store) = setup().await;
+    let job = exported(&store).await;
+    store
+        .cancel_or_purge(job, PENDING, t0())
+        .await
+        .expect("purge");
+    let deliver: String =
+        sqlx::query_scalar("SELECT status FROM dsr.tasks WHERE job_id = $1 AND phase = 'deliver'")
+            .bind(job.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("deliver");
+    assert_eq!(deliver, "cancelled");
+    assert!(try_claim(&store).await.is_none());
+}
+
+/// Pins concurrent redemptions committing out of order: the later download time is kept, so
+/// the drain is measured from it.
+#[tokio::test]
+async fn the_last_download_time_never_moves_back() {
+    let (pool, store) = setup().await;
+    let job = exported(&store).await;
+    for (digest, when) in [("late", at(20)), ("early", at(10))] {
+        assert_eq!(
+            store
+                .mint_ticket(job, 1, &subject("a"), digest, TTL, t0())
+                .await,
+            Ok(MintOutcome::Minted)
+        );
+        let grant = store.redeem_ticket(digest, when).await.expect("redeem");
+        assert!(grant.is_some());
+    }
+    let last: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT last_download_at FROM dsr.artifacts WHERE volume = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("last");
+    assert_eq!(last, Some(at(20)));
 }

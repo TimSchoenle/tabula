@@ -90,7 +90,8 @@ pub trait Finalizer: Send + Sync {
         tx: &mut dyn StoreTx,
     ) -> Result<(), SectionError>;
 
-    /// Runs after the transaction committed: work that cannot be part of it, best effort.
+    /// Runs after the transaction committed: work that cannot be part of it, best effort. The
+    /// runtime stops waiting after `settle_timeout` and logs it.
     async fn finalized(&self, _task: &ClaimedTask) {}
 }
 
@@ -304,9 +305,24 @@ impl Worker {
             let now = inner.clock.now();
             // The store dates the lease from `now`, so the budget counts from before the call.
             let claim_sent = Instant::now();
+            let claim = inner.store.claim(&inner.id, &inner.profile, now);
+            tokio::pin!(claim);
             let claimed = tokio::select! {
-                () = shutdown.cancelled() => break,
-                claimed = inner.store.claim(&inner.id, &inner.profile, now) => claimed,
+                claimed = &mut claim => claimed,
+                () = shutdown.cancelled() => {
+                    // Dropping a claim the store already applied would strand its lease and burn
+                    // an attempt, so it gets a bounded chance to return and is handed straight
+                    // back. If it cannot, its lease expires as the fallback.
+                    if let Ok(Ok(Some(task))) =
+                        tokio::time::timeout(inner.config.settle_timeout, &mut claim).await
+                    {
+                        let now = inner.clock.now();
+                        inner
+                            .settle(task.id, inner.store.release(task.id, task.lease, now))
+                            .await;
+                    }
+                    break;
+                }
             };
             match claimed {
                 Ok(Some(task)) => {
@@ -392,12 +408,26 @@ where
 }
 
 /// Cancels the work and waits up to `grace` for it to stop. `false` if it is still running.
+/// How [`stop_work`] left the work.
+enum Stopped {
+    /// It had already finished before the abort reached it; this is its result.
+    Finished(Result<Completion, SectionError>),
+    /// The abort stopped it, or it panicked.
+    Aborted,
+    /// It did not stop within the grace.
+    Running,
+}
+
 async fn stop_work(
     work: &mut tokio::task::JoinHandle<Result<Completion, SectionError>>,
     grace: Duration,
-) -> bool {
+) -> Stopped {
     work.abort();
-    tokio::time::timeout(grace, work).await.is_ok()
+    match tokio::time::timeout(grace, work).await {
+        Ok(Ok(result)) => Stopped::Finished(result),
+        Ok(Err(_)) => Stopped::Aborted,
+        Err(_) => Stopped::Running,
+    }
 }
 
 /// Aborts the listed tasks when dropped, so cancelling `Worker::run` stops what it spawned.
@@ -442,6 +472,15 @@ impl Inner {
             }
         };
         for sweep in due {
+            // Reserved first: a job resumed or retried since it was listed keeps its parts.
+            match self.store.begin_blob_sweep(sweep, self.clock.now()).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    tracing::warn!(job = %sweep.job, error = %err, "dsr could not reserve a blob sweep");
+                    continue;
+                }
+            }
             let deleted = match sections_prefix(sweep.job) {
                 Ok(prefix) => self.blobs.delete_prefix(&prefix).await,
                 Err(err) => {
@@ -518,41 +557,7 @@ impl Inner {
         });
 
         let _children = AbortOnDrop(vec![work.abort_handle(), beat.abort_handle()]);
-        let outcome = tokio::select! {
-            joined = &mut work => match joined {
-                Ok(Ok(done)) => Outcome::Done(done),
-                Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message),
-                Err(err) => {
-                    tracing::error!(task = %task.id, error = %err, "dsr task panicked");
-                    Outcome::Failed(FailureKind::Transient, "task panicked".to_owned())
-                }
-            },
-            stop = &mut beat => {
-                // The lease is gone, so no settle follows. The slot is held until the work has
-                // stopped, so a section that ignores the abort cannot run beside a new claim on
-                // this worker; only shutdown stops the wait.
-                if !stop_work(&mut work, self.config.settle_timeout).await {
-                    tracing::warn!(task = %task.id, "dsr task outlived its lease; holding its slot");
-                    tokio::select! {
-                        _ = &mut work => {}
-                        () = release.cancelled() => {}
-                    }
-                }
-                match stop {
-                    Ok(Stop::Cancelled) => Outcome::Cancelled,
-                    Ok(Stop::Lost) | Err(_) => Outcome::Lost,
-                }
-            }
-            () = release.cancelled() => {
-                // Hand the lease back only once the work has stopped writing.
-                if stop_work(&mut work, self.config.settle_timeout).await {
-                    Outcome::Released
-                } else {
-                    Outcome::Unsettled
-                }
-            }
-        };
-        beat.abort();
+        let outcome = self.outcome(&task, &mut work, &mut beat, &release).await;
 
         // Work that finished or may still be writing keeps its blobs; any other attempt wrote
         // under its own claim's key, which nothing will record.
@@ -593,6 +598,9 @@ impl Inner {
                     .await
             }
         };
+        // Renewed until the settle resolved, so a settle waiting on the store cannot lose the
+        // lease to the reaper after the work is done; the settle's own timeout bounds this.
+        beat.abort();
         let lost = settled == Some(Settle::LeaseLost);
         if lost {
             ::metrics::counter!(LEASE_LOST).increment(1);
@@ -601,6 +609,62 @@ impl Inner {
         self.clean_up(&task, may_keep_blob && !lost, recorded).await;
         ::metrics::histogram!(TASK_DURATION, "class" => class, "section" => section)
             .record(started.elapsed().as_secs_f64());
+    }
+
+    /// Waits for the work to end, the heartbeat to stop, or shutdown to release the task, and
+    /// says how it ended.
+    async fn outcome(
+        &self,
+        task: &ClaimedTask,
+        work: &mut tokio::task::JoinHandle<Result<Completion, SectionError>>,
+        beat: &mut tokio::task::JoinHandle<Stop>,
+        release: &CancellationToken,
+    ) -> Outcome {
+        tokio::select! {
+            joined = &mut *work => match joined {
+                Ok(Ok(done)) => Outcome::Done(done),
+                Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message),
+                Err(err) => {
+                    tracing::error!(task = %task.id, error = %err, "dsr task panicked");
+                    Outcome::Failed(FailureKind::Transient, "task panicked".to_owned())
+                }
+            },
+            stop = &mut *beat => {
+                // The lease is gone, so no settle follows. The slot is held until the work has
+                // stopped, so a section that ignores the abort cannot run beside a new claim on
+                // this worker; only shutdown stops the wait.
+                let stopped = stop_work(work, self.config.settle_timeout).await;
+                match stopped {
+                    // A finalize that returned has committed its task with the host's writes:
+                    // the heartbeat saw the lease that commit cleared, so it is done, not lost.
+                    Stopped::Finished(Ok(done)) if task.phase == TaskPhase::Finalize => {
+                        Outcome::Done(done)
+                    }
+                    stopped => {
+                        if matches!(stopped, Stopped::Running) {
+                            tracing::warn!(task = %task.id, "dsr task outlived its lease; holding its slot");
+                            tokio::select! {
+                                _ = &mut *work => {}
+                                () = release.cancelled() => {}
+                            }
+                        }
+                        match stop {
+                            Ok(Stop::Cancelled) => Outcome::Cancelled,
+                            Ok(Stop::Lost) | Err(_) => Outcome::Lost,
+                        }
+                    }
+                }
+            }
+            () = release.cancelled() => {
+                // Hand the lease back only once the work has stopped writing. Work that had
+                // already finished settles as finished instead.
+                match stop_work(work, self.config.settle_timeout).await {
+                    Stopped::Finished(Ok(done)) => Outcome::Done(done),
+                    Stopped::Finished(Err(_)) | Stopped::Aborted => Outcome::Released,
+                    Stopped::Running => Outcome::Unsettled,
+                }
+            }
+        }
     }
 
     /// Deletes what a settled task leaves behind: its own output unless that may be `kept`, and
@@ -795,9 +859,17 @@ impl Inner {
         Ok(Completion::default())
     }
 
-    /// A finalise settled its task in the transaction it committed; runs the after-commit hook.
+    /// A finalise settled its task in the transaction it committed; runs the after-commit hook,
+    /// for at most `settle_timeout`, so a hook that hangs cannot hold the slot. The erasure has
+    /// committed either way and is never retried.
     async fn finalized(&self, task: &ClaimedTask) -> Option<Settle> {
-        self.finalizer.finalized(task).await;
+        let hook = self.finalizer.finalized(task);
+        if tokio::time::timeout(self.config.settle_timeout, hook)
+            .await
+            .is_err()
+        {
+            tracing::warn!(task = %task.id, "dsr after-commit hook timed out; the erasure stands");
+        }
         Some(Settle::Applied)
     }
 

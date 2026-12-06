@@ -1141,7 +1141,7 @@ async fn complete_rejects_tasks_for_the_wrong_phase() {
 #[tokio::test]
 async fn creating_a_job_wakes_a_waiting_worker() {
     let pool = support::fresh_pool().await;
-    let store = Arc::new(store(pool, 8));
+    let store = Arc::new(store(pool.clone(), 8));
     let sleeper = {
         let store = Arc::clone(&store);
         tokio::spawn(async move {
@@ -1150,7 +1150,25 @@ async fn creating_a_job_wakes_a_waiting_worker() {
             started.elapsed()
         })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The job must commit after the waiter subscribed, or its notification goes to no one.
+    // Bounded on its own, so a slow subscription cannot eat the waiter's timeout.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let listening: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND query ILIKE 'LISTEN%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("activity");
+            if listening > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the waiter subscribes");
     store
         .create_job(new_job(JobKind::Export, 3), t0())
         .await
@@ -1426,4 +1444,219 @@ async fn only_one_active_job_per_subject_and_kind_is_created() {
             .expect("summary")
             .is_none()
     );
+}
+
+/// Pins the misuse guards on `complete`: a finalize settles only through `complete_finalize`,
+/// and a fan-out task must name its section.
+#[tokio::test]
+async fn complete_refuses_a_finalize_and_a_task_without_a_section() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    let mut next = fan_out(TaskPhase::Extract, &[1], "extract.light");
+    next[0].section = None;
+    let result = store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await;
+    assert!(matches!(result, Err(StoreError::Corrupt(_))));
+    assert_eq!(task_status(&pool, plan.id).await, "leased");
+
+    let erase = erase_job_with_levels(&store, &[]).await;
+    let verify = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("verify");
+    store
+        .complete(verify.id, verify.lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    let finalize = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("finalize");
+    assert_eq!(finalize.phase, TaskPhase::Finalize);
+    let result = store
+        .complete(finalize.id, finalize.lease, Completion::default(), t0())
+        .await;
+    assert!(matches!(result, Err(StoreError::Corrupt(_))));
+    assert_eq!(task_status(&pool, finalize.id).await, "leased");
+    assert_eq!(
+        store.job(erase).await.expect("read").expect("job").status,
+        JobStatus::Running
+    );
+}
+
+/// Pins the transaction roles and owners: a finalize transaction does not commit through the
+/// restriction store, and no transaction commits through a store on another database.
+#[tokio::test]
+async fn a_transaction_commits_only_through_its_own_store_and_role() {
+    let store = store(support::fresh_pool().await, 8);
+    let other = PgJobStore::new(support::fresh_pool().await, PgStoreConfig::default());
+    let tx = JobStore::begin(&store).await.expect("begin");
+    assert!(matches!(
+        dsr_core::RestrictionStore::commit(&store, tx).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    let tx = dsr_core::RestrictionStore::begin(&store)
+        .await
+        .expect("begin");
+    assert!(matches!(
+        JobStore::commit(&store, tx).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    let tx = dsr_core::RestrictionStore::begin(&store)
+        .await
+        .expect("begin");
+    assert!(matches!(
+        dsr_core::RestrictionStore::commit(&other, tx).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    let tx = dsr_core::RestrictionStore::begin(&store)
+        .await
+        .expect("begin");
+    dsr_core::RestrictionStore::commit(&store, tx)
+        .await
+        .expect("own commit");
+}
+
+/// Exports `subject-1` to its assemble task and fails that with `error`, as a resumable
+/// assembly failure does.
+async fn failed_at_assembly(store: &PgJobStore, error: &str) -> JobId {
+    let job = job_with_extracts(store, &[1], "extract.light").await;
+    let light = profile(&["extract.light"], 100);
+    let extract = store
+        .claim(&worker("w"), &light, t0())
+        .await
+        .expect("claim")
+        .expect("extract");
+    store
+        .complete(extract.id, extract.lease, Completion::default(), t0())
+        .await
+        .expect("complete");
+    let assemble = store
+        .claim(&worker("c"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("assemble");
+    assert_eq!(assemble.phase, TaskPhase::Assemble);
+    store
+        .fail(
+            assemble.id,
+            assemble.lease,
+            FailureKind::Permanent,
+            error,
+            t0(),
+        )
+        .await
+        .expect("fail");
+    job
+}
+
+/// Pins the retry after the blob sweep began: the parts may be gone, so the export starts
+/// over from planning instead of assembling parts that no longer exist.
+#[tokio::test]
+async fn a_retry_after_the_blob_sweep_plans_the_export_again() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = failed_at_assembly(&store, "boom").await;
+    let delay = Duration::from_secs(60);
+    let sweep = BlobSweep { job, done: 0 };
+    assert_eq!(
+        store
+            .blob_sweeps_due(delay, t0() + delay, 10)
+            .await
+            .expect("due"),
+        vec![sweep]
+    );
+    assert!(
+        store
+            .begin_blob_sweep(sweep, t0() + delay)
+            .await
+            .expect("begin")
+    );
+
+    assert!(store.retry_job(job, t0() + delay).await.expect("retry"));
+    assert_eq!(phase_count(&pool, job, "extract").await, 0);
+    assert_eq!(phase_count(&pool, job, "assemble").await, 0);
+    let parts: i64 = sqlx::query_scalar("SELECT count(*) FROM dsr.parts WHERE job_id = $1")
+        .bind(job.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(parts, 0);
+    let plan = store
+        .claim(&worker("planner"), &control(), t0() + delay)
+        .await
+        .expect("claim")
+        .expect("plan task is queued");
+    assert_eq!((plan.job_id, plan.phase), (job, TaskPhase::Plan));
+    assert_eq!(plan.attempts, 1);
+    assert_counters(&pool, job).await;
+    // A sweep listed before the retry no longer applies.
+    assert!(
+        !store
+            .begin_blob_sweep(sweep, t0() + delay)
+            .await
+            .expect("begin")
+    );
+}
+
+/// Pins the sweep listed before a retry: once the retry clears the job's end, the sweep is
+/// refused and the parts are kept.
+#[tokio::test]
+async fn a_sweep_listed_before_a_retry_deletes_nothing() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = failed_at_assembly(&store, "boom").await;
+    let delay = Duration::from_secs(60);
+    let sweep = BlobSweep { job, done: 0 };
+    assert_eq!(
+        store
+            .blob_sweeps_due(delay, t0() + delay, 10)
+            .await
+            .expect("due"),
+        vec![sweep]
+    );
+    assert!(store.retry_job(job, t0() + delay).await.expect("retry"));
+    assert!(
+        !store
+            .begin_blob_sweep(sweep, t0() + delay)
+            .await
+            .expect("begin"),
+        "a retried job was reserved for deletion"
+    );
+    assert_eq!(phase_count(&pool, job, "assemble").await, 1);
+}
+
+/// Pins erasure over a failed export: it is cancelled, so it cannot be retried over the
+/// erased subject's parts.
+#[tokio::test]
+async fn ending_a_subjects_exports_withdraws_the_failed_ones() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let failed = failed_at_assembly(&store, "boom").await;
+    let subject = SubjectRef::new("subject-1").expect("valid subject");
+    let ended = store
+        .end_subject_exports(&subject, t0())
+        .await
+        .expect("end");
+    assert_eq!(ended, vec![failed]);
+    assert_eq!(
+        store.job(failed).await.expect("read").expect("job").status,
+        JobStatus::Cancelled
+    );
+    assert!(!store.retry_job(failed, t0()).await.expect("retry"));
 }

@@ -92,7 +92,22 @@ pub struct PurgeClaim {
 }
 
 /// Holds the orphan sweep to one process at a time; dropping it lets the next one in.
-pub trait OrphanLock: Send {}
+///
+/// # Errors
+/// [`StoreError::Backend`] when the backing store fails.
+#[async_trait]
+pub trait OrphanLock: Send {
+    /// The `keys` nothing refers to: no part, no artifact still holding a blob, and no job under
+    /// `jobs/<id>/` that is still queued or running and may yet record them. An artifact whose
+    /// blob deletion was recorded at or after `listed_at` still counts: a purge running beside
+    /// the sweep deleted that blob after the listing saw it. Runs on the lock's own connection,
+    /// so a pool of one connection is enough.
+    async fn unreferenced(
+        &mut self,
+        keys: &[String],
+        listed_at: OffsetDateTime,
+    ) -> Result<Vec<String>, StoreError>;
+}
 
 /// What the sweeper needs from the store.
 ///
@@ -122,8 +137,4 @@ pub trait ArtifactStore: Send + Sync {
 
     /// Takes the orphan sweep's lock, or `None` while another process holds it.
     async fn lock_orphans(&self) -> Result<Option<Box<dyn OrphanLock>>, StoreError>;
-
-    /// The `keys` nothing refers to: no part, no artifact still holding a blob, and no job under
-    /// `jobs/<id>/` that is still queued or running and may yet record them.
-    async fn unreferenced(&self, keys: &[String]) -> Result<Vec<String>, StoreError>;
 }

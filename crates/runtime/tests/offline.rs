@@ -45,6 +45,11 @@ struct FakeStore {
     expires: Mutex<Option<Instant>>,
     /// How long a claim takes to answer.
     claim_delay: Duration,
+    /// When the last claim was answered, as the store sees it.
+    claimed_at: Mutex<Option<Instant>>,
+    /// How long a completion takes to apply; when set, a lease that ran out meanwhile is lost,
+    /// as in the real store.
+    complete_delay: Duration,
     /// What listing a job's parts fails with, if it fails.
     parts_error: Option<String>,
     /// Blob sweeps the next listing returns.
@@ -55,6 +60,8 @@ struct FakeStore {
     deferred: Mutex<Vec<BlobSweep>>,
     /// Finalize transactions committed.
     commits: AtomicUsize,
+    /// How long a commit holds its thread after it applied, as a slow acknowledgement would.
+    commit_hold: Duration,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -81,17 +88,26 @@ impl FakeStore {
             beats: AtomicUsize::new(0),
             expires: Mutex::new(None),
             claim_delay: Duration::ZERO,
+            claimed_at: Mutex::new(None),
+            complete_delay: Duration::ZERO,
             parts_error: None,
             due: Mutex::new(Vec::new()),
             swept: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
             commits: AtomicUsize::new(0),
+            commit_hold: Duration::ZERO,
         })
     }
 
     fn slow_claims(tasks: Vec<ClaimedTask>, claim_delay: Duration) -> Arc<Self> {
         let mut store = Arc::into_inner(Self::new(tasks, Beat::Extend)).expect("sole owner");
         store.claim_delay = claim_delay;
+        Arc::new(store)
+    }
+
+    fn slow_completions(tasks: Vec<ClaimedTask>, complete_delay: Duration) -> Arc<Self> {
+        let mut store = Arc::into_inner(Self::new(tasks, Beat::Extend)).expect("sole owner");
+        store.complete_delay = complete_delay;
         Arc::new(store)
     }
 
@@ -130,7 +146,9 @@ impl JobStore for FakeStore {
         let task = self.queue.lock().expect("lock").pop_front();
         if task.is_some() {
             tokio::time::sleep(self.claim_delay).await;
-            *self.expires.lock().expect("lock") = Some(Instant::now() + LEASE);
+            let now = Instant::now();
+            *self.claimed_at.lock().expect("lock") = Some(now);
+            *self.expires.lock().expect("lock") = Some(now + LEASE);
         }
         Ok(task)
     }
@@ -166,6 +184,17 @@ impl JobStore for FakeStore {
         _done: Completion,
         _now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
+        if !self.complete_delay.is_zero() {
+            tokio::time::sleep(self.complete_delay).await;
+            let expired = self
+                .expires
+                .lock()
+                .expect("lock")
+                .is_some_and(|at| Instant::now() > at);
+            if expired {
+                return Ok(Settle::LeaseLost);
+            }
+        }
         Ok(self.record(Call::Complete(task)))
     }
 
@@ -215,6 +244,14 @@ impl JobStore for FakeStore {
         _limit: u32,
     ) -> Result<Vec<BlobSweep>, StoreError> {
         Ok(std::mem::take(&mut *self.due.lock().expect("lock")))
+    }
+
+    async fn begin_blob_sweep(
+        &self,
+        _sweep: BlobSweep,
+        _now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        Ok(true)
     }
 
     async fn record_blob_sweep(
@@ -280,6 +317,13 @@ impl JobStore for FakeStore {
             return Err(StoreError::Corrupt("not finalized".to_owned()));
         }
         self.commits.fetch_add(1, Ordering::SeqCst);
+        if !self.commit_hold.is_zero() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "stands in for a commit whose acknowledgement holds its thread"
+            )]
+            std::thread::sleep(self.commit_hold);
+        }
         Ok(())
     }
 
@@ -303,6 +347,10 @@ struct TestSection {
     erase_policy: ErasePolicy,
     active: AtomicUsize,
     peak: AtomicUsize,
+    /// Extract calls started, never decremented: evidence that a stopped section ran at all.
+    started: AtomicUsize,
+    /// When the last extract call ended, finished or dropped.
+    stopped_at: Mutex<Option<Instant>>,
 }
 
 impl TestSection {
@@ -316,6 +364,8 @@ impl TestSection {
             erase_policy,
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            started: AtomicUsize::new(0),
+            stopped_at: Mutex::new(None),
         })
     }
 }
@@ -356,10 +406,11 @@ impl Section for TestSection {
         _partition: &Partition,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         // Counts the call as over even when the runtime drops it mid-way.
-        let _active = Active(&self.active);
+        let _active = Active(self);
         match self.behaviour {
             Behaviour::Rows(n) => {
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -383,11 +434,12 @@ impl Section for TestSection {
     }
 }
 
-struct Active<'a>(&'a AtomicUsize);
+struct Active<'a>(&'a TestSection);
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        *self.0.stopped_at.lock().expect("lock") = Some(Instant::now());
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -598,6 +650,8 @@ async fn a_lost_lease_aborts_the_task_without_settling() {
         section.active.load(Ordering::SeqCst) == 0
     })
     .await;
+    // It ran and was stopped, not merely never started: the section never returns by itself.
+    assert_eq!(section.started.load(Ordering::SeqCst), 1);
     let store = h.stop().await;
     assert!(store.calls().is_empty(), "calls: {:?}", store.calls());
 }
@@ -617,6 +671,8 @@ async fn a_cancelled_job_aborts_the_task_without_settling() {
         section.active.load(Ordering::SeqCst) == 0
     })
     .await;
+    // It ran and was stopped, not merely never started: the section never returns by itself.
+    assert_eq!(section.started.load(Ordering::SeqCst), 1);
     let store = h.stop().await;
     assert!(store.calls().is_empty(), "calls: {:?}", store.calls());
 }
@@ -626,7 +682,6 @@ async fn a_cancelled_job_aborts_the_task_without_settling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreachable_store_abandons_the_task_after_one_lease() {
     let section = TestSection::new(Behaviour::Pending);
-    let claimed = Instant::now();
     let h = start(
         FakeStore::new(vec![extract_task(0)], Beat::Unreachable),
         Arc::clone(&section),
@@ -642,9 +697,15 @@ async fn an_unreachable_store_abandons_the_task_after_one_lease() {
     })
     .await;
     // Abandoned at the lease deadline: not before it, and not a whole heartbeat after it.
-    let abandoned = claimed.elapsed();
+    // Measured between the two events, not around the harness and this poll.
+    let claimed = h.store.claimed_at.lock().expect("lock").expect("claimed");
+    let stopped = section.stopped_at.lock().expect("lock").expect("stopped");
+    let abandoned = stopped.duration_since(claimed);
+    // The worker counts the lease from just before its call, a moment before the store's
+    // answer is stamped.
+    let slack = Duration::from_millis(10);
     assert!(
-        abandoned >= LEASE && abandoned < LEASE + LEASE / 3,
+        abandoned + slack >= LEASE && abandoned < LEASE + LEASE / 3,
         "abandoned after {abandoned:?}, lease {LEASE:?}"
     );
     // One beat per interval up to the deadline; a retry that reused the expired deadline called
@@ -1132,4 +1193,123 @@ async fn a_finalize_settles_in_its_own_transaction() {
         "settled twice: {:?}",
         store.calls()
     );
+}
+
+/// Pins the lease during a slow settle: the heartbeat keeps renewing until the store answers,
+/// so a completion that waits on the database past the lease still applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lease_is_renewed_while_the_completion_is_pending() {
+    let task = extract_task(0);
+    let id = task.id;
+    let h = start(
+        FakeStore::slow_completions(vec![task], LEASE * 2),
+        TestSection::new(Behaviour::Rows(1)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("complete", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(store.calls(), vec![Call::Complete(id)]);
+}
+
+/// Pins a claim in flight when shutdown begins: the store already leased the task, so the
+/// worker waits for the answer and hands the task straight back instead of stranding it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_in_flight_at_shutdown_is_released() {
+    let task = extract_task(0);
+    let id = task.id;
+    let section = TestSection::new(Behaviour::Rows(1));
+    let h = start(
+        FakeStore::slow_claims(vec![task], Duration::from_millis(300)),
+        Arc::clone(&section),
+        1,
+        Duration::from_secs(1),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let store = h.stop().await;
+    assert_eq!(store.calls(), vec![Call::Release(id)]);
+    assert_eq!(section.started.load(Ordering::SeqCst), 0, "work started");
+}
+
+/// A finalizer whose after-commit hook never returns.
+struct HangingHook;
+
+#[async_trait]
+impl Finalizer for HangingHook {
+    async fn finalize(
+        &self,
+        task: &ClaimedTask,
+        store: &dyn JobStore,
+        tx: &mut dyn StoreTx,
+    ) -> Result<(), SectionError> {
+        store
+            .complete_finalize(tx, task.id, task.lease, OffsetDateTime::now_utc())
+            .await
+            .map_err(|e| SectionError::transient(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn finalized(&self, _task: &ClaimedTask) {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Pins the after-commit hook that hangs: it is given up after the settle timeout, so the slot
+/// frees and the next task runs on a worker of one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hanging_after_commit_hook_frees_its_slot() {
+    let next = extract_task(1);
+    let id = next.id;
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![finalize_task(), next], Beat::Extend),
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        Some(Arc::new(HangingHook)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("the next task", |s| s.calls().contains(&Call::Complete(id)))
+        .await;
+    let store = h.stop().await;
+    assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+}
+
+/// Pins a committed finalize whose heartbeat reports the lease gone first: the commit cleared
+/// it, so the task is done and its after-commit hook runs, rather than counting as lost. The
+/// commit holds its thread past a heartbeat, so the heartbeat's answer is ready first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_finalize_is_done_even_if_the_heartbeat_reports_it_lost() {
+    let after = Arc::new(AtomicUsize::new(0));
+    let finalizer = Arc::new(TestFinalizer {
+        fail: false,
+        after: Arc::clone(&after),
+    });
+    let mut store =
+        Arc::into_inner(FakeStore::new(vec![finalize_task()], Beat::Lost)).expect("sole owner");
+    store.commit_hold = LEASE;
+    let h = start_with(
+        scratch(),
+        Arc::new(store),
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        Some(finalizer),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("the after-commit hook", |_| {
+        after.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let store = h.stop().await;
+    assert_eq!(store.commits.load(Ordering::SeqCst), 1);
+    assert!(
+        store.beats.load(Ordering::SeqCst) >= 1,
+        "the heartbeat never ran"
+    );
+    assert!(store.calls().is_empty(), "calls: {:?}", store.calls());
 }

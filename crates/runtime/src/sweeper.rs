@@ -3,6 +3,7 @@
 //! Safe to run in any number of processes: artifacts are claimed one sweeper at a time, and the
 //! orphan pass runs under the store's lock.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +40,9 @@ pub struct SweeperConfig {
     pub claim_lease: Duration,
     /// Artifacts claimed at once.
     pub batch: u32,
+    /// Age at which a temporary file from a write that never finished is deleted. Writes still
+    /// streaming stay younger than this.
+    pub temp_grace: Duration,
 }
 
 impl SweeperConfig {
@@ -51,6 +55,7 @@ impl SweeperConfig {
             drain: Duration::from_mins(1),
             claim_lease: Duration::from_mins(5),
             batch: 32,
+            temp_grace: Duration::from_hours(1),
         }
     }
 }
@@ -124,27 +129,37 @@ impl Sweeper {
         }
     }
 
-    /// Runs one pass: every due artifact, then the orphans.
+    /// Runs one pass: every due artifact, then the orphans, then leftover temporary files.
     ///
     /// # Errors
-    /// [`SweepError`] when the store fails, or a blob cannot be listed or deleted; the rest of the
-    /// pass ran regardless of a failing blob.
+    /// [`SweepError`] when the store fails, or a blob cannot be listed or deleted: the first
+    /// failure, returned after the rest of the pass ran.
     pub async fn sweep_once(&self) -> Result<SweepReport, SweepError> {
         self.sweep(&CancellationToken::new()).await
     }
 
     async fn sweep(&self, shutdown: &CancellationToken) -> Result<SweepReport, SweepError> {
-        // A failing artifact must not keep the orphan pass from running.
+        // A failing artifact must not keep the orphan pass from running, nor either of them the
+        // temporary files.
         let purged = self.purge_artifacts(shutdown).await;
-        let orphans = self.delete_orphans(shutdown).await?;
-        Ok(SweepReport {
-            purged: purged?,
-            orphans,
-        })
+        let orphans = self.delete_orphans(shutdown).await;
+        let temps = self.blobs.sweep_temporaries(self.config.temp_grace).await;
+        let (purged, purge_error) = purged;
+        let orphans = orphans?;
+        if let Some(err) = purge_error {
+            return Err(err);
+        }
+        temps?;
+        Ok(SweepReport { purged, orphans })
     }
 
-    async fn purge_artifacts(&self, shutdown: &CancellationToken) -> Result<u64, SweepError> {
+    /// Purges every due artifact once at most: one that fails is left claimed for a later pass,
+    /// so a failure that outlives its claim cannot keep the pass from ending. Returns the count
+    /// and the first failure.
+    async fn purge_artifacts(&self, shutdown: &CancellationToken) -> (u64, Option<SweepError>) {
         let mut purged = 0;
+        let mut first_error = None;
+        let mut failed = HashSet::new();
         while !shutdown.is_cancelled() {
             let claims = self
                 .store
@@ -154,11 +169,24 @@ impl Sweeper {
                     self.clock.now(),
                     self.config.batch,
                 )
-                .await?;
-            if claims.is_empty() {
+                .await;
+            let claims = match claims {
+                Ok(claims) => claims,
+                Err(err) => {
+                    first_error.get_or_insert(err.into());
+                    break;
+                }
+            };
+            let fresh: Vec<PurgeClaim> = claims
+                .into_iter()
+                .filter(|claim| !failed.contains(&claim.artifact))
+                .collect();
+            // Only artifacts that already failed in this pass came back: their claims ran out
+            // while they failed. They wait for the next pass.
+            if fresh.is_empty() {
                 break;
             }
-            for claim in claims {
+            for claim in fresh {
                 if shutdown.is_cancelled() {
                     break;
                 }
@@ -166,16 +194,20 @@ impl Sweeper {
                     Ok(true) => purged += 1,
                     Ok(false) => {}
                     // Left claimed: it is retried once the claim runs out.
-                    Err(err) => tracing::warn!(
-                        job = %claim.job,
-                        volume = claim.volume,
-                        error = %err,
-                        "dsr could not purge an artifact"
-                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            job = %claim.job,
+                            volume = claim.volume,
+                            error = %err,
+                            "dsr could not purge an artifact"
+                        );
+                        failed.insert(claim.artifact);
+                        first_error.get_or_insert(err);
+                    }
                 }
             }
         }
-        Ok(purged)
+        (purged, first_error)
     }
 
     async fn purge(&self, claim: &PurgeClaim) -> Result<bool, SweepError> {
@@ -192,9 +224,10 @@ impl Sweeper {
     }
 
     async fn delete_orphans(&self, shutdown: &CancellationToken) -> Result<u64, SweepError> {
-        let Some(_lock) = self.store.lock_orphans().await? else {
+        let Some(mut lock) = self.store.lock_orphans().await? else {
             return Ok(0);
         };
+        let listed_at = self.clock.now();
         let Some(cutoff) = time::Duration::try_from(self.config.orphan_grace)
             .ok()
             .and_then(|grace| self.clock.now().checked_sub(grace))
@@ -224,7 +257,7 @@ impl Sweeper {
                     }
                 }
             }
-            for key in self.store.unreferenced(&found).await? {
+            for key in lock.unreferenced(&found, listed_at).await? {
                 let key = BlobKey::new(key).map_err(BlobError::from)?;
                 match self.blobs.delete(&key).await {
                     Ok(()) => deleted += 1,

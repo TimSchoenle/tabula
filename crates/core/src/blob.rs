@@ -240,6 +240,18 @@ pub trait BlobStore: Send + Sync {
     /// The first failure, after every other blob under the prefix was still attempted; a retry
     /// deletes what is left.
     async fn delete_prefix(&self, prefix: &BlobKey) -> Result<u64, BlobError>;
+
+    /// Deletes what writes that never finished left behind for longer than `max_age`, and
+    /// returns how much it removed. Those leftovers can hold subject data, so the sweeper calls
+    /// this on every pass. A store that leaves nothing behind keeps the default, which does
+    /// nothing.
+    ///
+    /// # Errors
+    /// The first failure, after the rest were still attempted.
+    async fn sweep_temporaries(&self, max_age: std::time::Duration) -> Result<u64, BlobError> {
+        let _ = max_age;
+        Ok(0)
+    }
 }
 
 #[cfg(test)]

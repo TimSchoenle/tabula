@@ -311,9 +311,11 @@ pub trait JobStore: Send + Sync {
     /// never cancellable.
     async fn cancel_job(&self, job: JobId, now: OffsetDateTime) -> Result<(), StoreError>;
 
-    /// Cancels `subject`'s export jobs that have not ended and makes the artifacts of every one
-    /// of them unreadable (`purged_at` set, keys dropped). Returns every export job of the
-    /// subject, ended or not, so the caller can delete their blobs.
+    /// Cancels `subject`'s export jobs that have not ended, cancels the failed ones so they are
+    /// never resumed or retried, makes the artifacts of every one of them unreadable
+    /// (`purged_at` set, keys dropped) and cancels their queued deliveries. Returns every export
+    /// job of the subject, ended or not, so the caller can delete their blobs. A delivery
+    /// already leased may still run.
     async fn end_subject_exports(
         &self,
         subject: &SubjectRef,
@@ -371,6 +373,17 @@ pub trait JobStore: Send + Sync {
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<BlobSweep>, StoreError>;
+
+    /// Reserves `sweep` before its blobs are deleted, under the same lock that guards resuming
+    /// and retrying the job. `false` when the job is no longer due, because it was resumed,
+    /// retried or swept by another worker since it was listed; the caller then deletes nothing.
+    /// Once reserved, the job never resumes from its parts, even if the delete fails and is
+    /// retried.
+    async fn begin_blob_sweep(
+        &self,
+        sweep: BlobSweep,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
 
     /// Records that `sweep` ran. A sweep another worker already recorded changes nothing.
     async fn record_blob_sweep(

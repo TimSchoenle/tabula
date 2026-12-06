@@ -251,7 +251,9 @@ impl PgJobStore {
         let granted = if ticket.expires_at > now {
             sqlx::query!(
                 r#"UPDATE dsr.artifacts a
-                   SET downloads = a.downloads + 1, last_download_at = $2,
+                   SET downloads = a.downloads + 1,
+                       -- Never backwards: concurrent redemptions commit in any order.
+                       last_download_at = GREATEST(a.last_download_at, $2),
                        first_download_at = COALESCE(a.first_download_at, $2)
                    FROM dsr.jobs j
                    WHERE a.id = $1 AND j.id = a.job_id AND j.subject_ref = $3
@@ -318,8 +320,9 @@ impl PgJobStore {
         Ok(())
     }
 
-    /// Purges a job's artifacts now and returns how many were. Dropping the wrapped keys makes
-    /// the blobs unreadable at once; the sweeper deletes the blobs themselves.
+    /// Purges a job's artifacts now and returns how many were, and cancels its queued delivery.
+    /// Dropping the wrapped keys makes the blobs unreadable at once; the sweeper deletes the
+    /// blobs themselves.
     ///
     /// # Errors
     /// [`StoreError::Backend`].
@@ -351,6 +354,17 @@ impl PgJobStore {
         .await
         .map_err(backend)?
         .rows_affected();
+        // The subject must not be told about an export that can no longer be opened. A
+        // delivery already leased is past stopping.
+        sqlx::query!(
+            "UPDATE dsr.tasks SET status = 'cancelled', updated_at = $2
+             WHERE job_id = $1 AND phase = 'deliver' AND status = 'queued'",
+            job.as_uuid(),
+            now,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
         tx.commit().await.map_err(backend)?;
         Ok(purged)
     }
@@ -388,7 +402,33 @@ impl PgJobStore {
     ) -> Result<(JobStatus, u64), StoreError> {
         // Before reading the status: a resume that wins this row leaves it running, which the
         // cancel below then sees.
-        let withdrawn = sqlx::query!(
+        let mut withdrawn = self.withdraw_resumable(job, resumable, now).await?;
+        let before = self.job(job).await?.ok_or(StoreError::JobNotFound(job))?;
+        // Cancelling first: a job that succeeds in between is left alone by the cancel and has
+        // its artifacts purged, so neither order leaves a downloadable export behind.
+        if !before.status.is_terminal() {
+            self.cancel_job(job, now).await?;
+            // A running job may have failed resumably before the cancel reached it, which then
+            // changed nothing; withdrawing again keeps it from being resumed.
+            withdrawn += self.withdraw_resumable(job, resumable, now).await?;
+        }
+        let purged = self.purge_artifacts(job, now).await?;
+        let found = if withdrawn > 0 {
+            JobStatus::Running
+        } else {
+            before.status
+        };
+        Ok((found, purged))
+    }
+
+    /// Cancels `job` if it failed with the `resumable` marker; returns whether it did.
+    async fn withdraw_resumable(
+        &self,
+        job: JobId,
+        resumable: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, StoreError> {
+        Ok(sqlx::query!(
             "UPDATE dsr.jobs SET status = 'cancelled', error = NULL, updated_at = $3
              WHERE id = $1 AND kind = 'export' AND status = 'failed' AND error = $2",
             job.as_uuid(),
@@ -398,20 +438,7 @@ impl PgJobStore {
         .execute(&self.pool)
         .await
         .map_err(backend)?
-        .rows_affected();
-        let before = self.job(job).await?.ok_or(StoreError::JobNotFound(job))?;
-        // Cancelling first: a job that succeeds in between is left alone by the cancel and has
-        // its artifacts purged, so neither order leaves a downloadable export behind.
-        if !before.status.is_terminal() {
-            self.cancel_job(job, now).await?;
-        }
-        let purged = self.purge_artifacts(job, now).await?;
-        let found = if withdrawn > 0 {
-            JobStatus::Running
-        } else {
-            before.status
-        };
-        Ok((found, purged))
+        .rows_affected())
     }
 
     /// [`Self::cancel_or_purge`] for every export of `subject`, for a host that erases them.
@@ -476,11 +503,16 @@ impl PgJobStore {
             let resumed = sqlx::query_scalar!(
                 "WITH job AS (
                      SELECT j.id FROM dsr.jobs j
-                     WHERE j.id = $1 AND j.status = 'failed' AND j.error = $2 AND j.blob_sweeps = 0
+                     WHERE j.id = $1 AND j.status = 'failed' AND j.error = $2
+                       AND j.blob_sweeps = 0 AND NOT j.blob_sweep_begun
                        AND NOT EXISTS (
                            SELECT 1 FROM dsr.jobs other
                            WHERE other.kind = 'export' AND other.subject_ref = $3
                              AND other.status IN ('queued', 'running'))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM dsr.jobs newer
+                           WHERE newer.kind = 'export' AND newer.subject_ref = $3
+                             AND (newer.created_at, newer.id) > (j.created_at, j.id))
                      FOR UPDATE
                  ), task AS (
                      UPDATE dsr.tasks t
@@ -527,10 +559,35 @@ impl PgJobStore {
 
 /// Holds the advisory lock for as long as its transaction lives.
 struct PgOrphanLock {
-    _tx: Transaction<'static, Postgres>,
+    tx: Transaction<'static, Postgres>,
 }
 
-impl OrphanLock for PgOrphanLock {}
+#[async_trait]
+impl OrphanLock for PgOrphanLock {
+    async fn unreferenced(
+        &mut self,
+        keys: &[String],
+        listed_at: OffsetDateTime,
+    ) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar!(
+            r#"SELECT k.key AS "key!" FROM unnest($1::text[]) AS k (key)
+               WHERE NOT EXISTS (SELECT 1 FROM dsr.parts p WHERE p.blob_key = k.key)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM dsr.artifacts a
+                     WHERE a.blob_key = k.key
+                       AND (a.blob_deleted_at IS NULL OR a.blob_deleted_at >= $2))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM dsr.jobs j
+                     WHERE j.id::text = split_part(k.key, '/', 2)
+                       AND j.status IN ('queued', 'running'))"#,
+            keys,
+            listed_at,
+        )
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(backend)
+    }
+}
 
 #[async_trait]
 impl ArtifactStore for PgJobStore {
@@ -616,24 +673,6 @@ impl ArtifactStore for PgJobStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(backend)?;
-        Ok(locked.then(|| Box::new(PgOrphanLock { _tx: tx }) as Box<dyn OrphanLock>))
-    }
-
-    async fn unreferenced(&self, keys: &[String]) -> Result<Vec<String>, StoreError> {
-        sqlx::query_scalar!(
-            r#"SELECT k.key AS "key!" FROM unnest($1::text[]) AS k (key)
-               WHERE NOT EXISTS (SELECT 1 FROM dsr.parts p WHERE p.blob_key = k.key)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM dsr.artifacts a
-                     WHERE a.blob_key = k.key AND a.blob_deleted_at IS NULL)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM dsr.jobs j
-                     WHERE j.id::text = split_part(k.key, '/', 2)
-                       AND j.status IN ('queued', 'running'))"#,
-            keys,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(backend)
+        Ok(locked.then(|| Box::new(PgOrphanLock { tx }) as Box<dyn OrphanLock>))
     }
 }

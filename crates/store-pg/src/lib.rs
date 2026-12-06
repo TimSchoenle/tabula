@@ -20,6 +20,7 @@ mod restrictions;
 
 use std::any::Any;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -46,7 +47,18 @@ const REAP_BATCH: i64 = 64;
 /// The [`StoreTx`] of [`PgJobStore`]: a Postgres transaction, reachable with [`transaction`].
 pub struct PgStoreTx {
     tx: Transaction<'static, Postgres>,
+    /// The database it runs on, so a store over another database refuses it.
+    database: Arc<str>,
+    role: TxRole,
     finalized: bool,
+}
+
+/// Which `begin` opened a transaction, so each `commit` takes only its own: a finalizer's writes
+/// must not commit without its task, whichever entry point they reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxRole {
+    Finalize,
+    Restriction,
 }
 
 impl StoreTx for PgStoreTx {
@@ -67,10 +79,74 @@ pub fn transaction(tx: &mut dyn StoreTx) -> Option<&mut Transaction<'static, Pos
         .map(|store_tx| &mut store_tx.tx)
 }
 
-fn pg_store_tx(tx: &mut dyn StoreTx) -> Result<&mut PgStoreTx, StoreError> {
-    tx.as_any()
-        .downcast_mut::<PgStoreTx>()
-        .ok_or_else(|| corrupt("not a Postgres store transaction"))
+/// Where a pool connects, as a name two pools on the same database share.
+fn database_of(pool: &PgPool) -> Arc<str> {
+    let options = pool.connect_options();
+    let location = options.get_socket().map_or_else(
+        || format!("{}:{}", options.get_host(), options.get_port()),
+        |socket| format!("{}:{}", socket.display(), options.get_port()),
+    );
+    format!("{location}/{}", options.get_database().unwrap_or_default()).into()
+}
+
+impl PgJobStore {
+    fn begin_tx(&self, tx: Transaction<'static, Postgres>, role: TxRole) -> PgStoreTx {
+        PgStoreTx {
+            tx,
+            database: Arc::clone(&self.database),
+            role,
+            finalized: false,
+        }
+    }
+
+    /// The store transaction inside `tx`, refused when another database's store opened it.
+    fn own_tx<'a>(&self, tx: &'a mut dyn StoreTx) -> Result<&'a mut PgStoreTx, StoreError> {
+        let store_tx = tx
+            .as_any()
+            .downcast_mut::<PgStoreTx>()
+            .ok_or_else(|| corrupt("not a Postgres store transaction"))?;
+        if store_tx.database != self.database {
+            return Err(corrupt("a transaction opened on another database"));
+        }
+        Ok(store_tx)
+    }
+
+    /// Takes back a transaction for commit, refused when another database's store or the other
+    /// `begin` opened it.
+    fn own_boxed_tx(&self, tx: Box<dyn StoreTx>, role: TxRole) -> Result<PgStoreTx, StoreError> {
+        let store_tx = tx
+            .into_any()
+            .downcast::<PgStoreTx>()
+            .map_err(|_| corrupt("not a Postgres store transaction"))?;
+        if store_tx.database != self.database {
+            return Err(corrupt("a transaction opened on another database"));
+        }
+        if store_tx.role != role {
+            return Err(corrupt(match role {
+                TxRole::Finalize => "a restriction transaction cannot commit a finalize",
+                TxRole::Restriction => "a finalize transaction commits through JobStore::commit",
+            }));
+        }
+        Ok(*store_tx)
+    }
+
+    /// Cancels `subject`'s failed exports, so none is resumed or retried.
+    async fn withdraw_failed_exports(
+        &self,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query!(
+            "UPDATE dsr.jobs SET status = 'cancelled', updated_at = $2
+             WHERE kind = 'export' AND subject_ref = $1 AND status = 'failed'",
+            subject.as_str(),
+            now,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
 }
 
 /// Runs this crate's migrations.
@@ -113,6 +189,7 @@ impl Default for PgStoreConfig {
 #[derive(Debug)]
 pub struct PgJobStore {
     pool: PgPool,
+    database: Arc<str>,
     config: PgStoreConfig,
     listener: Mutex<Option<PgListener>>,
 }
@@ -122,6 +199,7 @@ impl PgJobStore {
     #[must_use]
     pub fn new(pool: PgPool, config: PgStoreConfig) -> Self {
         Self {
+            database: database_of(&pool),
             pool,
             config,
             listener: Mutex::new(None),
@@ -999,15 +1077,23 @@ impl PgJobStore {
     /// [`StoreError::Backend`].
     pub async fn retry_job(&self, job: JobId, now: OffsetDateTime) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        let failed = sqlx::query_scalar!(
-            "SELECT id FROM dsr.jobs WHERE id = $1 AND status = 'failed' FOR UPDATE",
+        let failed = sqlx::query!(
+            "SELECT kind, singleton_class, blob_sweep_begun FROM dsr.jobs
+             WHERE id = $1 AND status = 'failed' FOR UPDATE",
             job.as_uuid(),
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?;
-        if failed.is_none() {
+        let Some(failed) = failed else {
             return Ok(false);
+        };
+        if failed.kind == JobKind::Export.as_str() && failed.blob_sweep_begun {
+            // Its parts may be gone, so the export starts over from planning.
+            self.replan(&mut tx, job, &failed.singleton_class, now)
+                .await?;
+            tx.commit().await.map_err(backend)?;
+            return Ok(true);
         }
         // A held task stays held; the lowest level still owing work is released below, as a
         // completion would.
@@ -1057,6 +1143,55 @@ impl PgJobStore {
         notify(&mut tx, job.as_uuid()).await?;
         tx.commit().await.map_err(backend)?;
         Ok(true)
+    }
+
+    /// Drops a locked failed job's tasks and parts and queues a fresh plan task, as creating it
+    /// did. Leftover blobs under its prefix are swept once it ends again.
+    async fn replan(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        job: JobId,
+        class: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query!("DELETE FROM dsr.parts WHERE job_id = $1", job.as_uuid())
+            .execute(&mut **tx)
+            .await
+            .map_err(backend)?;
+        sqlx::query!("DELETE FROM dsr.tasks WHERE job_id = $1", job.as_uuid())
+            .execute(&mut **tx)
+            .await
+            .map_err(backend)?;
+        let ctx = sqlx::query!(
+            "UPDATE dsr.jobs
+             SET status = 'queued', error = NULL, finished_at = NULL, blob_sweeps = 0,
+                 blob_sweep_retry_at = NULL, blob_sweep_begun = false, tasks_total = 1,
+                 tasks_done = 0, in_flight = 0, updated_at = $2
+             WHERE id = $1
+             RETURNING priority, deadline, max_attempts",
+            job.as_uuid(),
+            now,
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(backend)?;
+        let ctx = JobCtx {
+            id: job.as_uuid(),
+            priority: ctx.priority,
+            deadline: ctx.deadline,
+            max_attempts: ctx.max_attempts,
+        };
+        let plan = TaskRow {
+            id: TaskId::new().as_uuid(),
+            phase: TaskPhase::Plan,
+            class,
+            section: None,
+            partition: None,
+            seq: 0,
+            level: 0,
+        };
+        insert_task(tx, &ctx, plan, now).await?;
+        notify(tx, ctx.id).await
     }
 
     /// The job's tasks, by phase then section, for an operator following its progress.
@@ -1380,6 +1515,13 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         }
         let phase = TaskPhase::parse(&locked.phase).ok_or_else(|| corrupt(&locked.phase))?;
         let kind = JobKind::parse(&locked.kind).ok_or_else(|| corrupt(&locked.kind))?;
+        // A finalize commits the host's writes with its task, so it settles only through
+        // `complete_finalize`; settling it here would succeed the job without them.
+        if phase == TaskPhase::Finalize {
+            return Err(corrupt(
+                "a finalize task completes through complete_finalize",
+            ));
+        }
         // Singletons are enqueued by `advance`; a caller may only fan out into the next phase.
         if let Some(bad) = done
             .next
@@ -1389,6 +1531,14 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             return Err(corrupt(format!(
                 "a {} task cannot enqueue a {} task",
                 phase.as_str(),
+                bad.phase.as_str()
+            )));
+        }
+        // A fan-out task is unique per section and seq; without a section the index cannot
+        // tell two apart, and its part would not parse back.
+        if let Some(bad) = done.next.iter().find(|t| t.section.is_none()) {
+            return Err(corrupt(format!(
+                "a {} task must name a section",
                 bad.phase.as_str()
             )));
         }
@@ -1525,7 +1675,9 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     }
 
     async fn reap(&self, now: OffsetDateTime) -> Result<ReapReport, StoreError> {
-        // Queued tasks a cancel skipped because a claim held them; see `cancel_queued`.
+        // Queued tasks a cancel skipped because a claim held them; see `cancel_queued`. The job
+        // row is share-locked too: `retry_job` locks it before requeueing, so a retry either
+        // waits for this cancel and requeues the task, or holds the job and the task is skipped.
         let stranded = sqlx::query!(
             "UPDATE dsr.tasks SET status = 'cancelled', updated_at = $1
              WHERE id IN (
@@ -1533,6 +1685,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
                  WHERE t.status = 'queued' AND j.status NOT IN ('queued', 'running')
                    AND NOT (j.status = 'succeeded' AND t.phase = 'deliver')
                  FOR UPDATE OF t SKIP LOCKED
+                 FOR SHARE OF j SKIP LOCKED
              )",
             now,
         )
@@ -1690,6 +1843,27 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             .collect()
     }
 
+    async fn begin_blob_sweep(
+        &self,
+        sweep: BlobSweep,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        // The row lock serialises this with `resume_failed_assembly` and `retry_job`, which
+        // clear `finished_at` only while no sweep has begun.
+        let begun = sqlx::query!(
+            "UPDATE dsr.jobs SET blob_sweep_begun = true, updated_at = $3
+             WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL",
+            sweep.job.as_uuid(),
+            i32::try_from(sweep.done).unwrap_or(i32::MAX),
+            now,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?
+        .rows_affected();
+        Ok(begun > 0)
+    }
+
     async fn record_blob_sweep(
         &self,
         sweep: BlobSweep,
@@ -1735,6 +1909,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         subject: &SubjectRef,
         now: OffsetDateTime,
     ) -> Result<Vec<JobId>, StoreError> {
+        // Before reading the statuses: a failed export could otherwise be resumed or retried
+        // over the erased subject's parts. A resume that wins leaves its job running, which the
+        // cancel below then ends.
+        self.withdraw_failed_exports(subject, now).await?;
         let jobs = sqlx::query!(
             "SELECT id, status FROM dsr.jobs
              WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
@@ -1753,15 +1931,14 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             self.purge_artifacts(id, now).await?;
             ended.push(id);
         }
+        // A job read as running may have failed before its cancel, which then changed nothing.
+        self.withdraw_failed_exports(subject, now).await?;
         Ok(ended)
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError> {
         let tx = self.pool.begin().await.map_err(backend)?;
-        Ok(Box::new(PgStoreTx {
-            tx,
-            finalized: false,
-        }))
+        Ok(Box::new(self.begin_tx(tx, TxRole::Finalize)))
     }
 
     async fn forget_subject(
@@ -1769,7 +1946,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         tx: &mut dyn StoreTx,
         subject: &SubjectRef,
     ) -> Result<u64, StoreError> {
-        let tx = pg_store_tx(tx)?;
+        let tx = self.own_tx(tx)?;
         sqlx::query!(
             "DELETE FROM dsr.download_tickets WHERE subject_ref = $1",
             subject.as_str(),
@@ -1795,7 +1972,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         lease_id: LeaseId,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
-        let store_tx = pg_store_tx(tx)?;
+        let store_tx = self.own_tx(tx)?;
+        if store_tx.role != TxRole::Finalize {
+            return Err(corrupt("a restriction transaction cannot complete a task"));
+        }
         let Some(locked) = lock_task(&mut store_tx.tx, task.as_uuid(), Wait::Block).await? else {
             return Ok(Settle::LeaseLost);
         };
@@ -1834,18 +2014,14 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         Ok(Settle::Applied)
     }
 
-    async fn commit(&self, mut tx: Box<dyn StoreTx>) -> Result<(), StoreError> {
-        let store_tx = pg_store_tx(tx.as_mut())?;
+    async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError> {
+        let store_tx = self.own_boxed_tx(tx, TxRole::Finalize)?;
         if !store_tx.finalized {
             // Dropping the transaction rolls it back.
             return Err(corrupt(
                 "a finalize transaction must complete its task before it commits",
             ));
         }
-        let any: Box<dyn Any> = tx.into_any();
-        let store_tx = any
-            .downcast::<PgStoreTx>()
-            .map_err(|_| corrupt("not a Postgres store transaction"))?;
         store_tx.tx.commit().await.map_err(backend)
     }
 
@@ -1856,11 +2032,16 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             tokio::time::sleep_until(deadline).await;
             return;
         };
-        if guard.is_none()
-            && let Ok(mut listener) = PgListener::connect_with(&self.pool).await
-            && listener.listen(NOTIFY_CHANNEL).await.is_ok()
-        {
-            *guard = Some(listener);
+        if guard.is_none() {
+            // Bounded like the wait itself: a stalled connect returns at the deadline.
+            let setup = async {
+                let mut listener = PgListener::connect_with(&self.pool).await?;
+                listener.listen(NOTIFY_CHANNEL).await?;
+                Ok::<_, sqlx::Error>(listener)
+            };
+            if let Ok(Ok(listener)) = tokio::time::timeout_at(deadline, setup).await {
+                *guard = Some(listener);
+            }
         }
         if let Some(listener) = guard.as_mut() {
             match tokio::time::timeout_at(deadline, listener.recv()).await {
