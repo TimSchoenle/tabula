@@ -420,8 +420,9 @@ struct TestSection {
     timeout: Option<Duration>,
     /// The estimated costs of the partitions `plan` returns.
     costs: Vec<u64>,
-    /// The class `task_class` answers with, for tasks costing more than 1.
+    /// The class `task_class` answers with, for tasks costing more than `class_above`.
     class: Option<TaskClass>,
+    class_above: u64,
 }
 
 impl TestSection {
@@ -442,6 +443,7 @@ impl TestSection {
             timeout: None,
             costs: Vec::new(),
             class: None,
+            class_above: 1,
         })
     }
 
@@ -487,7 +489,7 @@ impl Section for TestSection {
     }
 
     fn task_class(&self, cost: u64) -> Option<TaskClass> {
-        self.class.clone().filter(|_| cost > 1)
+        self.class.clone().filter(|_| cost > self.class_above)
     }
 
     async fn plan(
@@ -1625,4 +1627,44 @@ async fn a_section_class_overrides_the_cost_split() {
             (TaskPhase::Extract, class("extract.heavy"))
         ]
     );
+}
+
+/// Erase tasks cost 1: a section that names a class for that cost moves them onto it, and one
+/// that answers `None` leaves them on the configured class for cost 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erase_plan_puts_each_task_on_its_section_class() {
+    for (class_above, expected) in [(0, class("erase.api")), (1, class("extract.light"))] {
+        let mut section =
+            Arc::into_inner(TestSection::new(Behaviour::Rows(0))).expect("sole owner");
+        section.class = Some(class("erase.api"));
+        section.class_above = class_above;
+        let eraser = Countdown {
+            remaining: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let registry = SectionRegistry::new(vec![Arc::new(section) as Arc<dyn Section>])
+            .expect("one section")
+            .with_erasers(vec![Arc::new(eraser) as Arc<dyn SectionEraser>])
+            .expect("one eraser");
+        let task = ClaimedTask {
+            kind: JobKind::Erase,
+            ..plan_task()
+        };
+        let h = start_with(
+            scratch(),
+            FakeStore::new(vec![task], Beat::Extend),
+            registry,
+            None,
+            1,
+            Duration::from_secs(1),
+        );
+        h.until("a settled plan", |s| !s.calls().is_empty()).await;
+        let store = h.stop().await;
+        assert!(
+            matches!(store.calls().as_slice(), [Call::Complete(_)]),
+            "{:?}",
+            store.calls()
+        );
+        assert_eq!(*store.enqueued.lock().expect("lock"), vec![expected]);
+    }
 }
