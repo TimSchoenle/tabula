@@ -17,6 +17,7 @@
 //! Queries are checked at compile time against this crate's own offline cache in `.sqlx/`.
 
 mod artifacts;
+mod export;
 mod ledger;
 mod restrictions;
 
@@ -40,6 +41,10 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub use artifacts::{ArtifactSummary, ResumeReport};
+pub use export::{
+    CHECKSUM_FILE, MigrationFormat, SqlMigration, UnknownMigrationFormat, export_migrations,
+    migrations,
+};
 
 /// Channel notified whenever tasks are enqueued.
 pub const NOTIFY_CHANNEL: &str = "tabula_tasks";
@@ -164,15 +169,21 @@ impl PgJobStore {
 /// `sqlx::migrate!` must use the same schema and table name.
 ///
 /// Run it before any host migration that refers to schema `tabula` (a `GRANT`, say): this creates
-/// the schema.
+/// the schema. A host that runs migrations with its own tool exports them with
+/// [`export_migrations`] instead, and never calls this.
 ///
 /// # Errors
 /// Returns the migration error from sqlx.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
-    let mut migrator = sqlx::migrate!("./migrations");
+    let mut migrator = migrator();
     migrator.create_schema("tabula");
     migrator.dangerous_set_table_name("tabula._sqlx_migrations");
     migrator.run(pool).await
+}
+
+/// The migrations embedded at compile time.
+fn migrator() -> sqlx::migrate::Migrator {
+    sqlx::migrate!("./migrations")
 }
 
 /// Tuning for [`PgJobStore`].

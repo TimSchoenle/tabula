@@ -4,6 +4,31 @@
 //! download grant), and every later read, sweep and purge goes to the recorded store. A placement
 //! policy therefore only decides where *new* blobs go: changing it, or adding a store, never
 //! strands a blob written earlier.
+//!
+//! Policies compose. Parts on local disk, volumes spread over two buckets, the second one
+//! taking twice the share of the first:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use tabula_core::placement::{ByClass, Shards};
+//! use tabula_core::{BlobClass, JobId, PlaceRequest, Placement, Single, StoreId};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let id = |name: &str| StoreId::new(name);
+//! let buckets = Shards::new([(id("eu-a")?, 1), (id("eu-b")?, 2)])?;
+//! let placement = ByClass::new(Arc::new(buckets))
+//!     .with(BlobClass::Part, Arc::new(Single(id("local")?)));
+//!
+//! let job = JobId::new();
+//! let part = placement.place(&PlaceRequest::new(BlobClass::Part, job));
+//! assert_eq!(part.store.as_str(), "local");
+//! let volume = placement.place(&PlaceRequest::new(BlobClass::Deliverable, job));
+//! assert!(["eu-a", "eu-b"].contains(&volume.store.as_str()));
+//! // Every volume of a job goes to the same bucket while the weights stay the same.
+//! assert_eq!(placement.place(&PlaceRequest::new(BlobClass::Deliverable, job)), volume);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt;

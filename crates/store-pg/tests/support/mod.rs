@@ -138,6 +138,15 @@ async fn sweep(base_url: &str) {
 
 /// Creates a fresh database with the `tabula` schema migrated, and returns a pool on it.
 pub(crate) async fn fresh_pool() -> PgPool {
+    let pool = empty_pool().await;
+    tabula_store_pg::migrate(&pool)
+        .await
+        .expect("migrate tabula schema");
+    pool
+}
+
+/// Creates a fresh database with nothing in it, and returns a pool on it.
+pub(crate) async fn empty_pool() -> PgPool {
     let shared = shared().await;
     let name = format!("{DB_PREFIX}{}_{}", unix_secs(), Uuid::new_v4().simple());
     let mut admin = PgConnection::connect(&format!("{}/postgres", shared.base_url))
@@ -148,13 +157,9 @@ pub(crate) async fn fresh_pool() -> PgPool {
         .await
         .expect("create database");
     admin.close().await.ok();
-    let pool = PgPoolOptions::new()
+    PgPoolOptions::new()
         .max_connections(16)
         .connect(&format!("{}/{name}", shared.base_url))
         .await
-        .expect("connect test database");
-    tabula_store_pg::migrate(&pool)
-        .await
-        .expect("migrate tabula schema");
-    pool
+        .expect("connect test database")
 }

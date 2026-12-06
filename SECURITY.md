@@ -18,6 +18,9 @@ backport to. A fix lands on `main` and goes out in the next tag, and the remedy 
 
 ## What a report is about
 
+[docs/threat-model.md](docs/threat-model.md) describes what the engine protects and what it
+leaves to the host.
+
 The engine handles personal data on behalf of its host, so the failures that matter are the ones
 that expose that data or misreport what happened to it:
 

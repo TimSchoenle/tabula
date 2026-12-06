@@ -48,6 +48,17 @@ impl AesKeyRing {
     /// Builds a ring from base64 keys by id. An id with a blank key counts as not set, so a
     /// deployment can declare a slot for the next key before filling it.
     ///
+    /// ```
+    /// use secrecy::SecretString;
+    /// use tabula_archive::AesKeyRing;
+    ///
+    /// // In production, 32 random bytes each (`openssl rand -base64 32`), from a secret store.
+    /// let current = SecretString::from("Y3VycmVudCBrZXktZW5jcnlwdGlvbiBrZXkgMjAyNiE=");
+    /// let previous = SecretString::from("cHJldmlvdXMga2V5LWVuY3J5cHRpb24ga2V5IDIwMjU=");
+    /// let ring = AesKeyRing::from_base64("2026", [("2026", &current), ("2025", &previous)])?;
+    /// # Ok::<(), tabula_archive::InvalidKeyRing>(())
+    /// ```
+    ///
     /// # Errors
     /// [`InvalidKeyRing`] when the current key is missing, or any key is malformed or a
     /// placeholder.

@@ -54,7 +54,7 @@ stable, and the crates are not published: depend on a git tag.
 | `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left; both get an `EraseContext`. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
 | `Finisher` | runtime | `assemble` turns a job's parts into deliverables, usually through `tabula_archive::assemble`, which writes sealed volumes. `deliver` tells the subject (the "delivery" step). |
 | `Finalizer` | runtime | An erasure's last phase: the host's final writes (delete the account, write a ledger entry), in the store's transaction, together with `JobStore::complete_finalize`. |
-| `KeyProvider` | core | Wraps and unwraps the data keys under the host's key-encryption keys: one per volume, and one per export job that seals its extracted parts at rest (`Worker::with_part_keys`). `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation. |
+| `KeyProvider` | core | Wraps and unwraps the data keys under the host's key-encryption keys: one per volume, and one per export job that seals its extracted parts at rest (`Worker::with_part_keys`). `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation, and `ReloadingKeyRing` loads one from a mounted Secret and picks up changes without a restart (see [Keys](#keys)). |
 | `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
 | `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
 
@@ -159,6 +159,23 @@ A host that must not compile
 `tabula-store-pg`'s checked queries (a tool binary, say) can embed the same directory with
 `sqlx::migrate!` and the same schema and table name.
 
+A host that runs migrations with Flyway, Liquibase or Atlas exports them instead:
+`tabula_store_pg::export_migrations(dir, format)`, or
+`cargo run -p tabula-store-pg --example export_migrations -- flyway <dir>`, writes the SQL files
+and a `SHA384SUMS`. Use one way per database: the two keep separate histories. See
+[docs/operations.md](docs/operations.md#migrations).
+
+### Keys
+
+A `KeyProvider` wraps every data key. `ReloadingKeyRing::open(KeyRingDir::new(path))` reads a
+ring from a directory, one base64 AES-256 key per file named by its id and a file `current`
+naming the key that wraps, which is the layout of a mounted Kubernetes Secret.
+`ReloadingKeyRing::watch` reloads it on an interval: a changed Secret takes effect without a
+restart, and a reload that fails keeps the ring in use and counts
+`tabula_key_ring_reloads_total{outcome="failed"}`. Rotate in two steps, add the key and then make
+it current once every process has it, as [docs/operations.md](docs/operations.md#rotating)
+describes.
+
 ### Worker profiles
 
 A `WorkerProfile` is what one process claims: task classes, concurrency, the largest partition
@@ -228,6 +245,15 @@ A `Finisher` gets the `BlobStores`: it reads each part from `blobs.get(&part.rec
 writes volumes where `blobs.place` puts a `Deliverable`, recording that store on each
 `NewArtifact`; `tabula_archive::assemble` does both. To open a volume, pass
 `blobs.get(&grant.store)` to `open_volume`.
+
+## Further reading
+
+- [docs/format.md](docs/format.md): the byte layout of volumes, parts, wrapped keys and the
+  manifest.
+- [docs/threat-model.md](docs/threat-model.md): what the engine protects, against whom, and what
+  it leaves to the host.
+- [docs/operations.md](docs/operations.md): key rotation, migrations with external tools,
+  upgrades, and data an older release left behind.
 
 ## Contributing
 
