@@ -8,8 +8,9 @@
 
 use std::io;
 
+use aead_stream::{NewStream as _, StreamBE32, StreamPrimitive as _};
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead as _, Nonce, Payload};
+use aes_gcm::aead::Payload;
 use bytes::{Bytes, BytesMut};
 use dsr_core::{ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, KeyProvider, WrappedKey};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
@@ -52,30 +53,62 @@ enum Position {
 }
 
 /// The STREAM state shared by both directions.
+///
+/// The nonce layout, `prefix || counter as u32 BE || last-chunk flag`, is `aead-stream`'s
+/// `StreamBE32`; what is kept here is only the position of the next chunk.
 struct Framing {
-    cipher: Aes256Gcm,
+    stream: StreamBE32<Aes256Gcm>,
     aad: [u8; 20],
-    prefix: [u8; PREFIX],
     /// `None` once the counter space is used up, so no nonce can repeat.
     counter: Option<u32>,
 }
 
 impl Framing {
-    fn next_nonce(&mut self, position: Position) -> io::Result<Nonce<Aes256Gcm>> {
+    fn new(cipher: Aes256Gcm, prefix: [u8; PREFIX], aad: [u8; 20], counter: u32) -> Self {
+        Self {
+            stream: StreamBE32::from_aead(cipher, &prefix.into()),
+            aad,
+            counter: Some(counter),
+        }
+    }
+
+    /// The position of the next chunk, advancing past it.
+    fn advance(&mut self) -> io::Result<u32> {
         let counter = self
             .counter
             .ok_or_else(|| io::Error::other("the volume has too many chunks"))?;
         self.counter = counter.checked_add(1);
-        let [p0, p1, p2, p3, p4, p5, p6] = self.prefix;
-        let [c0, c1, c2, c3] = counter.to_be_bytes();
-        let last = u8::from(position == Position::Last);
-        Ok([p0, p1, p2, p3, p4, p5, p6, c0, c1, c2, c3, last].into())
+        Ok(counter)
+    }
+
+    fn seal_next(&mut self, chunk: &[u8], position: Position) -> io::Result<Vec<u8>> {
+        let counter = self.advance()?;
+        let payload = Payload {
+            msg: chunk,
+            aad: &self.aad,
+        };
+        self.stream
+            .encrypt(counter, position == Position::Last, payload)
+            .map_err(|_| io::Error::other("a chunk could not be sealed"))
+    }
+
+    fn open_next(&mut self, chunk: &[u8], position: Position) -> io::Result<Bytes> {
+        let counter = self.advance()?;
+        let payload = Payload {
+            msg: chunk,
+            aad: &self.aad,
+        };
+        self.stream
+            .decrypt(counter, position == Position::Last, payload)
+            .map(Bytes::from)
+            .map_err(|_| tampered())
     }
 }
 
 /// Seals a plaintext fed in pieces of any size.
 pub(crate) struct Sealer {
     framing: Framing,
+    prefix: [u8; PREFIX],
     buf: BytesMut,
     started: bool,
 }
@@ -86,13 +119,10 @@ impl Sealer {
         artifact: ArtifactId,
         volume: u32,
     ) -> Result<Self, WrongKeyLength> {
+        let prefix: [u8; PREFIX] = rand::rng().random();
         Ok(Self {
-            framing: Framing {
-                cipher: cipher_for(data_key)?,
-                aad: context(artifact, volume),
-                prefix: rand::rng().random(),
-                counter: Some(0),
-            },
+            framing: Framing::new(cipher_for(data_key)?, prefix, context(artifact, volume), 0),
+            prefix,
             buf: BytesMut::new(),
             started: false,
         })
@@ -117,19 +147,10 @@ impl Sealer {
 
     fn seal(&mut self, chunk: &[u8], position: Position, out: &mut Vec<u8>) -> io::Result<()> {
         if !self.started {
-            out.extend_from_slice(&self.framing.prefix);
+            out.extend_from_slice(&self.prefix);
             self.started = true;
         }
-        let nonce = self.framing.next_nonce(position)?;
-        let payload = Payload {
-            msg: chunk,
-            aad: &self.framing.aad,
-        };
-        let sealed = self
-            .framing
-            .cipher
-            .encrypt(&nonce, payload)
-            .map_err(|_| io::Error::other("a chunk could not be sealed"))?;
+        let sealed = self.framing.seal_next(chunk, position)?;
         out.extend_from_slice(&sealed);
         Ok(())
     }
@@ -270,12 +291,12 @@ pub async fn open_volume_range(
     let to = (prefix_len + (last + 1) * sealed_chunk).min(meta.bytes);
     let body = blobs.get_range(&key, from, to).await?;
     let opener = RangeOpener {
-        framing: Framing {
-            cipher: cipher_for(&data_key).map_err(|WrongKeyLength| OpenError::Key)?,
-            aad: context(sealed.artifact, sealed.volume),
+        framing: Framing::new(
+            cipher_for(&data_key).map_err(|WrongKeyLength| OpenError::Key)?,
             prefix,
-            counter: Some(counter),
-        },
+            context(sealed.artifact, sealed.volume),
+            counter,
+        ),
         body,
         buf: BytesMut::new(),
         index: first,
@@ -335,20 +356,19 @@ impl RangeOpener {
         }
         let take = self.buf.len().min(SEALED_CHUNK);
         let chunk = self.buf.split_to(take);
-        let nonce = self.framing.next_nonce(position)?;
-        let payload = Payload {
-            msg: &chunk,
-            aad: &self.framing.aad,
-        };
-        let opened = self.framing.cipher.decrypt(&nonce, payload);
+        let opened = self.framing.open_next(&chunk, position);
         self.done = self.index >= self.stop_after;
         self.index += 1;
-        opened.map(Bytes::from).map_err(|_| tampered())
+        opened
     }
 }
 
 struct Opener {
-    framing: Framing,
+    /// Until the nonce prefix is read, the cipher waiting for it.
+    cipher: Option<Aes256Gcm>,
+    /// Set once the nonce prefix is read.
+    framing: Option<Framing>,
+    aad: [u8; 20],
     body: ByteStream,
     buf: BytesMut,
     prefix_read: bool,
@@ -363,12 +383,9 @@ fn open_stream(
     volume: u32,
 ) -> Result<ByteStream, WrongKeyLength> {
     let opener = Opener {
-        framing: Framing {
-            cipher: cipher_for(data_key)?,
-            aad: context(artifact, volume),
-            prefix: [0; PREFIX],
-            counter: Some(0),
-        },
+        cipher: Some(cipher_for(data_key)?),
+        framing: None,
+        aad: context(artifact, volume),
         body,
         buf: BytesMut::new(),
         prefix_read: false,
@@ -392,8 +409,13 @@ impl Opener {
             if self.buf.len() < PREFIX {
                 return Err(tampered());
             }
-            let prefix = self.buf.split_to(PREFIX);
-            self.framing.prefix.copy_from_slice(&prefix);
+            let mut prefix = [0u8; PREFIX];
+            prefix.copy_from_slice(&self.buf.split_to(PREFIX));
+            let cipher = self
+                .cipher
+                .take()
+                .ok_or_else(|| io::Error::other("the volume's nonce prefix was read twice"))?;
+            self.framing = Some(Framing::new(cipher, prefix, self.aad, 0));
             self.prefix_read = true;
         }
         // One byte past the chunk tells whether another follows.
@@ -404,13 +426,11 @@ impl Opener {
         } else {
             (self.buf.split_to(SEALED_CHUNK), Position::Inner)
         };
-        let nonce = self.framing.next_nonce(position)?;
-        let payload = Payload {
-            msg: &chunk,
-            aad: &self.framing.aad,
-        };
-        let opened = self.framing.cipher.decrypt(&nonce, payload);
-        opened.map(Bytes::from).map_err(|_| tampered())
+        let framing = self
+            .framing
+            .as_mut()
+            .ok_or_else(|| io::Error::other("a chunk was read before the nonce prefix"))?;
+        framing.open_next(&chunk, position)
     }
 
     /// Reads until the buffer holds `len` bytes or the body ends.
@@ -704,30 +724,45 @@ mod tests {
     }
 
     /// Pins the nonce layout: a volume sealed before a change to it must still open afterwards.
+    /// Each chunk must equal plain AES-256-GCM under `prefix || counter BE || flag`, the layout
+    /// volumes were written with before `aead-stream` took over the framing.
     #[test]
     fn the_nonce_is_prefix_counter_and_flag() {
-        let mut framing = Framing {
-            cipher: cipher_for(&generate_data_key()).expect("cipher"),
-            aad: [0; 20],
-            prefix: [1, 2, 3, 4, 5, 6, 7],
-            counter: Some(0x0809_0a0b),
+        use aes_gcm::aead::{Aead as _, Nonce};
+
+        let key = generate_data_key();
+        let aad = [9u8; 20];
+        let mut framing = Framing::new(
+            cipher_for(&key).expect("cipher"),
+            [1, 2, 3, 4, 5, 6, 7],
+            aad,
+            0x0809_0a0b,
+        );
+        let reference = cipher_for(&key).expect("cipher");
+        let expect = |nonce: [u8; 12], msg: &[u8]| {
+            reference
+                .encrypt(&Nonce::<Aes256Gcm>::from(nonce), Payload { msg, aad: &aad })
+                .expect("seal")
         };
-        let inner = framing.next_nonce(Position::Inner).expect("nonce");
-        assert_eq!(inner[..], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0]);
-        let last = framing.next_nonce(Position::Last).expect("nonce");
-        assert_eq!(last[..], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 1]);
+
+        let inner = framing.seal_next(b"inner", Position::Inner).expect("seal");
+        assert_eq!(
+            inner,
+            expect([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0], b"inner")
+        );
+        let last = framing.seal_next(b"last", Position::Last).expect("seal");
+        assert_eq!(
+            last,
+            expect([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 1], b"last")
+        );
     }
 
     /// Pins nonce reuse: the counter must run out instead of wrapping to a nonce already used.
     #[test]
     fn the_counter_never_wraps() {
-        let mut framing = Framing {
-            cipher: cipher_for(&generate_data_key()).expect("cipher"),
-            aad: [0; 20],
-            prefix: [0; PREFIX],
-            counter: Some(u32::MAX),
-        };
-        assert!(framing.next_nonce(Position::Inner).is_ok());
-        assert!(framing.next_nonce(Position::Inner).is_err());
+        let cipher = cipher_for(&generate_data_key()).expect("cipher");
+        let mut framing = Framing::new(cipher, [0; PREFIX], [0; 20], u32::MAX);
+        assert!(framing.seal_next(b"x", Position::Inner).is_ok());
+        assert!(framing.seal_next(b"x", Position::Inner).is_err());
     }
 }

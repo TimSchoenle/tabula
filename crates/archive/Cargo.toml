@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 # `zeroize` wipes the AES key schedule and the GHASH key when a cipher is dropped.
 aes-gcm = { workspace = true, features = ["zeroize"] }
+# The STREAM nonce layout (`StreamBE32`) around `aes-gcm`, from the same RustCrypto project.
+aead-stream = { version = "0.6", features = ["alloc"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
 dsr-core = { path = "../core" }
