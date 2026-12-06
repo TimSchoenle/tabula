@@ -186,7 +186,11 @@ impl JobStore for FakeStore {
     ) -> Result<Option<ClaimedTask>, StoreError> {
         let task = self.queue.lock().expect("lock").pop_front();
         if task.is_some() {
-            tokio::time::sleep(self.claim_delay).await;
+            // Even a zero sleep waits for the next timer tick, ~15 ms on Windows, which pushed
+            // the store's stamp that far past the worker's own lease clock.
+            if !self.claim_delay.is_zero() {
+                tokio::time::sleep(self.claim_delay).await;
+            }
             let now = Instant::now();
             *self.claimed_at.lock().expect("lock") = Some(now);
             *self.expires.lock().expect("lock") = Some(now + LEASE);
