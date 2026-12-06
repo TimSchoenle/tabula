@@ -31,8 +31,8 @@ use sqlx::{Postgres, Transaction};
 use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, ExtendOutcome, ExtensionReason,
     FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId,
-    LedgerEntry, NewJob, NewTask, PartRecord, Partition, ReapReport, Settle, StoreError, StoreTx,
-    SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId,
+    LedgerEntry, NewJob, NewTask, PartRecord, Partition, ReapReport, Settle, StoreError, StoreId,
+    StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId,
     WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
@@ -1757,17 +1757,20 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         }
         if let Some(part) = &done.part {
             sqlx::query!(
-                "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes, tenant_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
+                "INSERT INTO tabula.parts
+                     (task_id, job_id, blob_key, sha256, rows, bytes, tenant_id, store)
+                 VALUES ($1, $2, $3, $4, $5, $6, (SELECT tenant_id FROM tabula.jobs WHERE id = $2),
+                         $7)
                  ON CONFLICT (task_id) DO UPDATE
                  SET blob_key = EXCLUDED.blob_key, sha256 = EXCLUDED.sha256,
-                     rows = EXCLUDED.rows, bytes = EXCLUDED.bytes",
+                     rows = EXCLUDED.rows, bytes = EXCLUDED.bytes, store = EXCLUDED.store",
                 task.as_uuid(),
                 locked.job.id,
                 part.blob_key,
                 part.sha256,
                 to_i64(part.rows),
                 to_i64(part.bytes),
+                part.store.as_str(),
             )
             .execute(&mut *tx)
             .await
@@ -1979,7 +1982,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
 
     async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError> {
         let rows = sqlx::query!(
-            "SELECT t.section, t.seq, p.blob_key, p.sha256, p.rows, p.bytes
+            "SELECT t.section, t.seq, p.store, p.blob_key, p.sha256, p.rows, p.bytes
              FROM tabula.parts p JOIN tabula.tasks t ON t.id = p.task_id
              WHERE p.job_id = $1
              ORDER BY t.section, t.seq",
@@ -1996,6 +1999,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
                         .ok_or_else(|| corrupt("a part's task names no section"))?,
                     seq: u32::try_from(r.seq).map_err(corrupt)?,
                     record: PartRecord {
+                        store: StoreId::new(r.store).map_err(corrupt)?,
                         blob_key: r.blob_key,
                         sha256: r.sha256,
                         rows: to_u64(r.rows),

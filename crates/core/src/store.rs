@@ -13,6 +13,7 @@ use crate::keys::WrappedKey;
 use crate::ledger::LedgerEntry;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
 use crate::namespace::SubjectIdentifiers;
+use crate::placement::StoreId;
 use crate::profile::WorkerProfile;
 
 /// Outcome of [`JobStore::create_job_unless_active`].
@@ -99,6 +100,8 @@ pub struct NewTask {
 /// A blob an extract task produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartRecord {
+    /// The store the blob was written to.
+    pub store: StoreId,
     /// Where the blob is stored.
     pub blob_key: String,
     /// Lowercase hex sha256 of the blob's bytes.

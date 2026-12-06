@@ -310,7 +310,10 @@ jobs:
           - -p tabula-core
           - -p tabula-store-pg
           - -p tabula-blob
+          - -p tabula-blob --features object
           - -p tabula-blob --features s3
+          - -p tabula-blob --features gcs
+          - -p tabula-blob --features azure
           - -p tabula-runtime
           - -p tabula-archive
           - -p tabula-testkit

@@ -116,6 +116,12 @@ pub enum BlobError {
     /// A non-filesystem backend failed with its own error type.
     #[error("blob backend failed: {0}")]
     Backend(Box<dyn std::error::Error + Send + Sync>),
+    /// A blob is recorded in a store that is not configured, or a placement picked one.
+    #[error("no blob store is configured with id {0:?}")]
+    UnknownStore(String),
+    /// The store cannot do what was asked, such as signing a URL with credentials it lacks.
+    #[error("the blob store does not support this: {0}")]
+    Unsupported(String),
 }
 
 /// Byte chunks fed to [`BlobStore::put_stream`] and produced by [`BlobStore::get_stream`].
@@ -252,6 +258,48 @@ pub trait BlobStore: Send + Sync {
         let _ = max_age;
         Ok(0)
     }
+
+    /// The store's [`PresignGet`] capability, or `None` when it cannot hand out signed URLs. A
+    /// delivery that needs one checks at startup, so a misconfigured pairing is a config error.
+    fn presigner(&self) -> Option<&dyn PresignGet> {
+        None
+    }
+}
+
+/// How long a presigned URL stays valid, and what else it is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PresignOptions {
+    /// How long the URL can be used, from when it is signed.
+    pub expires_in: std::time::Duration,
+}
+
+impl PresignOptions {
+    /// A URL valid for `expires_in`.
+    #[must_use]
+    pub const fn new(expires_in: std::time::Duration) -> Self {
+        Self { expires_in }
+    }
+}
+
+/// Optional capability of a [`BlobStore`]: a short-lived URL that lets anyone holding it read one
+/// blob straight from the backend, without the store's credentials.
+///
+/// A URL cannot be made single-use: anyone who has it can read the blob until it expires, so keep
+/// the lifetime to minutes and mint one per authorised download.
+#[async_trait]
+pub trait PresignGet: Send + Sync {
+    /// A signed `GET` URL for the blob under `key`. Signing is local; whether the blob exists is
+    /// not checked.
+    ///
+    /// # Errors
+    /// [`BlobError::Unsupported`] when the store's credentials cannot sign (some credential
+    /// sources only sign requests, not URLs), [`BlobError::Backend`] when signing fails.
+    async fn presign_get(
+        &self,
+        key: &BlobKey,
+        options: PresignOptions,
+    ) -> Result<String, BlobError>;
 }
 
 #[cfg(test)]

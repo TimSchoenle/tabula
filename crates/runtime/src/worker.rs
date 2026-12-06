@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, EraseContext, ErasePolicy,
-    ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider,
-    LeaseId, LedgerEntry, LedgerKey, Namespace, NewArtifact, NewTask, PlanContext, ProfileError,
-    ResolveContext, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry,
-    Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef, SubjectResolver, TaskClass,
-    TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
+    BlobClass, BlobError, BlobKey, BlobStores, ClaimedTask, Clock, Completion, EraseContext,
+    ErasePolicy, ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore,
+    KeyProvider, LeaseId, LedgerEntry, LedgerKey, Namespace, NewArtifact, NewTask, PlaceRequest,
+    PlanContext, ProfileError, ResolveContext, Section, SectionEraser, SectionError,
+    SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef,
+    SubjectResolver, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -40,14 +40,15 @@ impl Clock for SystemClock {
 #[async_trait]
 pub trait Finisher: Send + Sync {
     /// Builds the deliverable from the job's extracted parts and returns its volumes to record.
-    /// Every blob it writes must be under [`artifact_prefix`] of the claim: the runtime deletes
-    /// that prefix when the claim is lost or fails. The parts are deleted once the volumes are
+    /// Every blob it writes must be under [`artifact_prefix`] of the claim, in the store `blobs`
+    /// places a [`BlobClass::Deliverable`](tabula_core::BlobClass::Deliverable) of the job in,
+    /// recorded on each volume: the runtime deletes that prefix when the claim is lost or fails. The parts are deleted once the volumes are
     /// recorded.
     async fn assemble(
         &self,
         task: &ClaimedTask,
         parts: &[JobPart],
-        blobs: &dyn BlobStore,
+        blobs: &BlobStores,
     ) -> Result<Vec<NewArtifact>, SectionError>;
 
     /// Tells the subject the deliverable is ready. Runs after the job has succeeded; a failure
@@ -66,7 +67,7 @@ impl Finisher for MissingFinisher {
         &self,
         _task: &ClaimedTask,
         _parts: &[JobPart],
-        _blobs: &dyn BlobStore,
+        _blobs: &BlobStores,
     ) -> Result<Vec<NewArtifact>, SectionError> {
         Err(SectionError::permanent(
             "no finisher is configured to assemble",
@@ -195,7 +196,7 @@ pub struct Worker {
 struct Inner {
     id: WorkerId,
     store: Arc<dyn JobStore>,
-    blobs: Arc<dyn BlobStore>,
+    blobs: BlobStores,
     registry: SectionRegistry,
     profile: WorkerProfile,
     clock: Arc<dyn Clock>,
@@ -231,11 +232,12 @@ enum Stop {
 }
 
 impl Worker {
-    /// Builds a worker with a fresh id.
+    /// Builds a worker with a fresh id. `blobs` is one store (an `Arc` of any
+    /// [`BlobStore`](tabula_core::BlobStore)) or several placed by a policy ([`BlobStores`]).
     #[must_use]
     pub fn new(
         store: Arc<dyn JobStore>,
-        blobs: Arc<dyn BlobStore>,
+        blobs: impl Into<BlobStores>,
         registry: SectionRegistry,
         profile: WorkerProfile,
         clock: Arc<dyn Clock>,
@@ -247,7 +249,7 @@ impl Worker {
             inner: Inner {
                 id,
                 store,
-                blobs,
+                blobs: blobs.into(),
                 registry,
                 profile,
                 clock,
@@ -455,6 +457,10 @@ where
 
 /// Cancels the work and waits up to `grace` for it to stop. `false` if it is still running.
 /// How [`stop_work`] left the work.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one short-lived value per stopped task, moved straight into its outcome"
+)]
 enum Stopped {
     /// It had already finished before the abort reached it; this is its result.
     Finished(Result<Completion, SectionError>),
@@ -861,6 +867,13 @@ impl Inner {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
                 let sealing = self.unwrap_part_key(task)?;
+                let (store, blobs) = self
+                    .blobs
+                    .place(&PlaceRequest::new(BlobClass::Part, task.job_id))
+                    .map_err(|err| {
+                        tracing::error!(job = %task.job_id, error = %err, "tabula cannot place a part");
+                        SectionError::transient("no configured blob store takes the part")
+                    })?;
                 let cx = ExtractContext::new(
                     subject,
                     partition,
@@ -870,13 +883,8 @@ impl Inner {
                     cancel,
                 )
                 .with_identifier(identifier_for(section.as_ref(), task)?);
-                let extract = extract_part(
-                    section.as_ref(),
-                    &cx,
-                    self.blobs.as_ref(),
-                    key,
-                    sealing.as_ref(),
-                );
+                let extract =
+                    extract_part(section.as_ref(), &cx, (store, blobs), key, sealing.as_ref());
                 let part = bounded(section.as_ref(), extract).await?;
                 Ok(Completion {
                     part: Some(part),
@@ -934,10 +942,7 @@ impl Inner {
                     tracing::warn!(job = %task.job_id, error = %err, "tabula could not list parts");
                     SectionError::transient("could not list the job's parts")
                 })?;
-                let artifacts = self
-                    .finisher
-                    .assemble(task, &parts, self.blobs.as_ref())
-                    .await?;
+                let artifacts = self.finisher.assemble(task, &parts, &self.blobs).await?;
                 Ok(Completion {
                     artifacts,
                     ..Completion::default()

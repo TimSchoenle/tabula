@@ -20,9 +20,9 @@ use tabula_blob::FsBlobStore;
 use tabula_core::PlanContext;
 use tabula_core::SubjectIdentifiers;
 use tabula_core::{
-    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
-    JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError,
-    SectionInfo, SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
+    BlobKey, BlobStore, BlobStores, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId,
+    JobKind, JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section,
+    SectionError, SectionInfo, SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
@@ -113,14 +113,19 @@ impl Finisher for ReadingFinisher {
         &self,
         task: &ClaimedTask,
         parts: &[JobPart],
-        blobs: &dyn BlobStore,
+        blobs: &BlobStores,
     ) -> Result<Vec<NewArtifact>, SectionError> {
         let wrapped = task.part_key.as_ref().expect("the plan sealed the parts");
         let part_key = PartKey::unwrap(self.keys.as_ref(), task.job_id, wrapped).expect("unwrap");
         let mut read = Vec::new();
         for part in parts {
             let key = BlobKey::new(part.record.blob_key.clone()).expect("key");
-            let stored = blobs.get_stream(&key).await.expect("blob exists");
+            let stored = blobs
+                .get(&part.record.store)
+                .expect("recorded store")
+                .get_stream(&key)
+                .await
+                .expect("blob exists");
             let mut stream = part_key.open(key.as_str(), stored).expect("open");
             let mut stored = Vec::new();
             while let Some(chunk) = stream.next().await {

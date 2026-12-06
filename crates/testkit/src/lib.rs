@@ -8,8 +8,10 @@
 //! so a host can run the worker in its tests without Postgres or a bucket.
 //!
 //! [`stores`] is a conformance suite for store backends, run on the in-memory store and on
-//! `tabula-store-pg` alike.
+//! `tabula-store-pg` alike; [`blobs`] is the same for blob stores, run on the in-memory store and
+//! every backend of `tabula-blob`.
 
+pub mod blobs;
 pub mod conformance;
 pub mod memory;
 pub mod stores;

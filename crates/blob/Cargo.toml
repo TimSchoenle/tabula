@@ -6,7 +6,7 @@ authors.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Filesystem and S3-compatible blob stores for the data-subject-request engine."
+description = "Filesystem and object-storage (S3, GCS, Azure) blob stores for the data-subject-request engine."
 # Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
@@ -18,19 +18,29 @@ futures = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 uuid = { workspace = true }
-# The S3 backend. Only `aws`: no default `fs` (this crate has its own), no other cloud. Chosen
-# over a hand-written SigV4 client to keep request signing out of this repository.
+# The object-storage backends. No default `fs` (this crate has its own, which refuses symlinks);
+# each cloud is its own feature below. Chosen over hand-written clients to keep request signing
+# out of this repository.
 # 0.14.2 at least: earlier 0.14 releases skip the abort when a part fails during `finish`.
-object_store = { version = "0.14.2", default-features = false, features = ["aws"], optional = true }
+object_store = { version = "0.14.2", default-features = false, optional = true }
 secrecy = { workspace = true, optional = true }
 
 [features]
-# The S3-compatible backend, `S3BlobStore`.
-s3 = ["dep:object_store", "dep:secrecy"]
+# `ObjectBlobStore` over any `object_store` client; on its own, only the in-memory one.
+object = ["dep:object_store", "object_store/tokio"]
+# Presigned URLs (`ObjectBlobStore::with_signer`); every cloud below turns it on.
+signer = ["object", "object_store/cloud-base"]
+# S3-compatible buckets, `ObjectBlobStore::s3`.
+s3 = ["signer", "object_store/aws", "dep:secrecy"]
+# Google Cloud Storage, `ObjectBlobStore::gcs`.
+gcs = ["signer", "object_store/gcp", "dep:secrecy"]
+# Azure Blob Storage, `ObjectBlobStore::azure`.
+azure = ["signer", "object_store/azure", "dep:secrecy"]
 # Opt-in: the conformance suite against a RustFS container needs Docker.
 integration = ["s3"]
 
 [dev-dependencies]
+tabula-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["full"] }
 testcontainers = { workspace = true, features = ["reusable-containers"] }
 

@@ -1,5 +1,6 @@
-//! The `BlobStore` contract, run against the filesystem store and an S3-compatible server
-//! (`RustFS` in a container), so both backends keep behaving the same.
+//! The `BlobStore` contract against an S3-compatible server (`RustFS` in a container), plus the
+//! S3-only cases: abandoned multipart uploads and listings past one page. The filesystem and
+//! in-memory object stores run the same contract without Docker, in `stores.rs`.
 #![cfg(feature = "integration")]
 
 use std::sync::Arc;
@@ -9,8 +10,9 @@ use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use object_store::ObjectStore as _;
 use secrecy::SecretString;
-use tabula_blob::{FsBlobStore, S3BlobStore, S3Settings};
-use tabula_core::{BlobError, BlobKey, BlobStore, ByteStream};
+use tabula_blob::{ObjectBlobStore, S3Settings};
+use tabula_core::{BlobKey, BlobStore as _, ByteStream};
+use tabula_testkit::blobs::{MULTIPART_BYTES, body, pattern};
 use testcontainers::core::{ExecCommand, IntoContainerPort as _};
 use testcontainers::runners::AsyncRunner as _;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt as _, ReuseDirective};
@@ -23,8 +25,6 @@ const IMAGE: &str = "rustfs/rustfs";
 const TAG: &str = "1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 const ACCESS: &str = "tabulaconformance";
 const SECRET: &str = "tabula-conformance-secret-0123456789";
-/// Larger than the backend's first part, so the multipart path runs.
-const MULTIPART_BYTES: usize = 9 * 1024 * 1024;
 
 struct Server {
     container: ContainerAsync<GenericImage>,
@@ -193,7 +193,7 @@ async fn sweep_buckets(server: &Server) {
 }
 
 /// A fresh bucket on the shared server, created once the server answers.
-async fn s3_store(prefix: Option<&str>) -> (S3BlobStore, String) {
+async fn s3_store(prefix: Option<&str>) -> (ObjectBlobStore, String) {
     let server = server().await;
     let bucket = format!("{BUCKET_PREFIX}{}-{}", unix_secs(), Uuid::new_v4().simple());
     let url = format!("http://127.0.0.1:9000/{bucket}");
@@ -217,197 +217,19 @@ async fn s3_store(prefix: Option<&str>) -> (S3BlobStore, String) {
     if let Some(prefix) = prefix {
         settings = settings.with_prefix(key(prefix));
     }
-    (S3BlobStore::new(&settings).expect("client"), bucket)
-}
-
-struct Scratch(std::path::PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fs_store() -> (FsBlobStore, Scratch) {
-    let dir = std::env::temp_dir().join(format!("tabula-blob-conformance-{}", Uuid::new_v4()));
-    let store = FsBlobStore::new(&dir).expect("fs store");
-    (store, Scratch(dir))
+    (ObjectBlobStore::s3(&settings).expect("client"), bucket)
 }
 
 fn key(value: &str) -> BlobKey {
     BlobKey::new(value).expect("test key is valid")
 }
 
-fn body(bytes: &[u8]) -> ByteStream {
-    // Odd-sized chunks, so no backend can lean on chunk boundaries lining up with anything.
-    let chunks: Vec<std::io::Result<Bytes>> = bytes
-        .chunks(70_001)
-        .map(|c| Ok(Bytes::copy_from_slice(c)))
-        .collect();
-    Box::pin(stream::iter(chunks))
+mod s3 {
+    tabula_testkit::blob_store_conformance!(super::s3_store(None).await);
 }
 
-fn pattern(len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| u8::try_from(i % 251).unwrap_or(0))
-        .collect()
-}
-
-async fn read_all(stream: ByteStream) -> Vec<u8> {
-    let chunks: Vec<Bytes> = stream.try_collect().await.expect("read");
-    chunks.concat()
-}
-
-async fn round_trip(store: &dyn BlobStore) {
-    for len in [0, 11, MULTIPART_BYTES] {
-        let k = key(&format!("jobs/rt/{len}"));
-        let data = pattern(len);
-        let meta = store.put_stream(&k, body(&data)).await.expect("put");
-        assert_eq!(meta.bytes, u64::try_from(len).expect("len"));
-        assert_eq!(
-            read_all(store.get_stream(&k).await.expect("get")).await,
-            data
-        );
-        assert_eq!(
-            store.head(&k).await.expect("head").map(|m| m.bytes),
-            Some(meta.bytes)
-        );
-    }
-    let missing = key("jobs/rt/none");
-    assert!(matches!(
-        store.get_stream(&missing).await,
-        Err(BlobError::NotFound(_))
-    ));
-    assert!(matches!(
-        store.get_range(&missing, 0, 1).await,
-        Err(BlobError::NotFound(_))
-    ));
-    assert_eq!(store.head(&missing).await.expect("head"), None);
-    store
-        .delete(&missing)
-        .await
-        .expect("deleting a missing blob succeeds");
-}
-
-async fn range_read(store: &dyn BlobStore) {
-    let k = key("jobs/range/blob");
-    let data = pattern(200_000);
-    store.put_stream(&k, body(&data)).await.expect("put");
-    for (start, end) in [
-        (0, 1),
-        (5, 70_010),
-        (70_001, 140_002),
-        (199_990, 200_000),
-        (199_990, 999_999),
-        (0, 200_000),
-    ] {
-        let got = read_all(store.get_range(&k, start, end).await.expect("range")).await;
-        let s = usize::try_from(start).expect("start");
-        let e = usize::try_from(end.min(200_000)).expect("end");
-        assert_eq!(got, data[s..e], "range {start}..{end}");
-    }
-    for (start, end) in [(10, 10), (20, 5), (200_000, 200_010), (300_000, 300_001)] {
-        let got = read_all(store.get_range(&k, start, end).await.expect("range")).await;
-        assert!(got.is_empty(), "range {start}..{end} must be empty");
-    }
-}
-
-async fn prefix_delete(store: &dyn BlobStore) {
-    for name in ["p/abc/x", "p/abc/s/y", "p/abcd/x", "p/single"] {
-        store.put_stream(&key(name), body(b"1")).await.expect("put");
-    }
-    assert_eq!(store.delete_prefix(&key("p/abc")).await.expect("delete"), 2);
-    for gone in ["p/abc/x", "p/abc/s/y"] {
-        assert_eq!(store.head(&key(gone)).await.expect("head"), None, "{gone}");
-    }
-    assert!(store.head(&key("p/abcd/x")).await.expect("head").is_some());
-    assert_eq!(store.delete_prefix(&key("p/abc")).await.expect("again"), 0);
-    // A prefix that names one blob deletes that blob.
-    assert_eq!(
-        store.delete_prefix(&key("p/single")).await.expect("delete"),
-        1
-    );
-    assert_eq!(store.head(&key("p/single")).await.expect("head"), None);
-}
-
-async fn traversal(store: &dyn BlobStore) {
-    for bad in ["../escape", "a/../b", "/abs", "a\\b", "Upper", ".tmp/x"] {
-        assert!(BlobKey::new(bad).is_err(), "{bad:?} must be rejected");
-    }
-    let listed: Vec<BlobKey> = store
-        .list_before(
-            &key("jobs"),
-            OffsetDateTime::now_utc() + time::Duration::hours(1),
-        )
-        .await
-        .expect("list")
-        .try_collect()
-        .await
-        .expect("keys");
-    assert!(
-        listed.iter().all(|k| k.as_str().starts_with("jobs/")),
-        "{listed:?}"
-    );
-}
-
-/// `list_before` is what the sweeps key on: a blob is listed only once it is older than the cutoff.
-async fn listing_honours_the_cutoff(store: &dyn BlobStore) {
-    let k = key("cutoff/blob");
-    store.put_stream(&k, body(b"1")).await.expect("put");
-    let list = |cutoff: OffsetDateTime| async move {
-        let keys: Vec<BlobKey> = store
-            .list_before(&key("cutoff"), cutoff)
-            .await
-            .expect("list")
-            .try_collect()
-            .await
-            .expect("keys");
-        keys
-    };
-    let now = OffsetDateTime::now_utc();
-    assert_eq!(
-        list(now - time::Duration::hours(1)).await,
-        Vec::<BlobKey>::new()
-    );
-    assert_eq!(list(now + time::Duration::hours(1)).await, vec![k]);
-}
-
-async fn failed_upload(store: &dyn BlobStore, len: usize) {
-    let k = key(&format!("jobs/failed/{len}"));
-    let failing: ByteStream = Box::pin(
-        stream::iter(vec![Ok(Bytes::from(pattern(len)))])
-            .chain(stream::iter(vec![Err(std::io::Error::other("dropped"))])),
-    );
-    assert!(store.put_stream(&k, failing).await.is_err());
-    assert_eq!(store.head(&k).await.expect("head"), None);
-}
-
-async fn conformance(store: &dyn BlobStore) {
-    round_trip(store).await;
-    range_read(store).await;
-    prefix_delete(store).await;
-    traversal(store).await;
-    listing_honours_the_cutoff(store).await;
-    failed_upload(store, 10).await;
-    failed_upload(store, MULTIPART_BYTES).await;
-}
-
-#[tokio::test]
-async fn the_filesystem_store_conforms() {
-    let (store, _scratch) = fs_store();
-    conformance(&store).await;
-}
-
-#[tokio::test]
-async fn the_s3_store_conforms() {
-    let (store, _bucket) = s3_store(None).await;
-    conformance(&store).await;
-}
-
-#[tokio::test]
-async fn the_s3_store_conforms_under_a_prefix() {
-    let (store, _bucket) = s3_store(Some("tenant-a")).await;
-    conformance(&store).await;
+mod s3_under_a_prefix {
+    tabula_testkit::blob_store_conformance!(super::s3_store(Some("tenant-a")).await);
 }
 
 /// The multipart uploads open in `bucket`, from a listing that must succeed: an error page has

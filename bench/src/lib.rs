@@ -18,9 +18,9 @@ use tabula_archive::{
 };
 use tabula_core::PlanContext;
 use tabula_core::{
-    BlobKey, BlobStore, ByteStream, Clock, ErasePolicy, ExportPolicy, ExtractContext, JobId,
-    JobPart, LeaseId, NewArtifact, PartRecord, Partition, RowSink, Section, SectionError,
-    SectionInfo, SectionRegistry, TicketHasher, TicketScheme, WrappedKey,
+    BlobKey, BlobStore, BlobStores, ByteStream, Clock, ErasePolicy, ExportPolicy, ExtractContext,
+    JobId, JobPart, LeaseId, NewArtifact, PartRecord, Partition, RowSink, Section, SectionError,
+    SectionInfo, SectionRegistry, StoreId, TicketHasher, TicketScheme, WrappedKey,
 };
 use tabula_testkit::memory::MemoryBlobStore;
 use time::OffsetDateTime;
@@ -186,7 +186,9 @@ impl Section for Orders {
 /// An export ready to assemble: sealed parts in a blob store, and what the job records of them.
 pub struct Export {
     /// Holds the sealed parts, and the volumes once assembled.
-    pub blobs: MemoryBlobStore,
+    pub blobs: Arc<MemoryBlobStore>,
+    /// `blobs` as the only store, for assembly.
+    pub stores: BlobStores,
     /// The key-encryption keys.
     pub keys: AesKeyRing,
     /// The job.
@@ -206,7 +208,7 @@ pub struct Export {
 /// # Panics
 /// If storing a part fails, which the memory store never does.
 pub fn export(count: u32, bytes: usize) -> Export {
-    let blobs = MemoryBlobStore::new();
+    let blobs = Arc::new(MemoryBlobStore::new());
     let keys = ring();
     let job = JobId::new();
     let (key, part_key) = PartKey::generate(&keys, job).expect("a part key");
@@ -229,6 +231,7 @@ pub fn export(count: u32, bytes: usize) -> Export {
             section: "orders".to_owned(),
             seq,
             record: PartRecord {
+                store: StoreId::default_store(),
                 blob_key,
                 sha256: sha256.clone(),
                 rows,
@@ -237,6 +240,7 @@ pub fn export(count: u32, bytes: usize) -> Export {
         });
     }
     Export {
+        stores: BlobStores::single(Arc::clone(&blobs) as Arc<dyn BlobStore>),
         blobs,
         keys,
         job,
@@ -272,7 +276,7 @@ pub fn assemble_export(export: &Export, level: u32) -> Vec<NewArtifact> {
         &config,
         job,
         terms,
-        &export.blobs,
+        &export.stores,
         &export.keys,
         &FixedClock,
     ))

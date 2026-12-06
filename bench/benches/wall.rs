@@ -62,7 +62,7 @@ fn volumes(c: &mut Criterion) {
             let start = sealed.bytes / 2;
             b.iter(|| {
                 let body = block_on(open_volume_range(
-                    &export.blobs,
+                    export.blobs.as_ref(),
                     &export.keys,
                     &sealed,
                     black_box(start),

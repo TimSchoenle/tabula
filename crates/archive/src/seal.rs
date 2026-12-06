@@ -266,7 +266,7 @@ pub struct SealedVolume {
     pub artifact: ArtifactId,
     /// Its volume number, bound as well.
     pub volume: u32,
-    /// Where the sealed bytes are.
+    /// Where the sealed bytes are, in the store recorded for the volume.
     pub blob_key: String,
     /// The key that opens them.
     pub wrapped_key: WrappedKey,
@@ -290,6 +290,9 @@ pub enum OpenError {
 }
 
 /// Opens a sealed volume and returns its plaintext.
+///
+/// `blobs` is the store recorded for the volume: with several stores, the one
+/// [`BlobStores::get`](tabula_core::BlobStores::get) returns for the grant's `store`.
 ///
 /// The first chunk is authenticated before this returns, so a wrong key or a replaced blob is an
 /// error rather than a response that breaks off. A later chunk that fails ends the stream with an

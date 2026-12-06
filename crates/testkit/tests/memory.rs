@@ -20,8 +20,13 @@ use tabula_core::{
     SectionInfo, SectionRegistry, Settle, StoreTx, SubjectRef, TaskClass, TicketHasher, VolumeRef,
     WorkerId, WorkerProfile, WrappedKey, artifact_prefix,
 };
-use tabula_core::{Namespace, SubjectIdentifiers};
-use tabula_runtime::{Finalizer, Finisher, RuntimeConfig, SystemClock, Worker};
+use tabula_core::{
+    BlobClass, BlobStores, Clock, Location, Namespace, PlaceRequest, Placement, PurgeClaim,
+    StoreId, SubjectIdentifiers,
+};
+use tabula_runtime::{
+    Finalizer, Finisher, PurgeAudit, RuntimeConfig, Sweeper, SweeperConfig, SystemClock, Worker,
+};
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore, MemoryStoreConfig, MemoryTx};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -137,9 +142,12 @@ impl Finisher for OneVolume {
         &self,
         task: &ClaimedTask,
         parts: &[JobPart],
-        blobs: &dyn BlobStore,
+        blobs: &BlobStores,
     ) -> Result<Vec<NewArtifact>, SectionError> {
         *self.parts.lock().expect("lock") = parts.to_vec();
+        let (store, blobs) = blobs
+            .place(&PlaceRequest::new(BlobClass::Deliverable, task.job_id))
+            .map_err(|e| SectionError::transient(e.to_string()))?;
         let prefix = artifact_prefix(task.job_id, task.lease).expect("prefix");
         let key = BlobKey::new(format!("{}/volume-1", prefix.as_str())).expect("key");
         let body = Bytes::from(parts.len().to_string());
@@ -150,6 +158,7 @@ impl Finisher for OneVolume {
         Ok(vec![NewArtifact {
             id: tabula_core::ArtifactId::new(),
             volume: 1,
+            store,
             blob_key: key.as_str().to_owned(),
             wrapped_key: WrappedKey {
                 key_id: "test".to_owned(),
@@ -220,7 +229,7 @@ async fn until_ended(store: &MemoryStore, job: JobId) -> JobStatus {
 
 fn start(
     store: &Arc<MemoryStore>,
-    blobs: &Arc<MemoryBlobStore>,
+    blobs: BlobStores,
     orders: &Arc<Orders>,
     finisher: &Arc<OneVolume>,
     finalizer: &Arc<Forget>,
@@ -244,7 +253,7 @@ fn start(
     };
     let worker = Worker::new(
         Arc::clone(store) as Arc<dyn JobStore>,
-        Arc::clone(blobs) as Arc<dyn BlobStore>,
+        blobs,
         registry,
         profile,
         Arc::new(SystemClock),
@@ -304,7 +313,8 @@ async fn the_worker_runs_an_export_and_an_erasure() {
     });
     let finisher = Arc::new(OneVolume::default());
     let finalizer = Arc::new(Forget::default());
-    let (shutdown, run) = start(&store, &blobs, &orders, &finisher, &finalizer);
+    let stores = BlobStores::single(Arc::clone(&blobs) as Arc<dyn BlobStore>);
+    let (shutdown, run) = start(&store, stores, &orders, &finisher, &finalizer);
 
     let export = new_job(JobKind::Export);
     let export_id = export.id;
@@ -380,6 +390,102 @@ async fn the_worker_runs_an_export_and_an_erasure() {
     );
 
     sweeps_and_purges(&store, export_id, erase_id).await;
+}
+
+/// Parts on fast working storage, deliverables in a bucket.
+#[derive(Debug)]
+struct Tiered;
+
+impl Placement for Tiered {
+    fn place(&self, request: &PlaceRequest) -> Location {
+        let id = if request.class == BlobClass::Deliverable {
+            "bucket"
+        } else {
+            "fast"
+        };
+        Location::new(StoreId::new(id).expect("id"))
+    }
+}
+
+struct Later(OffsetDateTime);
+
+impl Clock for Later {
+    fn now(&self) -> OffsetDateTime {
+        self.0
+    }
+}
+
+struct NoAudit;
+
+#[async_trait]
+impl PurgeAudit for NoAudit {
+    async fn purged(&self, _purge: &PurgeClaim) {}
+}
+
+/// Pins placement end to end: parts are written to and recorded in the store the policy picks
+/// for parts, the volume in the one it picks for deliverables, assembly reads each part from its
+/// own store and then removes them there, and the sweeper purges the volume from its store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parts_and_volumes_live_in_their_placed_stores() {
+    let store = Arc::new(MemoryStore::default());
+    let fast = Arc::new(MemoryBlobStore::new());
+    let bucket = Arc::new(MemoryBlobStore::new());
+    let stores = BlobStores::new(
+        [
+            (
+                StoreId::new("bucket").expect("id"),
+                Arc::clone(&bucket) as Arc<dyn BlobStore>,
+            ),
+            (
+                StoreId::new("fast").expect("id"),
+                Arc::clone(&fast) as Arc<dyn BlobStore>,
+            ),
+        ],
+        Arc::new(Tiered),
+    )
+    .expect("stores");
+    let orders = Arc::new(Orders {
+        rows: AtomicU64::new(7),
+    });
+    let finisher = Arc::new(OneVolume::default());
+    let finalizer = Arc::new(Forget::default());
+    let (shutdown, run) = start(&store, stores.clone(), &orders, &finisher, &finalizer);
+    let export = new_job(JobKind::Export);
+    let export_id = export.id;
+    store
+        .create_job(export, OffsetDateTime::now_utc())
+        .await
+        .expect("create export");
+    assert_eq!(until_ended(&store, export_id).await, JobStatus::Succeeded);
+    shutdown.cancel();
+    run.await.expect("worker task").expect("worker run");
+
+    let parts = finisher.parts.lock().expect("lock").clone();
+    assert_eq!(parts.len(), 2, "seven rows in parts of five");
+    assert!(
+        parts.iter().all(|p| p.record.store.as_str() == "fast"),
+        "{parts:?}"
+    );
+    assert!(
+        fast.keys().iter().all(|k| !k.contains("/sections/")),
+        "assembly removes the parts from their store: {:?}",
+        fast.keys()
+    );
+    let volumes = bucket.keys();
+    assert_eq!(volumes.len(), 1, "{volumes:?}");
+    assert!(volumes[0].contains("/archive/"), "{volumes:?}");
+
+    let expired = OffsetDateTime::now_utc() + time::Duration::days(8);
+    let sweeper = Sweeper::new(
+        Arc::clone(&store) as Arc<dyn ArtifactStore>,
+        stores,
+        Arc::new(NoAudit),
+        Arc::new(Later(expired)),
+        SweeperConfig::new(Duration::from_secs(60), Duration::from_secs(3600)),
+    );
+    let report = sweeper.sweep_once().await.expect("sweep");
+    assert_eq!(report.purged, 1);
+    assert_eq!(bucket.keys(), Vec::<String>::new());
 }
 
 fn profile() -> WorkerProfile {

@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 use tabula_archive::{PartKey, sealed_part_len};
 use tabula_core::{
     BlobKey, BlobStore, ByteStream, ExtractContext, JobId, LeaseId, PartRecord, RowSink, Section,
-    SectionError, SectionErrorKind,
+    SectionError, SectionErrorKind, StoreId,
 };
 use tokio::sync::mpsc;
 
@@ -91,13 +91,13 @@ impl RowSink for NdjsonSink {
     }
 }
 
-/// Extracts one partition into `key` and returns the part to record. The rows are sealed under
+/// Extracts one partition into `key` of the placed store and returns the part to record. The rows are sealed under
 /// `part_key` on their way to the blob store; without one (a job planned before parts were
 /// sealed) they are written in plaintext. The record describes the rows, not the stored bytes.
 pub(crate) async fn extract_part(
     section: &dyn Section,
     cx: &ExtractContext<'_>,
-    blobs: &dyn BlobStore,
+    (store, blobs): (StoreId, &dyn BlobStore),
     key: BlobKey,
     part_key: Option<&PartKey>,
 ) -> Result<PartRecord, SectionError> {
@@ -184,6 +184,7 @@ pub(crate) async fn extract_part(
         ));
     }
     Ok(PartRecord {
+        store,
         blob_key: key.as_str().to_owned(),
         sha256: hex(hasher.finalize().as_ref()),
         rows,
@@ -300,9 +301,15 @@ mod tests {
             1,
             CancellationToken::new(),
         );
-        let err = extract_part(&PermanentOnSinkError, &cx, &LateFailingBlobs, key, None)
-            .await
-            .expect_err("the extract fails");
+        let err = extract_part(
+            &PermanentOnSinkError,
+            &cx,
+            (StoreId::default_store(), &LateFailingBlobs),
+            key,
+            None,
+        )
+        .await
+        .expect_err("the extract fails");
         assert_eq!(err.kind, SectionErrorKind::Permanent, "{err:?}");
         assert_eq!(err.message, "partition bounds are invalid");
     }

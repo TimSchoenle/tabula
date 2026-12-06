@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT t.section, t.seq, p.blob_key, p.sha256, p.rows, p.bytes\n             FROM tabula.parts p JOIN tabula.tasks t ON t.id = p.task_id\n             WHERE p.job_id = $1\n             ORDER BY t.section, t.seq",
+  "query": "SELECT t.section, t.seq, p.store, p.blob_key, p.sha256, p.rows, p.bytes\n             FROM tabula.parts p JOIN tabula.tasks t ON t.id = p.task_id\n             WHERE p.job_id = $1\n             ORDER BY t.section, t.seq",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "store",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.parts",
+            "name": "store"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "blob_key",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "sha256",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "rows",
         "type_info": "Int8",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "bytes",
         "type_info": "Int8",
         "origin": {
@@ -81,8 +92,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "e529bba22c2b90ad7860ab536a74a4cdd43249ca12b8f49461f9f7d42a869771"
+  "hash": "a19cf3778d16278604b0d467b22d11243f70b236b7ff1e27062ccb34a7f53ce8"
 }

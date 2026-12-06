@@ -13,8 +13,8 @@ use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, MintOutcome, Minted, NewArtifact, NewJob, PurgeReason, ReapReport, Settle,
-    StoreError, SubjectRef, TaskClass, TaskPhase, TenantId, Ticket, TicketDigest, TicketHasher,
-    TicketScheme, TicketStore, VolumeRef, WorkerId, WorkerProfile, WrappedKey,
+    StoreError, StoreId, SubjectRef, TaskClass, TaskPhase, TenantId, Ticket, TicketDigest,
+    TicketHasher, TicketScheme, TicketStore, VolumeRef, WorkerId, WorkerProfile, WrappedKey,
 };
 use tabula_store_pg::{PgJobStore, PgStoreConfig, ResumeReport};
 use time::OffsetDateTime;
@@ -39,6 +39,7 @@ fn artifact(volume: u32) -> NewArtifact {
     NewArtifact {
         id: ArtifactId::new(),
         volume,
+        store: StoreId::default_store(),
         blob_key: format!("jobs/j/archive/l/volume-{volume:03}.zip.enc"),
         wrapped_key: WrappedKey {
             key_id: "k1".to_owned(),
@@ -448,7 +449,11 @@ async fn a_purge_shreds_the_key_and_voids_tickets() {
     assert!(claims.iter().all(|c| c.reason == PurgeReason::Requested));
     let key = artifact(1).blob_key;
     let mut lock = store.lock_orphans().await.expect("lock").expect("free");
-    assert_eq!(lock.unreferenced(&[key], t0()).await, Ok(Vec::new()));
+    assert_eq!(
+        lock.unreferenced(&StoreId::default_store(), &[key], t0())
+            .await,
+        Ok(Vec::new())
+    );
 }
 
 #[tokio::test]
@@ -496,9 +501,16 @@ async fn blobs_of_an_active_job_are_never_orphans() {
     let stray = "jobs/unknown/archive/x".to_owned();
     let keys = [key.clone(), stray.clone()];
     let mut lock = store.lock_orphans().await.expect("lock").expect("free");
-    assert_eq!(lock.unreferenced(&keys, t0()).await, Ok(vec![stray]));
+    assert_eq!(
+        lock.unreferenced(&StoreId::default_store(), &keys, t0())
+            .await,
+        Ok(vec![stray])
+    );
     store.cancel_job(task.job_id, t0()).await.expect("cancel");
-    let left = lock.unreferenced(&keys, t0()).await.expect("unreferenced");
+    let left = lock
+        .unreferenced(&StoreId::default_store(), &keys, t0())
+        .await
+        .expect("unreferenced");
     assert!(left.contains(&key));
 }
 
@@ -518,7 +530,12 @@ async fn the_orphan_check_needs_no_second_connection() {
     let mut lock = store.lock_orphans().await.expect("lock").expect("free");
     let stray = "jobs/unknown/archive/x".to_owned();
     assert_eq!(
-        lock.unreferenced(std::slice::from_ref(&stray), t0()).await,
+        lock.unreferenced(
+            &StoreId::default_store(),
+            std::slice::from_ref(&stray),
+            t0()
+        )
+        .await,
         Ok(vec![stray])
     );
 }
@@ -538,13 +555,21 @@ async fn a_blob_purged_after_the_listing_is_no_orphan() {
     let key = claims[0].blob_key.clone();
     let mut lock = store.lock_orphans().await.expect("lock").expect("free");
     assert_eq!(
-        lock.unreferenced(std::slice::from_ref(&key), listed_at)
-            .await,
+        lock.unreferenced(
+            &StoreId::default_store(),
+            std::slice::from_ref(&key),
+            listed_at
+        )
+        .await,
         Ok(Vec::new())
     );
     assert_eq!(
-        lock.unreferenced(std::slice::from_ref(&key), at(3602))
-            .await,
+        lock.unreferenced(
+            &StoreId::default_store(),
+            std::slice::from_ref(&key),
+            at(3602)
+        )
+        .await,
         Ok(vec![key])
     );
 }

@@ -27,9 +27,9 @@ use tabula_blob::FsBlobStore;
 use tabula_core::PlanContext;
 use tabula_core::SubjectIdentifiers;
 use tabula_core::{
-    BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
-    JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError,
-    SectionInfo, SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
+    BlobKey, BlobStore, BlobStores, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId,
+    JobKind, JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section,
+    SectionError, SectionInfo, SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
@@ -109,7 +109,7 @@ impl Finisher for PrintingFinisher {
         &self,
         task: &ClaimedTask,
         parts: &[JobPart],
-        blobs: &dyn BlobStore,
+        blobs: &BlobStores,
     ) -> Result<Vec<NewArtifact>, SectionError> {
         // `None` only for a job planned before parts were sealed.
         let part_key = task
@@ -121,7 +121,10 @@ impl Finisher for PrintingFinisher {
         for part in parts {
             let key = BlobKey::new(part.record.blob_key.clone())
                 .map_err(|e| SectionError::permanent(e.to_string()))?;
+            // Each part is in the store recorded for it.
             let stored = blobs
+                .get(&part.record.store)
+                .map_err(|e| SectionError::transient(e.to_string()))?
                 .get_stream(&key)
                 .await
                 .map_err(|e| SectionError::transient(e.to_string()))?;

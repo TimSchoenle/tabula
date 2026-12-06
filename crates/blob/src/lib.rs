@@ -1,5 +1,6 @@
-//! Blob stores for the engine: the filesystem store here, and with the `s3` feature an
-//! S3-compatible one in `s3`.
+//! Blob stores for the engine: the filesystem store here, and with the `object` feature
+//! `ObjectBlobStore` over any `object_store` client (presigning URLs with `signer`): S3-compatible buckets with `s3`, Google
+//! Cloud Storage with `gcs`, Azure Blob Storage with `azure`.
 //! See `README.md` for how a host integrates the engine.
 //!
 //! The filesystem store writes atomically and never reaches through a symlink or outside its root.
@@ -20,10 +21,27 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncSeekExt as _, AsyncWriteExt};
 use uuid::Uuid;
 
+#[cfg(feature = "azure")]
+mod azure;
+#[cfg(feature = "gcs")]
+mod gcs;
+#[cfg(feature = "object")]
+mod object;
 #[cfg(feature = "s3")]
-pub mod s3;
+mod s3;
+
+#[cfg(feature = "azure")]
+pub use azure::AzureSettings;
+#[cfg(feature = "gcs")]
+pub use gcs::GcsSettings;
+#[cfg(feature = "object")]
+pub use object::ObjectBlobStore;
+/// The `object_store` crate this store is built on, so a host can construct its own client for
+/// [`ObjectBlobStore::new`] without matching versions by hand.
+#[cfg(feature = "object")]
+pub use object_store;
 #[cfg(feature = "s3")]
-pub use s3::{S3BlobStore, S3Settings};
+pub use s3::S3Settings;
 
 const READ_CHUNK: usize = 64 * 1024;
 /// Holds in-flight writes. Keys cannot start with `.`, so no key can name it, and
