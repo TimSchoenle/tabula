@@ -896,6 +896,7 @@ struct ClaimRow {
     attempts: i32,
     tenant_id: String,
     subject_ref: Option<String>,
+    subject_identifiers: serde_json::Value,
     as_of: OffsetDateTime,
     options: serde_json::Value,
     part_key_id: Option<String>,
@@ -920,6 +921,7 @@ impl ClaimRow {
             seq: u32::try_from(self.seq).map_err(corrupt)?,
             attempts: u32::try_from(self.attempts).map_err(corrupt)?,
             subject: subject_of(self.tenant_id, self.subject_ref)?,
+            identifiers: serde_json::from_value(self.subject_identifiers).map_err(corrupt)?,
             as_of: self.as_of,
             options: self.options,
             part_key: match (self.part_key_id, self.part_key) {
@@ -938,11 +940,13 @@ async fn insert_job(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     let max_attempts = i32::try_from(job.max_attempts.max(1)).unwrap_or(i32::MAX);
+    let identifiers = serde_json::to_value(&job.identifiers).map_err(corrupt)?;
     sqlx::query!(
         "INSERT INTO tabula.jobs
              (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
-              tasks_total, singleton_class, max_attempts, created_at, updated_at, tenant_id)
-         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12)",
+              tasks_total, singleton_class, max_attempts, created_at, updated_at, tenant_id,
+              subject_identifiers)
+         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12, $13)",
         job.id.as_uuid(),
         job.kind.as_str(),
         job.subject.as_ref().map(SubjectRef::id),
@@ -957,6 +961,7 @@ async fn insert_job(
         job.subject
             .as_ref()
             .map_or(TenantId::DEFAULT, |s| s.tenant().as_str()),
+        identifiers,
     )
     .execute(&mut **tx)
     .await
@@ -1599,7 +1604,8 @@ bump AS (
     WHERE j.id = pick.job_id AND j.in_flight < $6
       AND (j.status IN ('queued', 'running')
            OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
-    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.as_of, j.options, j.part_key_id, j.part_key
+    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.subject_identifiers, j.as_of, j.options,
+              j.part_key_id, j.part_key
 )
 UPDATE tabula.tasks t
 SET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,
@@ -1608,7 +1614,8 @@ FROM pick, bump
 WHERE t.id = pick.id AND bump.id = pick.job_id
 RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.kind AS "kind!",
           t.phase AS "phase!", t.class AS "class!", t.section, t.partition, t.seq AS "seq!",
-          t.attempts AS "attempts!", bump.tenant_id AS "tenant_id!", bump.subject_ref, bump.as_of AS "as_of!",
+          t.attempts AS "attempts!", bump.tenant_id AS "tenant_id!", bump.subject_ref,
+          bump.subject_identifiers AS "subject_identifiers!", bump.as_of AS "as_of!",
           bump.options AS "options!", bump.part_key_id, bump.part_key
 "#,
             worker.as_str(),
@@ -2122,7 +2129,8 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         .await
         .map_err(backend)?;
         let changed = sqlx::query!(
-            "UPDATE tabula.jobs SET subject_ref = NULL WHERE tenant_id = $2 AND subject_ref = $1",
+            "UPDATE tabula.jobs SET subject_ref = NULL, subject_identifiers = '{}'::jsonb
+             WHERE tenant_id = $2 AND subject_ref = $1",
             subject.id(),
             subject.tenant().as_str(),
         )

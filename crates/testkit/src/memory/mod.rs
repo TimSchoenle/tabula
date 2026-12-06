@@ -23,8 +23,8 @@ use async_trait::async_trait;
 use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
     JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, PartRecord, Partition,
-    ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, TaskStatus,
-    TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
+    ReapReport, Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId,
+    TaskPhase, TaskStatus, TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -208,6 +208,7 @@ struct Job {
     kind: JobKind,
     tenant: TenantId,
     subject: Option<String>,
+    identifiers: SubjectIdentifiers,
     status: JobStatus,
     error: Option<String>,
     priority: i32,
@@ -347,6 +348,7 @@ impl State {
                 kind: job.kind,
                 tenant,
                 subject,
+                identifiers: job.identifiers,
                 status: JobStatus::Queued,
                 error: None,
                 priority: job.priority,
@@ -716,6 +718,7 @@ impl State {
             seq: task.seq,
             attempts: task.attempts,
             subject: job.subject_ref()?,
+            identifiers: job.identifiers.clone(),
             as_of: job.as_of,
             options: job.options.clone(),
             part_key: job.part_key.clone(),
@@ -1045,6 +1048,7 @@ impl JobStore for MemoryStore {
                 state.tickets.retain(|_, t| !t.is(subject));
                 for row in state.jobs.values_mut().filter(|j| j.is(subject)) {
                     row.subject = None;
+                    row.identifiers = SubjectIdentifiers::new();
                 }
             }
             state.clear_lease(task, TaskStatus::Done);

@@ -16,10 +16,11 @@ use sha2::{Digest as _, Sha256};
 use tabula_archive::{
     AesKeyRing, ArchiveConfig, ArchiveJob, PartKey, SealedVolume, Terms, assemble,
 };
+use tabula_core::PlanContext;
 use tabula_core::{
     BlobKey, BlobStore, ByteStream, Clock, ErasePolicy, ExportPolicy, ExtractContext, JobId,
     JobPart, LeaseId, NewArtifact, PartRecord, Partition, RowSink, Section, SectionError,
-    SectionInfo, SectionRegistry, SubjectRef, TicketHasher, TicketScheme, WrappedKey,
+    SectionInfo, SectionRegistry, TicketHasher, TicketScheme, WrappedKey,
 };
 use tabula_testkit::memory::MemoryBlobStore;
 use time::OffsetDateTime;
@@ -169,11 +170,7 @@ impl Section for Orders {
         ErasePolicy::Explicit
     }
 
-    async fn plan(
-        &self,
-        _subject: &SubjectRef,
-        _as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError> {
+    async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
         Ok(Vec::new())
     }
 

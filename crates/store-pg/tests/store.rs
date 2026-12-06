@@ -13,6 +13,7 @@ use tabula_core::{
     JobKind, JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError,
     SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId, WorkerProfile, WrappedKey,
 };
+use tabula_core::{Namespace, SubjectIdentifiers};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
@@ -48,6 +49,7 @@ fn new_job(kind: JobKind, max_attempts: u32) -> NewJob {
         id: JobId::new(),
         kind,
         subject: Some(SubjectRef::new("subject-1").expect("valid subject")),
+        identifiers: SubjectIdentifiers::new(),
         external_ref: "request-1".to_owned(),
         priority: 0,
         deadline: None,
@@ -970,6 +972,32 @@ async fn subject_refs(pool: &PgPool) -> Vec<Option<String>> {
         .expect("read")
 }
 
+async fn subject_identifiers(pool: &PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar!("SELECT subject_identifiers FROM tabula.jobs ORDER BY created_at, id")
+        .fetch_all(pool)
+        .await
+        .expect("read")
+}
+
+fn email(address: &str) -> SubjectIdentifiers {
+    SubjectIdentifiers::new()
+        .with(Namespace::new("email").expect("namespace"), address)
+        .expect("identifiers")
+}
+
+/// A job's identifiers reach every claim of its tasks unchanged.
+#[tokio::test]
+async fn a_claim_carries_the_jobs_identifiers() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool, 4);
+    let mut job = new_job(JobKind::Export, 3);
+    job.identifiers = email("subject-1@example.org");
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create");
+    let plan = claim_plan(&store, id).await;
+    assert_eq!(plan.identifiers, email("subject-1@example.org"));
+}
+
 /// The finalize transaction is all or nothing: without the task's completion it does not
 /// commit, and dropped it leaves every job of the subject as it was.
 #[tokio::test]
@@ -977,12 +1005,15 @@ async fn a_finalize_transaction_commits_only_with_its_task_completed() {
     let pool = support::fresh_pool().await;
     let store = store(pool.clone(), 8);
     let job = erase_job_with_levels(&store, &[]).await;
+    let mut export = new_job(JobKind::Export, 3);
+    export.identifiers = email("subject-1@example.org");
     store
-        .create_job(new_job(JobKind::Export, 3), t0() + Duration::from_secs(1))
+        .create_job(export, t0() + Duration::from_secs(1))
         .await
         .expect("export");
     let mut other = new_job(JobKind::Export, 3);
     other.subject = Some(SubjectRef::new("subject-2").expect("valid subject"));
+    other.identifiers = email("subject-2@example.org");
     store
         .create_job(other, t0() + Duration::from_secs(2))
         .await
@@ -1058,6 +1089,15 @@ async fn a_finalize_transaction_commits_only_with_its_task_completed() {
         subject_refs(&pool).await,
         [None, None, Some("subject-2".to_owned())],
         "only the erased subject is forgotten"
+    );
+    assert_eq!(
+        subject_identifiers(&pool).await,
+        [
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({"email": "subject-2@example.org"})
+        ],
+        "the erased subject's identifiers go with it"
     );
     assert_counters(&pool, job).await;
 }

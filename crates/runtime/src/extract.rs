@@ -204,6 +204,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use std::time::Duration;
 
+    use tabula_core::PlanContext;
     use tabula_core::{
         BlobError, BlobMeta, ErasePolicy, ExportPolicy, KeyStream, Partition, SectionInfo,
         SubjectRef,
@@ -265,11 +266,7 @@ mod tests {
         fn erase_policy(&self) -> ErasePolicy {
             ErasePolicy::Explicit
         }
-        async fn plan(
-            &self,
-            _: &SubjectRef,
-            _: OffsetDateTime,
-        ) -> Result<Vec<Partition>, SectionError> {
+        async fn plan(&self, _: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())
         }
         async fn extract(

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET subject_ref = NULL, subject_identifiers = '{}'::jsonb\n             WHERE tenant_id = $2 AND subject_ref = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb07b550e5ea776d11ab7f31464c33ad3f1b7da1153c2337dfe85545a778715a"
+}

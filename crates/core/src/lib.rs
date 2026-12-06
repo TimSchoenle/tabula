@@ -9,6 +9,7 @@ pub mod clock;
 pub mod id;
 pub mod keys;
 pub mod model;
+pub mod namespace;
 pub mod profile;
 pub mod registry;
 pub mod restriction;
@@ -30,6 +31,9 @@ pub use id::{
 };
 pub use keys::{KeyError, KeyProvider, WrappedKey};
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
+pub use namespace::{
+    InvalidIdentifiers, InvalidNamespace, MAX_IDENTIFIERS, Namespace, SubjectIdentifiers,
+};
 pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};
 pub use restriction::{
@@ -37,8 +41,8 @@ pub use restriction::{
     RestrictionStore,
 };
 pub use section::{
-    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, RowSink, Section, SectionEraser,
-    SectionError, SectionErrorKind, SectionInfo,
+    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, PlanContext, RowSink, Section,
+    SectionEraser, SectionError, SectionErrorKind, SectionInfo,
 };
 pub use state::{TransitionError, job_transition, next_phase, task_transition};
 pub use store::{

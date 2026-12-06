@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, Partition, RowSink, Section,
-    SectionEraser, SectionError, SectionErrorKind, SectionInfo, SubjectRef,
+    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, Namespace, Partition, PlanContext,
+    RowSink, Section, SectionEraser, SectionError, SectionErrorKind, SectionInfo,
+    SubjectIdentifiers, SubjectRef,
 };
 use tabula_testkit::conformance::{
     Call, ErasureReport, ExportReport, MAX_ERASE_BATCHES, Violation, check_erasure, check_export,
@@ -14,6 +15,7 @@ use tabula_testkit::conformance::{
 use time::OffsetDateTime;
 
 const SUBJECT: &str = "subject-6f1c2a";
+const EMAIL: &str = "subject-6f1c2a@example.org";
 
 /// A way to break the contract.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -36,6 +38,8 @@ enum Flaw {
     VerifyFalse,
     /// Plan never returns.
     HangingPlan,
+    /// Extract fails with the subject's identifier in the message.
+    LeakyIdentifier,
 }
 
 /// Rows of one subject, two per partition, erased one per batch.
@@ -45,6 +49,9 @@ struct Table {
     plans: Mutex<u64>,
     flaw: Flaw,
     erase_policy: ErasePolicy,
+    namespace: Option<Namespace>,
+    /// The identifiers plan, extract and erase were given, in call order.
+    seen: Mutex<Vec<Option<String>>>,
 }
 
 impl Table {
@@ -55,7 +62,24 @@ impl Table {
             plans: Mutex::new(0),
             flaw,
             erase_policy: ErasePolicy::Explicit,
+            namespace: None,
+            seen: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Keyed by the subject's email address.
+    fn by_email(rows: u64, flaw: Flaw) -> Self {
+        Self {
+            namespace: Some(email()),
+            ..Self::new(rows, flaw)
+        }
+    }
+
+    fn saw(&self, identifier: Option<&str>) {
+        self.seen
+            .lock()
+            .expect("lock")
+            .push(identifier.map(str::to_owned));
     }
 
     fn rows(&self) -> u64 {
@@ -89,11 +113,12 @@ impl Section for Table {
         Some(Duration::from_millis(200))
     }
 
-    async fn plan(
-        &self,
-        _subject: &SubjectRef,
-        _as_of: OffsetDateTime,
-    ) -> Result<Vec<Partition>, SectionError> {
+    fn namespace(&self) -> Option<Namespace> {
+        self.namespace.clone()
+    }
+
+    async fn plan(&self, cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
+        self.saw(cx.identifier);
         if self.flaw == Flaw::HangingPlan {
             std::future::pending::<()>().await;
         }
@@ -120,7 +145,14 @@ impl Section for Table {
         cx: &ExtractContext<'_>,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
+        self.saw(cx.identifier);
         match self.flaw {
+            Flaw::LeakyIdentifier => {
+                return Err(SectionError::transient(format!(
+                    "no orders for {}",
+                    cx.identifier.unwrap_or("nobody")
+                )));
+            }
             Flaw::LeakyExtract => {
                 return Err(SectionError::transient(format!(
                     "no orders for {}",
@@ -149,7 +181,8 @@ impl SectionEraser for Table {
         "orders"
     }
 
-    async fn erase(&self, _cx: &EraseContext<'_>, _batch: &Partition) -> Result<u64, SectionError> {
+    async fn erase(&self, cx: &EraseContext<'_>, _batch: &Partition) -> Result<u64, SectionError> {
+        self.saw(cx.identifier);
         let mut rows = self.rows.lock().expect("lock");
         match self.flaw {
             Flaw::EndlessErase => return Ok(1),
@@ -184,12 +217,29 @@ fn subject() -> SubjectRef {
     SubjectRef::new(SUBJECT).expect("subject")
 }
 
+fn email() -> Namespace {
+    Namespace::new("email").expect("namespace")
+}
+
+fn identifiers() -> SubjectIdentifiers {
+    SubjectIdentifiers::new()
+        .with(email(), EMAIL)
+        .expect("identifiers")
+}
+
 async fn export(table: &Table) -> Result<ExportReport, Violation> {
-    check_export(table, &subject(), OffsetDateTime::now_utc()).await
+    check_export(table, &subject(), &identifiers(), OffsetDateTime::now_utc()).await
 }
 
 async fn erasure(table: &Table) -> Result<ErasureReport, Violation> {
-    check_erasure(table, table, &subject(), OffsetDateTime::now_utc()).await
+    check_erasure(
+        table,
+        table,
+        &subject(),
+        &identifiers(),
+        OffsetDateTime::now_utc(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -303,7 +353,14 @@ async fn rows_left_after_erasure_are_caught() {
 
     let liar = Liar(Table::new(3, Flaw::None));
     assert_eq!(
-        check_erasure(&liar.0, &liar, &subject(), OffsetDateTime::now_utc()).await,
+        check_erasure(
+            &liar.0,
+            &liar,
+            &subject(),
+            &identifiers(),
+            OffsetDateTime::now_utc()
+        )
+        .await,
         Err(Violation::RowsAfterErasure(3))
     );
 }
@@ -349,10 +406,61 @@ async fn an_eraser_for_another_section_is_refused() {
 
     let table = Table::new(1, Flaw::None);
     assert_eq!(
-        check_erasure(&table, &Other, &subject(), OffsetDateTime::now_utc()).await,
+        check_erasure(
+            &table,
+            &Other,
+            &subject(),
+            &identifiers(),
+            OffsetDateTime::now_utc()
+        )
+        .await,
         Err(Violation::NameMismatch {
             section: "orders".to_owned(),
             eraser: "invoices".to_owned()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_section_keyed_by_a_namespace_gets_the_identifier_in_every_call() {
+    let table = Table::by_email(3, Flaw::None);
+    export(&table).await.expect("export");
+    erasure(&table).await.expect("erasure");
+    let seen = table.seen.lock().expect("lock").clone();
+    assert_ne!(seen, Vec::<Option<String>>::new());
+    assert!(
+        seen.iter().all(|id| id.as_deref() == Some(EMAIL)),
+        "{seen:?}"
+    );
+
+    let plain = Table::new(1, Flaw::None);
+    export(&plain).await.expect("export");
+    assert!(plain.seen.lock().expect("lock").iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn a_missing_identifier_is_a_violation_before_any_call() {
+    let table = Table::by_email(3, Flaw::None);
+    let none = SubjectIdentifiers::new();
+    assert_eq!(
+        check_export(&table, &subject(), &none, OffsetDateTime::now_utc()).await,
+        Err(Violation::MissingIdentifier { namespace: email() })
+    );
+    assert_eq!(
+        check_erasure(&table, &table, &subject(), &none, OffsetDateTime::now_utc()).await,
+        Err(Violation::MissingIdentifier { namespace: email() })
+    );
+    assert!(table.seen.lock().expect("lock").is_empty());
+    assert_eq!(table.rows(), 3, "nothing was erased");
+}
+
+#[tokio::test]
+async fn an_identifier_in_an_error_message_is_withheld() {
+    let table = Table::by_email(3, Flaw::LeakyIdentifier);
+    assert_eq!(
+        export(&table).await,
+        Err(Violation::SubjectInError {
+            call: Call::Extract
         })
     );
 }

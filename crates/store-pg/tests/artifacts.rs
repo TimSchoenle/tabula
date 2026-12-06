@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use secrecy::SecretBox;
 use sqlx::PgPool;
+use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, MintOutcome, Minted, NewArtifact, NewJob, PurgeReason, ReapReport, Settle,
@@ -83,6 +84,7 @@ async fn assembling_for(store: &PgJobStore, name: &str) -> ClaimedTask {
         id: JobId::new(),
         kind: JobKind::Export,
         subject: Some(subject(name)),
+        identifiers: SubjectIdentifiers::new(),
         external_ref: "request-1".to_owned(),
         priority: 0,
         deadline: None,
@@ -571,6 +573,7 @@ async fn export_for(store: &PgJobStore, external_ref: &str, created: OffsetDateT
         id: JobId::new(),
         kind: JobKind::Export,
         subject: Some(subject("a")),
+        identifiers: SubjectIdentifiers::new(),
         external_ref: external_ref.to_owned(),
         priority: 0,
         deadline: None,

@@ -652,8 +652,8 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use tabula_blob::FsBlobStore;
     use tabula_core::{
-        BlobMeta, ErasePolicy, ExportPolicy, ExtractContext, PartRecord, Partition, RowSink,
-        Section, SectionErrorKind, SectionInfo, SubjectRef,
+        BlobMeta, ErasePolicy, ExportPolicy, ExtractContext, PartRecord, Partition, PlanContext,
+        RowSink, Section, SectionErrorKind, SectionInfo,
     };
     use time::macros::datetime;
 
@@ -711,11 +711,7 @@ pub(crate) mod tests {
         fn erase_policy(&self) -> ErasePolicy {
             ErasePolicy::Cascade
         }
-        async fn plan(
-            &self,
-            _subject: &SubjectRef,
-            _as_of: OffsetDateTime,
-        ) -> Result<Vec<Partition>, SectionError> {
+        async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())
         }
         async fn extract(
@@ -1202,11 +1198,7 @@ pub(crate) mod tests {
         fn erase_policy(&self) -> ErasePolicy {
             ErasePolicy::Cascade
         }
-        async fn plan(
-            &self,
-            _subject: &SubjectRef,
-            _as_of: OffsetDateTime,
-        ) -> Result<Vec<Partition>, SectionError> {
+        async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())
         }
         async fn extract(
