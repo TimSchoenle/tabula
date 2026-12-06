@@ -19,7 +19,10 @@ use tabula_core::{
     SectionError, SectionInfo, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass,
     TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
-use tabula_core::{Namespace, PlanContext, SubjectIdentifiers};
+use tabula_core::{
+    ExtendOutcome, ExtensionReason, LedgerEntry, LedgerKey, Namespace, PlanContext, ResolveContext,
+    SubjectIdentifiers, SubjectResolver,
+};
 use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -74,6 +77,10 @@ struct FakeStore {
     hinted: Mutex<Option<Duration>>,
     /// The phases and classes of the tasks completions enqueued, in order.
     enqueued: Mutex<Vec<(TaskPhase, TaskClass)>>,
+    /// The identifiers completions recorded on the job, in order.
+    resolved: Mutex<Vec<SubjectIdentifiers>>,
+    /// Ledger entries recorded in finalize transactions, committed or not.
+    ledger: Mutex<Vec<LedgerEntry>>,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -111,6 +118,8 @@ impl FakeStore {
             beat_after: None,
             hinted: Mutex::new(None),
             enqueued: Mutex::new(Vec::new()),
+            resolved: Mutex::new(Vec::new()),
+            ledger: Mutex::new(Vec::new()),
         })
     }
 
@@ -241,6 +250,9 @@ impl JobStore for FakeStore {
             .lock()
             .expect("lock")
             .extend(done.next.into_iter().map(|next| (next.phase, next.class)));
+        if let Some(identifiers) = done.identifiers {
+            self.resolved.lock().expect("lock").push(identifiers);
+        }
         if !self.complete_delay.is_zero() {
             tokio::time::sleep(self.complete_delay).await;
             let expired = self
@@ -390,6 +402,48 @@ impl JobStore for FakeStore {
 
     async fn wait_for_work(&self, timeout: Duration) {
         tokio::time::sleep(timeout).await;
+    }
+
+    async fn record_erasure(
+        &self,
+        tx: &mut dyn StoreTx,
+        entry: &LedgerEntry,
+    ) -> Result<(), StoreError> {
+        tx.as_any()
+            .downcast_mut::<FakeTx>()
+            .ok_or_else(|| StoreError::Corrupt("foreign transaction".to_owned()))?;
+        self.ledger.lock().expect("lock").push(entry.clone());
+        Ok(())
+    }
+
+    async fn erasures(
+        &self,
+        _after: Option<&LedgerEntry>,
+        _limit: u32,
+    ) -> Result<Vec<LedgerEntry>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn sweep_erasures(&self, _cutoff: OffsetDateTime) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+
+    async fn extend_deadline(
+        &self,
+        _job: JobId,
+        _until: OffsetDateTime,
+        _reason: &ExtensionReason,
+        _now: OffsetDateTime,
+    ) -> Result<ExtendOutcome, StoreError> {
+        Ok(ExtendOutcome::NotFound)
+    }
+
+    async fn due_jobs(
+        &self,
+        _before: OffsetDateTime,
+        _limit: u32,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        Ok(Vec::new())
     }
 }
 
@@ -664,6 +718,19 @@ fn start_with(
     concurrency: u32,
     grace: Duration,
 ) -> Harness {
+    start_configured(root, store, registry, finalizer, concurrency, grace, |w| w)
+}
+
+/// As [`start_with`], with `configure` applied to the worker last.
+fn start_configured(
+    root: Scratch,
+    store: Arc<FakeStore>,
+    registry: SectionRegistry,
+    finalizer: Option<Arc<dyn Finalizer>>,
+    concurrency: u32,
+    grace: Duration,
+    configure: impl FnOnce(Worker) -> Worker,
+) -> Harness {
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root.0).expect("blob root"));
     let profile = WorkerProfile {
         classes: vec![class("extract.light")],
@@ -693,7 +760,7 @@ fn start_with(
     let key: Vec<u8> = (0..32).collect();
     let key = SecretString::from(base64::engine::general_purpose::STANDARD.encode(key));
     let ring = AesKeyRing::from_base64("test", [("test", &key)]).expect("key ring");
-    worker = worker.with_part_keys(Arc::new(ring));
+    worker = configure(worker.with_part_keys(Arc::new(ring)));
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
     let run = tokio::spawn(async move { worker.run(token).await.expect("worker runs") });
@@ -1880,4 +1947,207 @@ async fn an_erasure_without_a_sections_identifier_fails_at_planning() {
     );
     assert!(store.enqueued.lock().expect("lock").is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Answers with one identifier per wanted namespace, and counts its calls.
+#[derive(Default)]
+struct Directory {
+    calls: AtomicUsize,
+    /// Namespaces it has no entry in.
+    unknown: Vec<Namespace>,
+    /// Fails every call with this.
+    error: Option<SectionError>,
+}
+
+#[async_trait]
+impl SubjectResolver for Directory {
+    async fn resolve(&self, cx: &ResolveContext<'_>) -> Result<SubjectIdentifiers, SectionError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        assert!(!cx.wanted.is_empty(), "asked for nothing");
+        cx.wanted
+            .iter()
+            .filter(|namespace| !self.unknown.contains(namespace))
+            .try_fold(SubjectIdentifiers::new(), |found, namespace| {
+                found.with(
+                    namespace.clone(),
+                    format!("{}@example.org", cx.subject.id()),
+                )
+            })
+            .map_err(|e| SectionError::permanent(e.to_string()))
+    }
+}
+
+fn resolving(task: ClaimedTask, section: Arc<TestSection>, directory: &Arc<Directory>) -> Harness {
+    let registry = SectionRegistry::new(vec![section as Arc<dyn Section>]).expect("one section");
+    let resolver = Arc::clone(directory) as Arc<dyn SubjectResolver>;
+    start_configured(
+        scratch(),
+        FakeStore::new(vec![task], Beat::Extend),
+        registry,
+        None,
+        1,
+        Duration::from_secs(1),
+        move |worker| worker.with_resolver(resolver),
+    )
+}
+
+/// The root plan asks the resolver for the identifier a section needs, and records it on the
+/// job with the fan-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_identifier_is_resolved_and_recorded_at_planning() {
+    let directory = Arc::new(Directory::default());
+    let h = resolving(
+        plan_task(),
+        TestSection::by_email(Behaviour::Rows(1)),
+        &directory,
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(
+        matches!(store.calls().as_slice(), [Call::Complete(_)]),
+        "{:?}",
+        store.calls()
+    );
+    assert_eq!(directory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *store.resolved.lock().expect("lock"),
+        vec![
+            SubjectIdentifiers::new()
+                .with(email(), "subject-1@example.org")
+                .expect("identifiers")
+        ]
+    );
+    assert_eq!(store.enqueued.lock().expect("lock").len(), 1);
+}
+
+/// A job that already holds every identifier never asks the resolver, and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_with_its_identifiers_does_not_ask_the_resolver() {
+    let directory = Arc::new(Directory::default());
+    let h = resolving(
+        with_email(plan_task()),
+        TestSection::by_email(Behaviour::Rows(1)),
+        &directory,
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(matches!(store.calls().as_slice(), [Call::Complete(_)]));
+    assert_eq!(directory.calls.load(Ordering::SeqCst), 0);
+    assert!(store.resolved.lock().expect("lock").is_empty());
+}
+
+/// A namespace the resolver cannot answer fails the job as if there were no resolver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identifier_the_resolver_cannot_find_fails_the_plan() {
+    let directory = Arc::new(Directory {
+        unknown: vec![email()],
+        ..Directory::default()
+    });
+    let task = plan_task();
+    let id = task.id;
+    let h = resolving(task, TestSection::by_email(Behaviour::Rows(1)), &directory);
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Permanent,
+            "section orders keys its data by namespace email, and the job has no identifier in it"
+                .to_owned()
+        )]
+    );
+    assert!(store.enqueued.lock().expect("lock").is_empty());
+}
+
+/// A resolver's transient error is retried like a section's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_resolver_fails_the_plan_as_it_says() {
+    let directory = Arc::new(Directory {
+        error: Some(SectionError::transient("directory unavailable")),
+        ..Directory::default()
+    });
+    let task = plan_task();
+    let id = task.id;
+    let h = resolving(task, TestSection::by_email(Behaviour::Rows(1)), &directory);
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Transient,
+            "directory unavailable".to_owned()
+        )]
+    );
+}
+
+fn ledger_key() -> Arc<LedgerKey> {
+    Arc::new(
+        LedgerKey::new(secrecy::SecretBox::new(vec![7u8; 32].into_boxed_slice())).expect("key"),
+    )
+}
+
+/// With a ledger key, a finalize records the subject's digest in its own transaction, before
+/// the host's finalise runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finalize_records_the_erasure_in_the_ledger() {
+    let task = finalize_task();
+    let (job, subject) = (task.job_id, task.subject.clone().expect("subject"));
+    let finalizer = Arc::new(TestFinalizer {
+        fail: false,
+        after: Arc::new(AtomicUsize::new(0)),
+    });
+    let key = ledger_key();
+    let worker_key = Arc::clone(&key);
+    let h = start_configured(
+        scratch(),
+        FakeStore::new(vec![task], Beat::Extend),
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        Some(finalizer),
+        1,
+        Duration::from_secs(1),
+        move |worker| worker.with_erasure_ledger(worker_key),
+    );
+    h.until("a committed finalize", |s| {
+        s.commits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let store = h.stop().await;
+    let ledger = store.ledger.lock().expect("lock").clone();
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert_eq!(ledger[0].job, job);
+    assert_eq!(&ledger[0].tenant, subject.tenant());
+    assert_eq!(ledger[0].digest, key.digest(&subject));
+}
+
+/// Without a key, nothing is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finalize_without_a_ledger_key_records_nothing() {
+    let finalizer = Arc::new(TestFinalizer {
+        fail: false,
+        after: Arc::new(AtomicUsize::new(0)),
+    });
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![finalize_task()], Beat::Extend),
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        Some(finalizer),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a committed finalize", |s| {
+        s.commits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(h.stop().await.ledger.lock().expect("lock").is_empty());
 }

@@ -67,7 +67,7 @@ macro_rules! seeds {
     };
 }
 
-seeds!(identifiers, sealed_part, slice_stream, ticket);
+seeds!(identifiers, sealed_part, slice_stream, ticket, volume);
 
 /// A deterministic input generator standing in for a mutation engine. It has no coverage
 /// feedback, so it explores by combination rather than discovery; what it is good at is hitting
@@ -255,6 +255,32 @@ mod generated {
         })
     }
 
+    fn volume(rng: &mut Rng) -> String {
+        lines(rng, 6, |rng| match rng.below(11) {
+            0 => format!("b:={}", rng.pick(&["", "a", "PK\\x03\\x04"])),
+            1 => format!(
+                "n:={}",
+                rng.pick(&[0, 1, 65_535, 65_536, 65_537, 131_072, 200_000])
+            ),
+            2 => format!("i:={}", rng.pick(&["1", "7,65536", "65535", "100000"])),
+            3 => format!("o:={}", rng.pick(&["1", "16", "65552", "65553,3"])),
+            4 => "u:".to_owned(),
+            5 => format!("x:={}", rng.below(140_000)),
+            6 => format!(
+                "t:={}",
+                rng.pick(&[0, 4, 5, 12, 28, 65_564, 65_565, 131_000])
+            ),
+            7 => format!("a:={}", rng.pick(&["", "\\x00", "abc"])),
+            8 => format!("s:={}", rng.pick(&[0, 1, 5, 65_536, 65_541, 131_072])),
+            9 => "v:".to_owned(),
+            _ => format!(
+                "r:={},{}",
+                rng.pick(&[0, 1, 65_535, 65_536, 65_537, 131_071, 199_999]),
+                rng.pick(&[0, 1, 65_536, 65_537, 131_072, 200_000, 400_000])
+            ),
+        })
+    }
+
     #[test]
     fn identifiers_sweep() {
         sweep(0x1d, oracle::identifiers::check, identifiers, iterations());
@@ -283,6 +309,16 @@ mod generated {
             0x5ea1,
             oracle::sealed_part::check,
             sealed_part,
+            iterations().div_ceil(10),
+        );
+    }
+
+    #[test]
+    fn volume_sweep() {
+        sweep(
+            0x701,
+            oracle::volume::check,
+            volume,
             iterations().div_ceil(10),
         );
     }

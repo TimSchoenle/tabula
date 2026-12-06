@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at\n             FROM tabula.jobs\n             WHERE kind = $1 AND ($2::text IS NULL OR status = $2)\n             ORDER BY created_at DESC, id DESC\n             LIMIT $3",
+  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,\n                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,\n                    deadline_extended_at, extension_reason\n             FROM tabula.jobs WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -145,13 +145,55 @@
             "name": "delivered_at"
           }
         }
+      },
+      {
+        "ordinal": 13,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "original_deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "original_deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "deadline_extended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline_extended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "extension_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "extension_reason"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Int8"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -167,8 +209,12 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "f2599a57e49e0e9b3ca20a077aff03348888862aa07dc2dc228d6cfe6459f230"
+  "hash": "c144955dd4990e65ba4a57fff6ad75d469698ddfc25a8a7eb298f36455eb4dc0"
 }

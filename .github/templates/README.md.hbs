@@ -73,11 +73,15 @@ none. Both report an error message that contains the subject's id, so give the t
 id that cannot occur by chance.
 
 `tabula_testkit::memory` runs the worker without Postgres or a bucket: `MemoryStore` implements
-`JobStore`, `ArtifactStore` and `TicketStore` with the Postgres store's semantics, and
-`MemoryBlobStore` implements `BlobStore`. Workers that share a queue share one
+`JobStore`, `ArtifactStore`, `TicketStore` and `RestrictionStore` with the Postgres store's
+semantics, and `MemoryBlobStore` implements `BlobStore`. Workers that share a queue share one
 `Arc<MemoryStore>`. In a finalizer, `MemoryTx::on_commit` stands in for the host's own writes,
-which run only if the transaction commits. Restrictions and the Postgres-only operator methods
-(listing, retry, purge on request) have no in-memory version yet.
+which run only if the transaction commits. The Postgres-only operator methods (listing, retry,
+purge on request) have no in-memory version yet.
+
+`tabula_testkit::stores` is the contract both stores are held to:
+`job_store_conformance!(fresh_store)` and `restriction_store_conformance!(fresh_store)` expand
+to one `#[tokio::test]` per check, for a store backend of a host's own.
 
 ### Download tickets
 
@@ -105,6 +109,34 @@ query. `restricted_subjects(tenant, purpose)` is for a batch job that cannot joi
 `begin()`, so the host can commit its own record of the request in the same transaction.
 `schedule_lift` and `lift_due` exist for Art. 18(3), which requires telling the subject before a
 lift: schedule the lift, notify the subject, and run `lift_due` periodically.
+
+### Subject identifiers and the erasure ledger
+
+A job carries the identifiers the host already knows (`NewJob::identifiers`). For the rest,
+`Worker::with_resolver` takes a `SubjectResolver`: at planning, when a section's `namespace` has
+no identifier on the job, the worker asks the resolver for the missing ones and records what it
+returns on the job, so every later task sees the same identifiers. A resolver error fails the plan
+as the error says (retried or permanent); a namespace still missing afterwards fails it for good.
+
+`Worker::with_erasure_ledger(key)` records every finished erasure in `tabula.erasure_ledger`, in
+the finalize transaction: the subject's tenant and an HMAC-SHA256 digest of the subject under the
+host's `LedgerKey` (32 bytes or more), never the subject itself. A database restore rolls that
+table back, so `tabula_runtime::LedgerKeeper` copies it into the blob store
+(`ledger/<tenant>/<yyyy-mm>/<digest>.json`, which backups of the database do not include) and
+sweeps both copies after their retention. After a restore, `reapply_erasures` compares the
+digests of the subjects the host holds (every account id, say) with the blob copy and queues an
+erasure for each match. A run while that erasure is queued or running queues nothing new; a run
+after it finished queues it again, so run it once per restore. Keep the `LedgerKey` outside the
+database: without it the digests match nobody.
+
+### Deadlines
+
+`statutory_deadline(received)` is one month after the request (Art. 12(3)), clamped to the end
+of a shorter month; set it as `NewJob::deadline`. `JobStore::extend_deadline` extends it once, by
+at most two further months, with a reason for the subject, while the job is open and before the
+deadline passes; `ExtendOutcome` says which rule refused it. The job keeps the original deadline
+and the reason (`JobRecord::extension`). `JobStore::due_jobs(before, limit)` lists open jobs due
+before a time, soonest first, for a host that warns before a deadline is missed.
 
 ### Tenants
 

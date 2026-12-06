@@ -15,7 +15,7 @@ boundary. This is what CI gates on, and it is why the oracle bodies live in `src
 than in the target binaries: `cargo fuzz` needs a nightly-only sanitizer, and an oracle that only
 runs under one toolchain is an oracle nobody checks.
 
-`TABULA_FUZZ_ITERATIONS` sets the sweep budget per oracle (a tenth of it for `sealed_part`). It
+`TABULA_FUZZ_ITERATIONS` sets the sweep budget per oracle (a tenth of it for `sealed_part` and `volume`). It
 defaults to 500, so the suite stays under a second; CI raises it. The directory's
 `rust-toolchain.toml` selects nightly, so this needs a nightly toolchain installed but no
 sanitizer.
@@ -48,6 +48,7 @@ it, decide whether the crate or the oracle is wrong, and keep it as a named file
 | `ticket` | `Ticket::parse`, `TicketDigest::new`, `TicketHasher`, `TicketScheme::hmac` | a ticket is accepted only in the one spelling `generate` writes, its digests are valid, stable and differ per scheme, and HMAC keys start at 32 bytes |
 | `slice_stream` | `tabula_core::blob::slice_stream` | a ranged read yields exactly the clamped slice whatever the chunking, a failure inside the range is reported, and a failing or stalled source after it is never polled |
 | `sealed_part` | `tabula_archive::PartKey` | a sealed part has the documented size and opens to its plaintext whatever the chunking; a flipped bit, a truncation (even to a chunk boundary), appended bytes, another blob key or another job's key never opens completely; a failing plaintext stream fails the seal |
+| `volume` | `tabula_archive::open_volume`, `open_volume_range` (volumes sealed through the `testing` feature) | a volume of either format has the documented size and opens, whole or by range, to exactly its plaintext whatever the store's chunking; opened as another volume it never completes; damaged or with a wrong recorded size it never opens whole, and a range read of it never returns a byte that is not the original |
 
 Each oracle computes, independently of the code under test, what the input it built *should*
 produce, then asserts it. Totality (an `Ok` or a typed error, never a panic) is the floor, not the
