@@ -1,10 +1,15 @@
 //! Chunked AES-256-GCM in STREAM form: sealing a volume as it is written, opening it as it is
 //! read.
 //!
-//! A sealed volume is a random 7-byte nonce prefix followed by 64 KiB chunks, each with its tag.
-//! Chunk `i` uses the nonce `prefix || i as u32 BE || last-chunk flag`, so a dropped, repeated,
-//! reordered or missing chunk fails to authenticate, and the associated data is the artifact id
-//! and volume number, so a chunk does not open in another volume.
+//! A sealed volume (format 1) is a 5-byte header, `TBLV` and the format version, then a random
+//! 7-byte nonce prefix, then 64 KiB chunks, each with its tag. Chunk `i` uses the nonce
+//! `prefix || i as u32 BE || last-chunk flag`, so a dropped, repeated, reordered or missing chunk
+//! fails to authenticate. The associated data is the header, the artifact id and the volume
+//! number, so a chunk opens neither under another format nor in another volume.
+//!
+//! Volumes written before the header existed, by the engine's predecessor in its first host, are
+//! still opened. They are told apart by size alone, which the artifact record fixes: the header
+//! makes a volume exactly `HEADER` bytes longer than an unversioned one of the same plaintext.
 
 use std::io;
 
@@ -25,6 +30,53 @@ const CHUNK: usize = 64 * 1024;
 const TAG: usize = 16;
 const SEALED_CHUNK: usize = CHUNK + TAG;
 const PREFIX: usize = 7;
+/// Leads every volume since format 1.
+const MAGIC: [u8; 4] = *b"TBLV";
+/// The format this crate writes. A reader refuses any other, so a later format is never misread.
+const VERSION: u8 = 1;
+const HEADER: usize = MAGIC.len() + 1;
+
+/// The layout of a sealed volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    /// No header, and the associated data is only the artifact and volume.
+    Unversioned,
+    /// The header above, bound into every chunk.
+    V1,
+}
+
+impl Format {
+    fn header_len(self) -> usize {
+        match self {
+            Self::Unversioned => 0,
+            Self::V1 => HEADER,
+        }
+    }
+
+    fn header() -> [u8; HEADER] {
+        let mut header = [0u8; HEADER];
+        header[..MAGIC.len()].copy_from_slice(&MAGIC);
+        header[MAGIC.len()] = VERSION;
+        header
+    }
+
+    /// The associated data of every chunk.
+    fn aad(self, artifact: ArtifactId, volume: u32) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(HEADER + 20);
+        if self == Self::V1 {
+            aad.extend_from_slice(&Self::header());
+        }
+        aad.extend_from_slice(&context(artifact, volume));
+        aad
+    }
+
+    /// The format of a stored volume of `stored` bytes holding `plaintext` bytes, if either fits.
+    fn of(stored: u64, plaintext: u64) -> Option<Self> {
+        [Self::V1, Self::Unversioned]
+            .into_iter()
+            .find(|format| sealed_len_as(*format, plaintext) == stored)
+    }
+}
 
 /// The associated data binding a volume's chunks and its wrapped key to it.
 pub(crate) fn context(artifact: ArtifactId, volume: u32) -> [u8; 20] {
@@ -34,8 +86,13 @@ pub(crate) fn context(artifact: ArtifactId, volume: u32) -> [u8; 20] {
     aad
 }
 
-/// Size of a sealed volume holding `plaintext` bytes.
+/// Size of a volume this crate seals around `plaintext` bytes.
 pub(crate) fn sealed_len(plaintext: u64) -> u64 {
+    sealed_len_as(Format::V1, plaintext)
+}
+
+fn sealed_len_as(format: Format, plaintext: u64) -> u64 {
+    let header = u64::try_from(format.header_len()).unwrap_or(u64::MAX);
     let chunk = u64::try_from(CHUNK).unwrap_or(u64::MAX);
     let tag = u64::try_from(TAG).unwrap_or(u64::MAX);
     let prefix = u64::try_from(PREFIX).unwrap_or(u64::MAX);
@@ -43,6 +100,7 @@ pub(crate) fn sealed_len(plaintext: u64) -> u64 {
     plaintext
         .saturating_add(chunks.saturating_mul(tag))
         .saturating_add(prefix)
+        .saturating_add(header)
 }
 
 /// Whether a chunk ends its volume, the last byte of its nonce.
@@ -58,13 +116,13 @@ enum Position {
 /// `StreamBE32`; what is kept here is only the position of the next chunk.
 struct Framing {
     stream: StreamBE32<Aes256Gcm>,
-    aad: [u8; 20],
+    aad: Vec<u8>,
     /// `None` once the counter space is used up, so no nonce can repeat.
     counter: Option<u32>,
 }
 
 impl Framing {
-    fn new(cipher: Aes256Gcm, prefix: [u8; PREFIX], aad: [u8; 20], counter: u32) -> Self {
+    fn new(cipher: Aes256Gcm, prefix: [u8; PREFIX], aad: Vec<u8>, counter: u32) -> Self {
         Self {
             stream: StreamBE32::from_aead(cipher, &prefix.into()),
             aad,
@@ -107,6 +165,7 @@ impl Framing {
 
 /// Seals a plaintext fed in pieces of any size.
 pub(crate) struct Sealer {
+    format: Format,
     framing: Framing,
     prefix: [u8; PREFIX],
     buf: BytesMut,
@@ -119,9 +178,24 @@ impl Sealer {
         artifact: ArtifactId,
         volume: u32,
     ) -> Result<Self, WrongKeyLength> {
+        Self::with_format(Format::V1, data_key, artifact, volume)
+    }
+
+    fn with_format(
+        format: Format,
+        data_key: &SecretSlice<u8>,
+        artifact: ArtifactId,
+        volume: u32,
+    ) -> Result<Self, WrongKeyLength> {
         let prefix: [u8; PREFIX] = rand::rng().random();
         Ok(Self {
-            framing: Framing::new(cipher_for(data_key)?, prefix, context(artifact, volume), 0),
+            format,
+            framing: Framing::new(
+                cipher_for(data_key)?,
+                prefix,
+                format.aad(artifact, volume),
+                0,
+            ),
             prefix,
             buf: BytesMut::new(),
             started: false,
@@ -147,6 +221,9 @@ impl Sealer {
 
     fn seal(&mut self, chunk: &[u8], position: Position, out: &mut Vec<u8>) -> io::Result<()> {
         if !self.started {
+            if self.format == Format::V1 {
+                out.extend_from_slice(&Format::header());
+            }
             out.extend_from_slice(&self.prefix);
             self.started = true;
         }
@@ -211,11 +288,9 @@ pub async fn open_volume(
         .head(&key)
         .await?
         .ok_or_else(|| BlobError::NotFound(sealed.blob_key.clone()))?;
-    if meta.bytes != sealed_len(sealed.bytes) {
-        return Err(OpenError::Tampered);
-    }
+    let format = Format::of(meta.bytes, sealed.bytes).ok_or(OpenError::Tampered)?;
     let body = blobs.get_stream(&key).await?;
-    let mut plain = open_stream(body, &data_key, sealed.artifact, sealed.volume)
+    let mut plain = open_stream(body, format, &data_key, sealed.artifact, sealed.volume)
         .map_err(|WrongKeyLength| OpenError::Key)?;
     let first = match plain.next().await {
         Some(Ok(first)) => first,
@@ -262,39 +337,40 @@ pub async fn open_volume_range(
         .head(&key)
         .await?
         .ok_or_else(|| BlobError::NotFound(sealed.blob_key.clone()))?;
-    // The size check fixes the chunk count, and with it which chunk is the last.
-    if meta.bytes != sealed_len(sealed.bytes) {
-        return Err(OpenError::Tampered);
-    }
+    // The size fixes the format and the chunk count, and with it which chunk is the last.
+    let format = Format::of(meta.bytes, sealed.bytes).ok_or(OpenError::Tampered)?;
     let chunk = u64::try_from(CHUNK).unwrap_or(u64::MAX);
     let sealed_chunk = u64::try_from(SEALED_CHUNK).unwrap_or(u64::MAX);
-    let prefix_len = u64::try_from(PREFIX).unwrap_or(u64::MAX);
+    let header_len = format.header_len();
+    let lead = u64::try_from(header_len + PREFIX).unwrap_or(u64::MAX);
     let chunks = sealed.bytes.div_ceil(chunk).max(1);
     let first = start / chunk;
     let last = (end - 1) / chunk;
     let counter = u32::try_from(first).map_err(|_| OpenError::Tampered)?;
 
-    let mut prefix = [0u8; PREFIX];
     let head: Vec<Bytes> = blobs
-        .get_range(&key, 0, prefix_len)
+        .get_range(&key, 0, lead)
         .await?
         .try_collect()
         .await
         .map_err(BlobError::from)?;
     let head = head.concat();
-    if head.len() != PREFIX {
+    if head.len() != header_len + PREFIX
+        || (format == Format::V1 && head[..HEADER] != Format::header())
+    {
         return Err(OpenError::Tampered);
     }
-    prefix.copy_from_slice(&head);
+    let mut prefix = [0u8; PREFIX];
+    prefix.copy_from_slice(&head[header_len..]);
 
-    let from = prefix_len + first * sealed_chunk;
-    let to = (prefix_len + (last + 1) * sealed_chunk).min(meta.bytes);
+    let from = lead + first * sealed_chunk;
+    let to = (lead + (last + 1) * sealed_chunk).min(meta.bytes);
     let body = blobs.get_range(&key, from, to).await?;
     let opener = RangeOpener {
         framing: Framing::new(
             cipher_for(&data_key).map_err(|WrongKeyLength| OpenError::Key)?,
             prefix,
-            context(sealed.artifact, sealed.volume),
+            format.aad(sealed.artifact, sealed.volume),
             counter,
         ),
         body,
@@ -368,7 +444,8 @@ struct Opener {
     cipher: Option<Aes256Gcm>,
     /// Set once the nonce prefix is read.
     framing: Option<Framing>,
-    aad: [u8; 20],
+    format: Format,
+    aad: Vec<u8>,
     body: ByteStream,
     buf: BytesMut,
     prefix_read: bool,
@@ -378,6 +455,7 @@ struct Opener {
 /// Authenticates and decrypts `body` chunk by chunk.
 fn open_stream(
     body: ByteStream,
+    format: Format,
     data_key: &SecretSlice<u8>,
     artifact: ArtifactId,
     volume: u32,
@@ -385,7 +463,8 @@ fn open_stream(
     let opener = Opener {
         cipher: Some(cipher_for(data_key)?),
         framing: None,
-        aad: context(artifact, volume),
+        format,
+        aad: format.aad(artifact, volume),
         body,
         buf: BytesMut::new(),
         prefix_read: false,
@@ -405,8 +484,15 @@ fn open_stream(
 impl Opener {
     async fn next_chunk(&mut self) -> io::Result<Bytes> {
         if !self.prefix_read {
-            self.fill(PREFIX).await?;
-            if self.buf.len() < PREFIX {
+            let header_len = self.format.header_len();
+            self.fill(header_len + PREFIX).await?;
+            if self.buf.len() < header_len + PREFIX {
+                return Err(tampered());
+            }
+            // Bound into the associated data as well; checked here so a volume of another
+            // format fails before any chunk is tried.
+            let header = self.buf.split_to(header_len);
+            if self.format == Format::V1 && header[..] != Format::header() {
                 return Err(tampered());
             }
             let mut prefix = [0u8; PREFIX];
@@ -415,7 +501,7 @@ impl Opener {
                 .cipher
                 .take()
                 .ok_or_else(|| io::Error::other("the volume's nonce prefix was read twice"))?;
-            self.framing = Some(Framing::new(cipher, prefix, self.aad, 0));
+            self.framing = Some(Framing::new(cipher, prefix, self.aad.clone(), 0));
             self.prefix_read = true;
         }
         // One byte past the chunk tells whether another follows.
@@ -457,8 +543,21 @@ mod tests {
     use super::*;
     use crate::keys::generate_data_key;
 
+    /// What precedes the first chunk of a format-1 volume.
+    const LEAD: usize = HEADER + PREFIX;
+
     fn seal(key: &SecretSlice<u8>, id: ArtifactId, volume: u32, plain: &[u8]) -> Vec<u8> {
-        let mut sealer = Sealer::new(key, id, volume).expect("sealer");
+        seal_as(Format::V1, key, id, volume, plain)
+    }
+
+    fn seal_as(
+        format: Format,
+        key: &SecretSlice<u8>,
+        id: ArtifactId,
+        volume: u32,
+        plain: &[u8],
+    ) -> Vec<u8> {
+        let mut sealer = Sealer::with_format(format, key, id, volume).expect("sealer");
         let mut out = Vec::new();
         for piece in plain.chunks(10_007) {
             sealer.push(piece, &mut out).expect("push");
@@ -477,8 +576,8 @@ mod tests {
             .chunks(9_973)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect();
-        let mut plain =
-            open_stream(Box::pin(stream::iter(pieces)), key, id, volume).expect("key length");
+        let mut plain = open_stream(Box::pin(stream::iter(pieces)), Format::V1, key, id, volume)
+            .expect("key length");
         let mut out = Vec::new();
         while let Some(chunk) = plain.next().await {
             out.extend_from_slice(&chunk?);
@@ -510,13 +609,7 @@ mod tests {
         let key = generate_data_key();
         let id = ArtifactId::new();
         let sealed = seal(&key, id, 1, &plaintext(2 * CHUNK + 5));
-        for at in [
-            0,
-            PREFIX,
-            PREFIX + CHUNK,
-            sealed.len() / 2,
-            sealed.len() - 1,
-        ] {
+        for at in [0, LEAD, LEAD + CHUNK, sealed.len() / 2, sealed.len() - 1] {
             let mut bad = sealed.clone();
             bad[at] ^= 1;
             assert!(open(&key, id, 1, &bad).await.is_err(), "byte {at}");
@@ -531,7 +624,7 @@ mod tests {
         let id = ArtifactId::new();
         let sealed = seal(&key, id, 1, &plaintext(3 * CHUNK));
         for chunks in 0..3 {
-            let cut = &sealed[..PREFIX + chunks * SEALED_CHUNK];
+            let cut = &sealed[..LEAD + chunks * SEALED_CHUNK];
             assert!(open(&key, id, 1, cut).await.is_err(), "{chunks} chunks");
         }
     }
@@ -542,9 +635,9 @@ mod tests {
         let key = generate_data_key();
         let id = ArtifactId::new();
         let sealed = seal(&key, id, 1, &plaintext(4 * CHUNK));
-        let chunk = |i: usize| &sealed[PREFIX + i * SEALED_CHUNK..][..SEALED_CHUNK];
+        let chunk = |i: usize| &sealed[LEAD + i * SEALED_CHUNK..][..SEALED_CHUNK];
         for order in [[1, 0, 2, 3], [0, 0, 2, 3]] {
-            let mut bad = sealed[..PREFIX].to_vec();
+            let mut bad = sealed[..LEAD].to_vec();
             for i in order {
                 bad.extend_from_slice(chunk(i));
             }
@@ -570,9 +663,9 @@ mod tests {
         let key = generate_data_key();
         let id = ArtifactId::new();
         let mut sealed = seal(&key, id, 1, &plaintext(3 * CHUNK));
-        sealed[PREFIX + SEALED_CHUNK] ^= 1;
+        sealed[LEAD + SEALED_CHUNK] ^= 1;
         let body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(sealed))]));
-        let mut plain = open_stream(body, &key, id, 1).expect("key length");
+        let mut plain = open_stream(body, Format::V1, &key, id, 1).expect("key length");
         assert!(plain.next().await.expect("first chunk").is_ok());
         assert!(plain.next().await.expect("second chunk").is_err());
         assert!(plain.next().await.is_none());
@@ -580,6 +673,19 @@ mod tests {
 
     /// A volume of `len` plaintext bytes sealed into a fresh filesystem store.
     async fn stored(
+        len: usize,
+    ) -> (
+        tabula_blob::FsBlobStore,
+        ScratchDir,
+        SealedVolume,
+        Vec<u8>,
+        crate::AesKeyRing,
+    ) {
+        stored_as(Format::V1, len).await
+    }
+
+    async fn stored_as(
+        format: Format,
         len: usize,
     ) -> (
         tabula_blob::FsBlobStore,
@@ -596,7 +702,7 @@ mod tests {
         let id = ArtifactId::new();
         let data_key = generate_data_key();
         let plain = plaintext(len);
-        let sealed_bytes = seal(&data_key, id, 3, &plain);
+        let sealed_bytes = seal_as(format, &data_key, id, 3, &plain);
         let key = BlobKey::new("jobs/x/volume-3").expect("key");
         let body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(sealed_bytes))]));
         blobs.put_stream(&key, body).await.expect("put");
@@ -676,7 +782,7 @@ mod tests {
         let path = dir.0.join("jobs/x/volume-3");
         let mut bytes = std::fs::read(&path).expect("read");
         // A byte in the third chunk.
-        bytes[PREFIX + 2 * SEALED_CHUNK + 100] ^= 1;
+        bytes[LEAD + 2 * SEALED_CHUNK + 100] ^= 1;
         std::fs::write(&path, &bytes).expect("write");
         let c = u64::try_from(CHUNK).expect("chunk");
         assert!(
@@ -696,7 +802,7 @@ mod tests {
         assert_eq!(untouched, plain[10..CHUNK + 10]);
 
         // The nonce prefix is read for every range.
-        bytes[2 * SEALED_CHUNK + 100 + PREFIX] ^= 1;
+        bytes[2 * SEALED_CHUNK + 100 + LEAD] ^= 1;
         bytes[0] ^= 1;
         std::fs::write(&path, &bytes).expect("write");
         assert!(read_range(&blobs, &keys, &sealed, 10, 20).await.is_err());
@@ -711,9 +817,9 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read");
         // Same length, but the last chunk replaced by the start of the first inner chunk.
         let mut bad = bytes.clone();
-        let last = PREFIX + 2 * SEALED_CHUNK;
+        let last = LEAD + 2 * SEALED_CHUNK;
         let tail = bad.len() - last;
-        bad[last..].copy_from_slice(&bytes[PREFIX..PREFIX + tail]);
+        bad[last..].copy_from_slice(&bytes[LEAD..LEAD + tail]);
         std::fs::write(&path, &bad).expect("write");
         let c = u64::try_from(CHUNK).expect("chunk");
         assert!(
@@ -731,11 +837,11 @@ mod tests {
         use aes_gcm::aead::{Aead as _, Nonce};
 
         let key = generate_data_key();
-        let aad = [9u8; 20];
+        let aad = vec![9u8; 20];
         let mut framing = Framing::new(
             cipher_for(&key).expect("cipher"),
             [1, 2, 3, 4, 5, 6, 7],
-            aad,
+            aad.clone(),
             0x0809_0a0b,
         );
         let reference = cipher_for(&key).expect("cipher");
@@ -757,11 +863,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_volume_starts_with_its_format() {
+        let sealed = seal(&generate_data_key(), ArtifactId::new(), 1, b"x");
+        assert_eq!(&sealed[..HEADER], b"TBLV\x01");
+        assert_eq!(
+            u64::try_from(sealed.len()).expect("len"),
+            sealed_len(1),
+            "the size the artifact record fixes includes the header"
+        );
+    }
+
+    /// Volumes sealed before the header existed still open, whole and by range.
+    #[tokio::test]
+    async fn an_unversioned_volume_still_opens() {
+        let len = 2 * CHUNK + 300;
+        let (blobs, _dir, sealed, plain, keys) = stored_as(Format::Unversioned, len).await;
+        let mut body = open_volume(&blobs, &keys, &sealed).await.expect("opens");
+        let mut whole = Vec::new();
+        while let Some(chunk) = body.next().await {
+            whole.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(whole, plain);
+        let c = u64::try_from(CHUNK).expect("chunk");
+        let range = read_range(&blobs, &keys, &sealed, c - 3, c + 3)
+            .await
+            .expect("range");
+        assert_eq!(range, plain[CHUNK - 3..CHUNK + 3]);
+    }
+
+    /// A header naming another format fails, whole and by range, even though the chunks after it
+    /// are intact: the version is bound into every chunk, so it cannot be swapped.
+    #[tokio::test]
+    async fn a_volume_of_another_format_fails() {
+        let (blobs, dir, sealed, _plain, keys) = stored(CHUNK + 10).await;
+        let path = dir.0.join("jobs/x/volume-3");
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes[MAGIC.len()] = 2;
+        std::fs::write(&path, &bytes).expect("write");
+        assert!(matches!(
+            open_volume(&blobs, &keys, &sealed).await,
+            Err(OpenError::Tampered)
+        ));
+        assert!(read_range(&blobs, &keys, &sealed, 0, 5).await.is_err());
+    }
+
     /// Pins nonce reuse: the counter must run out instead of wrapping to a nonce already used.
     #[test]
     fn the_counter_never_wraps() {
         let cipher = cipher_for(&generate_data_key()).expect("cipher");
-        let mut framing = Framing::new(cipher, [0; PREFIX], [0; 20], u32::MAX);
+        let mut framing = Framing::new(cipher, [0; PREFIX], vec![0; 20], u32::MAX);
         assert!(framing.seal_next(b"x", Position::Inner).is_ok());
         assert!(framing.seal_next(b"x", Position::Inner).is_err());
     }
