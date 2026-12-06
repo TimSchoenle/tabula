@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET tasks_total = tasks_total + 1 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3542ff3817892398bdb0e7fb9b291515f907a1e77c4a2642d9c32b4e742b1ab1"
+}

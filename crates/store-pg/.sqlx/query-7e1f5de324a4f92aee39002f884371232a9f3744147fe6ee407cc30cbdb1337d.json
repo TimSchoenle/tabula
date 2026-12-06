@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tabula.download_tickets t USING tabula.artifacts a\n             WHERE a.id = t.artifact_id AND a.job_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7e1f5de324a4f92aee39002f884371232a9f3744147fe6ee407cc30cbdb1337d"
+}

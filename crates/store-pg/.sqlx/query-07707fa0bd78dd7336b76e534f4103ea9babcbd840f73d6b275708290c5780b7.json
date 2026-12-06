@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs\n             SET tasks_done = tasks_done + 1, in_flight = in_flight - 1, updated_at = $2\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07707fa0bd78dd7336b76e534f4103ea9babcbd840f73d6b275708290c5780b7"
+}

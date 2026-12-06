@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks\n             SET status = 'queued', attempts = 0, available_at = $2, updated_at = $2\n             WHERE job_id = $1 AND status IN ('failed', 'cancelled')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5dfcbca5364529cb42206596fac094e9c187fe1e23d96427addfd89f457f110e"
+}

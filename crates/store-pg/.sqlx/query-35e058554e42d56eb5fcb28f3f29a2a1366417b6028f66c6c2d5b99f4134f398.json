@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs\n             SET status = 'queued', error = NULL, finished_at = NULL, blob_sweeps = 0,\n                 blob_sweep_retry_at = NULL, blob_sweep_begun = false, tasks_total = 1,\n                 tasks_done = 0, in_flight = 0, updated_at = $2\n             WHERE id = $1\n             RETURNING priority, deadline, max_attempts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "priority",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "deadline",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "deadline"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "max_attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "35e058554e42d56eb5fcb28f3f29a2a1366417b6028f66c6c2d5b99f4134f398"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET error = $3, updated_at = $4\n                     WHERE id = $1 AND status = 'failed' AND error = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d68a6b292bad1bcce16dd8f23f4733b22c9f793e2d62b8f1265d5877ef7b62a0"
+}

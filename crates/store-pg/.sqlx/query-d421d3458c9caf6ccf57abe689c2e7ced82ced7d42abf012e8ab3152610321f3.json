@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET blob_sweep_retry_at = $3, blob_sweep_until = NULL\n             WHERE id = $1 AND blob_sweeps = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d421d3458c9caf6ccf57abe689c2e7ced82ced7d42abf012e8ab3152610321f3"
+}

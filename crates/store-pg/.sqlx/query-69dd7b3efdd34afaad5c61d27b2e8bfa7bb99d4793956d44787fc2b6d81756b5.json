@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.artifacts\n             SET downloads = downloads - 1,\n                 first_download_at = CASE WHEN downloads > 1 THEN first_download_at END\n             WHERE id = $1 AND purged_at IS NULL AND downloads > 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "69dd7b3efdd34afaad5c61d27b2e8bfa7bb99d4793956d44787fc2b6d81756b5"
+}

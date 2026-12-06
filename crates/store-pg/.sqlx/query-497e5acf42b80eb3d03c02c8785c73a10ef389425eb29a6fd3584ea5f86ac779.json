@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET status = 'cancelled', error = NULL, updated_at = $3\n             WHERE id = $1 AND kind = 'export' AND status = 'failed' AND error = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "497e5acf42b80eb3d03c02c8785c73a10ef389425eb29a6fd3584ea5f86ac779"
+}

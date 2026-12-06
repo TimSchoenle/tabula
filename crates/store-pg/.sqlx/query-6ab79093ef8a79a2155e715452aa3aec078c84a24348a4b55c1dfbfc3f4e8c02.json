@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs\n         SET status = 'succeeded', finished_at = COALESCE(finished_at, $2), updated_at = $2,\n             delivered_at = CASE WHEN $3 THEN $2 ELSE delivered_at END\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6ab79093ef8a79a2155e715452aa3aec078c84a24348a4b55c1dfbfc3f4e8c02"
+}

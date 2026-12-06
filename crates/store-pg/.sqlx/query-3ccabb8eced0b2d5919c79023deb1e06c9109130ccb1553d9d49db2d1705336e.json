@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks\n         SET status = 'cancelled', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,\n             updated_at = $2\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ccabb8eced0b2d5919c79023deb1e06c9109130ccb1553d9d49db2d1705336e"
+}

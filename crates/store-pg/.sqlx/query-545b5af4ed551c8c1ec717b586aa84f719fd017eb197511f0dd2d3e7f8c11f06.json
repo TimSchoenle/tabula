@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks\n         SET status = 'failed', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,\n             last_error = $2, updated_at = $3\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "545b5af4ed551c8c1ec717b586aa84f719fd017eb197511f0dd2d3e7f8c11f06"
+}
