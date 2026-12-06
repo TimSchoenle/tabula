@@ -31,7 +31,7 @@ use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
     JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord,
     Partition, ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase,
-    WorkerId, WorkerProfile, WrappedKey, next_phase,
+    TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -143,9 +143,10 @@ impl PgJobStore {
     ) -> Result<(), StoreError> {
         sqlx::query!(
             "UPDATE tabula.jobs SET status = 'cancelled', updated_at = $2
-             WHERE kind = 'export' AND subject_ref = $1 AND status = 'failed'",
-            subject.as_str(),
+             WHERE kind = 'export' AND tenant_id = $3 AND subject_ref = $1 AND status = 'failed'",
+            subject.id(),
             now,
+            subject.tenant().as_str(),
         )
         .execute(&self.pool)
         .await
@@ -543,8 +544,9 @@ async fn insert_task(
         sqlx::query!(
             "INSERT INTO tabula.tasks
                  (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,
-                  priority, deadline, available_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12)
+                  priority, deadline, available_at, created_at, updated_at, tenant_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,
+                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
              ON CONFLICT (job_id, phase)
                  WHERE phase IN ('plan', 'assemble', 'verify', 'deliver', 'finalize')
              DO NOTHING",
@@ -567,9 +569,9 @@ async fn insert_task(
         sqlx::query!(
             "INSERT INTO tabula.tasks
                  (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,
-                  priority, deadline, available_at, created_at, updated_at, level, held)
+                  priority, deadline, available_at, created_at, updated_at, level, held, tenant_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,
-                     $13, $13 > 0)
+                     $13, $13 > 0, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
              ON CONFLICT (job_id, phase, section, seq) WHERE phase IN ('extract', 'erase')
              DO NOTHING",
             task.id,
@@ -822,6 +824,7 @@ struct ClaimRow {
     partition: Option<serde_json::Value>,
     seq: i32,
     attempts: i32,
+    tenant_id: String,
     subject_ref: Option<String>,
     as_of: OffsetDateTime,
     options: serde_json::Value,
@@ -846,11 +849,7 @@ impl ClaimRow {
                 .map_err(corrupt)?,
             seq: u32::try_from(self.seq).map_err(corrupt)?,
             attempts: u32::try_from(self.attempts).map_err(corrupt)?,
-            subject: self
-                .subject_ref
-                .map(SubjectRef::new)
-                .transpose()
-                .map_err(corrupt)?,
+            subject: subject_of(self.tenant_id, self.subject_ref)?,
             as_of: self.as_of,
             options: self.options,
             part_key: match (self.part_key_id, self.part_key) {
@@ -872,11 +871,11 @@ async fn insert_job(
     sqlx::query!(
         "INSERT INTO tabula.jobs
              (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
-              tasks_total, singleton_class, max_attempts, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11)",
+              tasks_total, singleton_class, max_attempts, created_at, updated_at, tenant_id)
+         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12)",
         job.id.as_uuid(),
         job.kind.as_str(),
-        job.subject.as_ref().map(SubjectRef::as_str),
+        job.subject.as_ref().map(SubjectRef::id),
         job.external_ref,
         job.priority,
         job.deadline,
@@ -885,6 +884,9 @@ async fn insert_job(
         job.singleton_class.as_str(),
         max_attempts,
         now,
+        job.subject
+            .as_ref()
+            .map_or(TenantId::DEFAULT, |s| s.tenant().as_str()),
     )
     .execute(&mut **tx)
     .await
@@ -931,9 +933,11 @@ pub struct JobSummary {
 async fn lock_active(
     tx: &mut Transaction<'_, Postgres>,
     kind: JobKind,
+    tenant: &str,
     subject: &str,
 ) -> Result<(), StoreError> {
-    let lock_key = format!("tabula.active:{}:{subject}", kind.as_str());
+    // The tenant charset has no ':', so two (tenant, subject) pairs cannot share a key.
+    let lock_key = format!("tabula.active:{}:{tenant}:{subject}", kind.as_str());
     sqlx::query_scalar!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS \"locked\"",
         lock_key,
@@ -975,17 +979,17 @@ pub async fn create_job_unless_active_in(
 ) -> Result<CreateOutcome, StoreError> {
     let subject = job
         .subject
-        .as_ref()
-        .ok_or_else(|| corrupt("a job without a subject cannot be checked for an active one"))?
-        .as_str()
-        .to_owned();
-    lock_active(tx, job.kind, &subject).await?;
+        .clone()
+        .ok_or_else(|| corrupt("a job without a subject cannot be checked for an active one"))?;
+    lock_active(tx, job.kind, subject.tenant().as_str(), subject.id()).await?;
     let active = sqlx::query_scalar!(
         "SELECT id FROM tabula.jobs
-         WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
+         WHERE tenant_id = $3 AND subject_ref = $1 AND kind = $2
+           AND status IN ('queued', 'running')
          LIMIT 1",
-        subject,
+        subject.id(),
         job.kind.as_str(),
+        subject.tenant().as_str(),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -1008,10 +1012,12 @@ pub async fn active_job_in(
 ) -> Result<Option<JobId>, StoreError> {
     let id = sqlx::query_scalar!(
         "SELECT id FROM tabula.jobs
-         WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
+         WHERE tenant_id = $3 AND subject_ref = $1 AND kind = $2
+           AND status IN ('queued', 'running')
          ORDER BY created_at DESC, id DESC LIMIT 1",
-        subject.as_str(),
+        subject.id(),
         kind.as_str(),
+        subject.tenant().as_str(),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -1037,12 +1043,22 @@ struct SummaryRow {
     error: Option<String>,
     tasks_total: i64,
     tasks_done: i64,
+    tenant_id: String,
     subject_ref: Option<String>,
     external_ref: String,
     as_of: OffsetDateTime,
     created_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
     delivered_at: Option<OffsetDateTime>,
+}
+
+/// The subject a row names, from its `tenant_id` and `subject_ref` columns.
+fn subject_of(tenant: String, subject: Option<String>) -> Result<Option<SubjectRef>, StoreError> {
+    subject
+        .map(|id| {
+            SubjectRef::in_tenant(TenantId::new(tenant).map_err(corrupt)?, id).map_err(corrupt)
+        })
+        .transpose()
 }
 
 impl SummaryRow {
@@ -1056,11 +1072,7 @@ impl SummaryRow {
                 tasks_total: to_u64(self.tasks_total),
                 tasks_done: to_u64(self.tasks_done),
             },
-            subject: self
-                .subject_ref
-                .map(SubjectRef::new)
-                .transpose()
-                .map_err(corrupt)?,
+            subject: subject_of(self.tenant_id, self.subject_ref)?,
             external_ref: self.external_ref,
             as_of: self.as_of,
             created_at: self.created_at,
@@ -1275,7 +1287,7 @@ impl PgJobStore {
     ) -> Result<Vec<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
              FROM tabula.jobs
              WHERE kind = $1 AND ($2::text IS NULL OR status = $2)
@@ -1305,15 +1317,16 @@ impl PgJobStore {
     ) -> Result<Vec<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
              FROM tabula.jobs
-             WHERE subject_ref = $1 AND kind = $2
+             WHERE tenant_id = $4 AND subject_ref = $1 AND kind = $2
              ORDER BY created_at DESC, id DESC
              LIMIT $3",
-            subject.as_str(),
+            subject.id(),
             kind.as_str(),
             i64::from(limit),
+            subject.tenant().as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -1330,7 +1343,7 @@ impl PgJobStore {
     pub async fn job_summary(&self, job: JobId) -> Result<Option<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
              FROM tabula.jobs WHERE id = $1",
             job.as_uuid(),
@@ -1342,24 +1355,27 @@ impl PgJobStore {
         .transpose()
     }
 
-    /// The newest job of `kind` started for each of the host's requests, by its request id.
+    /// The newest job of `kind` started for each of `tenant`'s requests, by its request id.
+    /// Request ids are the host's and need only be unique within a tenant.
     ///
     /// # Errors
     /// [`StoreError::Backend`] or [`StoreError::Corrupt`].
     pub async fn latest_jobs_for_refs(
         &self,
+        tenant: &TenantId,
         kind: JobKind,
         external_refs: &[String],
     ) -> Result<Vec<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
             "SELECT DISTINCT ON (external_ref)
-                    id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+                    id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
-             FROM tabula.jobs WHERE external_ref = ANY($1) AND kind = $2
+             FROM tabula.jobs WHERE tenant_id = $3 AND external_ref = ANY($1) AND kind = $2
              ORDER BY external_ref, created_at DESC, id DESC",
             external_refs,
             kind.as_str(),
+            tenant.as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -1512,7 +1528,7 @@ bump AS (
     WHERE j.id = pick.job_id AND j.in_flight < $6
       AND (j.status IN ('queued', 'running')
            OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
-    RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options, j.part_key_id, j.part_key
+    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.as_of, j.options, j.part_key_id, j.part_key
 )
 UPDATE tabula.tasks t
 SET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,
@@ -1521,7 +1537,7 @@ FROM pick, bump
 WHERE t.id = pick.id AND bump.id = pick.job_id
 RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.kind AS "kind!",
           t.phase AS "phase!", t.class AS "class!", t.section, t.partition, t.seq AS "seq!",
-          t.attempts AS "attempts!", bump.subject_ref, bump.as_of AS "as_of!",
+          t.attempts AS "attempts!", bump.tenant_id AS "tenant_id!", bump.subject_ref, bump.as_of AS "as_of!",
           bump.options AS "options!", bump.part_key_id, bump.part_key
 "#,
             worker.as_str(),
@@ -1618,8 +1634,8 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         }
         if let Some(part) = &done.part {
             sqlx::query!(
-                "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes, tenant_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
                  ON CONFLICT (task_id) DO UPDATE
                  SET blob_key = EXCLUDED.blob_key, sha256 = EXCLUDED.sha256,
                      rows = EXCLUDED.rows, bytes = EXCLUDED.bytes",
@@ -1988,8 +2004,9 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         self.withdraw_failed_exports(subject, now).await?;
         let jobs = sqlx::query!(
             "SELECT id, status FROM tabula.jobs
-             WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
-            subject.as_str(),
+             WHERE kind = 'export' AND tenant_id = $2 AND subject_ref = $1 ORDER BY id",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -2021,15 +2038,17 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<u64, StoreError> {
         let tx = self.own_tx(tx)?;
         sqlx::query!(
-            "DELETE FROM tabula.download_tickets WHERE subject_ref = $1",
-            subject.as_str(),
+            "DELETE FROM tabula.download_tickets WHERE tenant_id = $2 AND subject_ref = $1",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .execute(&mut *tx.tx)
         .await
         .map_err(backend)?;
         let changed = sqlx::query!(
-            "UPDATE tabula.jobs SET subject_ref = NULL WHERE subject_ref = $1",
-            subject.as_str(),
+            "UPDATE tabula.jobs SET subject_ref = NULL WHERE tenant_id = $2 AND subject_ref = $1",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .execute(&mut *tx.tx)
         .await

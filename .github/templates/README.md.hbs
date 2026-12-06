@@ -78,14 +78,23 @@ selects whom to process**, not ask the store once per subject:
 
 ```sql
 … AND NOT EXISTS (SELECT 1 FROM tabula.processing_restrictions r
-                  WHERE r.purpose = $1 AND r.subject_ref = <subject>::text AND r.lifted_at IS NULL)
+                  WHERE r.tenant_id = <tenant>::text AND r.purpose = $1
+                    AND r.subject_ref = <subject>::text AND r.lifted_at IS NULL)
 ```
 
-The partial index `(purpose, subject_ref) WHERE lifted_at IS NULL` serves exactly that query.
-`restricted_subjects(purpose)` is for a batch job that cannot join. Writes take a `StoreTx` from
+The partial index `(tenant_id, purpose, subject_ref) WHERE lifted_at IS NULL` serves exactly that
+query. `restricted_subjects(tenant, purpose)` is for a batch job that cannot join. Writes take a `StoreTx` from
 `begin()`, so the host can commit its own record of the request in the same transaction.
 `schedule_lift` and `lift_due` exist for Art. 18(3), which requires telling the subject before a
 lift: schedule the lift, notify the subject, and run `lift_due` periodically.
+
+### Tenants
+
+A `SubjectRef` is a tenant and an id: `SubjectRef::new(id)` uses the default tenant,
+`SubjectRef::in_tenant(tenant, id)` names one. Every table carries `tenant_id`, and everything
+keyed by subject matches tenant and id together, so the same id in two tenants is two subjects.
+A single-tenant host never names a tenant. Workers serve every tenant; a job without a subject
+belongs to the default one. Host SQL against `tabula.*` filters on `tenant_id` as well.
 
 ### Migrations
 

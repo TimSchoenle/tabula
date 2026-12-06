@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes, tenant_id)\n                 VALUES ($1, $2, $3, $4, $5, $6, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))\n                 ON CONFLICT (task_id) DO UPDATE\n                 SET blob_key = EXCLUDED.blob_key, sha256 = EXCLUDED.sha256,\n                     rows = EXCLUDED.rows, bytes = EXCLUDED.bytes",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "da1ccc02368da3072db7942c1ad8b13443b9890ec24f5aa610bd5fd9c349b60f"
+}

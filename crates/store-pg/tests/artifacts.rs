@@ -12,8 +12,8 @@ use sqlx::PgPool;
 use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, MintOutcome, Minted, NewArtifact, NewJob, PurgeReason, ReapReport, Settle,
-    StoreError, SubjectRef, TaskClass, TaskPhase, Ticket, TicketDigest, TicketHasher, TicketScheme,
-    TicketStore, VolumeRef, WorkerId, WorkerProfile, WrappedKey,
+    StoreError, SubjectRef, TaskClass, TaskPhase, TenantId, Ticket, TicketDigest, TicketHasher,
+    TicketScheme, TicketStore, VolumeRef, WorkerId, WorkerProfile, WrappedKey,
 };
 use tabula_store_pg::{PgJobStore, PgStoreConfig, ResumeReport};
 use time::OffsetDateTime;
@@ -578,7 +578,7 @@ async fn the_newest_job_of_each_request_is_found() {
     let second = export_for(&store, "request-2", at(5)).await;
     let refs = ["request-1".to_owned(), "request-2".to_owned()];
     let found = store
-        .latest_jobs_for_refs(JobKind::Export, &refs)
+        .latest_jobs_for_refs(&TenantId::default(), JobKind::Export, &refs)
         .await
         .expect("find");
     let ids: Vec<JobId> = found.iter().map(|j| j.record.id).collect();
@@ -900,4 +900,16 @@ async fn a_minted_ticket_is_not_its_digest() {
         .expect("read");
     assert_eq!(stored, vec![hasher.digest(&ticket).as_str().to_owned()]);
     assert_ne!(stored[0], ticket.expose());
+}
+
+#[tokio::test]
+async fn a_subject_of_another_tenant_gets_no_ticket() {
+    let (_, store) = setup().await;
+    let job = exported(&store).await;
+    let elsewhere =
+        SubjectRef::in_tenant(TenantId::new("acme").expect("tenant"), "a").expect("subject");
+    let outcome = store
+        .mint_ticket(job, 1, &elsewhere, &digest_of("x"), TTL, t0())
+        .await;
+    assert_eq!(outcome, Ok(MintOutcome::NotFound));
 }

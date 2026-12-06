@@ -24,7 +24,10 @@ pub use blob::{
     BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream, slice_stream,
 };
 pub use clock::Clock;
-pub use id::{ArtifactId, JobId, LeaseId, SectionName, SubjectRef, TaskId, WorkerId};
+pub use id::{
+    ArtifactId, InvalidTenantId, JobId, LeaseId, SectionName, SubjectRef, TaskId, TenantId,
+    WorkerId,
+};
 pub use keys::{KeyError, KeyProvider, WrappedKey};
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
 pub use profile::{ProfileError, WorkerProfile};

@@ -177,40 +177,142 @@ fn validate_text(what: &'static str, value: &str) -> Result<(), InvalidText> {
     Ok(())
 }
 
-/// An opaque reference to the data subject. The engine never interprets it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct SubjectRef(String);
+/// Maximum length of a [`TenantId`].
+const MAX_TENANT_LEN: usize = 64;
 
-impl SubjectRef {
-    /// Validates and wraps a subject reference.
+/// The tenant a data subject belongs to. Every subject, and so every job, restriction and
+/// ticket, is scoped to one; a single-tenant host uses [`TenantId::default`] throughout.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TenantId(String);
+
+/// A tenant id that is not 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a tenant id is 1 to {MAX_TENANT_LEN} characters of a-z, 0-9, '.', '_' and '-'")]
+pub struct InvalidTenantId;
+
+impl TenantId {
+    /// The tenant of a single-tenant host, and of a job without a subject.
+    pub const DEFAULT: &'static str = "default";
+
+    /// Validates and wraps a tenant id.
     ///
     /// # Errors
-    /// Returns [`InvalidText`] if the value is blank or longer than 256 bytes.
-    pub fn new(value: impl Into<String>) -> Result<Self, InvalidText> {
+    /// [`InvalidTenantId`] unless `value` is 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and
+    /// `-`.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidTenantId> {
         let value = value.into();
-        validate_text("SubjectRef", &value)?;
-        Ok(Self(value))
+        let valid = !value.is_empty()
+            && value.len() <= MAX_TENANT_LEN
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(InvalidTenantId)
+        }
     }
 
-    /// Returns the reference as text.
+    /// Returns the tenant id as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl TryFrom<String> for SubjectRef {
-    type Error = InvalidText;
+impl Default for TenantId {
+    fn default() -> Self {
+        Self(Self::DEFAULT.to_owned())
+    }
+}
+
+impl fmt::Display for TenantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for TenantId {
+    type Error = InvalidTenantId;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::new(value)
     }
 }
 
-impl From<SubjectRef> for String {
-    fn from(value: SubjectRef) -> Self {
+impl From<TenantId> for String {
+    fn from(value: TenantId) -> Self {
         value.0
+    }
+}
+
+/// A reference to the data subject: its tenant and an id opaque to the engine.
+///
+/// Two subjects are the same only if both parts are, so nothing keyed by subject can reach
+/// across tenants.
+///
+/// Serialized as `{"tenant": "...", "id": "..."}`; a missing `tenant` reads as the default one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "SubjectRepr", into = "SubjectRepr")]
+pub struct SubjectRef {
+    tenant: TenantId,
+    id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SubjectRepr {
+    #[serde(default)]
+    tenant: TenantId,
+    id: String,
+}
+
+impl SubjectRef {
+    /// A subject of the default tenant.
+    ///
+    /// # Errors
+    /// Returns [`InvalidText`] if the id is blank or longer than 256 bytes.
+    pub fn new(id: impl Into<String>) -> Result<Self, InvalidText> {
+        Self::in_tenant(TenantId::default(), id)
+    }
+
+    /// A subject of `tenant`.
+    ///
+    /// # Errors
+    /// Returns [`InvalidText`] if the id is blank or longer than 256 bytes.
+    pub fn in_tenant(tenant: TenantId, id: impl Into<String>) -> Result<Self, InvalidText> {
+        let id = id.into();
+        validate_text("SubjectRef", &id)?;
+        Ok(Self { tenant, id })
+    }
+
+    /// The tenant the subject belongs to.
+    #[must_use]
+    pub const fn tenant(&self) -> &TenantId {
+        &self.tenant
+    }
+
+    /// The subject's id within its tenant.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl TryFrom<SubjectRepr> for SubjectRef {
+    type Error = InvalidText;
+
+    fn try_from(value: SubjectRepr) -> Result<Self, Self::Error> {
+        Self::in_tenant(value.tenant, value.id)
+    }
+}
+
+impl From<SubjectRef> for SubjectRepr {
+    fn from(value: SubjectRef) -> Self {
+        Self {
+            tenant: value.tenant,
+            id: value.id,
+        }
     }
 }
 
@@ -317,5 +419,52 @@ impl TryFrom<String> for SectionName {
 impl From<SectionName> for String {
     fn from(value: SectionName) -> Self {
         value.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_ids_are_short_lowercase_names() {
+        for good in ["default", "acme", "eu-west.acme_2", &"a".repeat(64)] {
+            assert!(TenantId::new(good).is_ok(), "{good}");
+        }
+        for bad in ["", "Acme", "a b", "a:b", "ä", &"a".repeat(65)] {
+            assert_eq!(TenantId::new(bad), Err(InvalidTenantId), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_subject_is_its_tenant_and_id() {
+        let acme = TenantId::new("acme").expect("tenant");
+        let in_acme = SubjectRef::in_tenant(acme.clone(), "user-1").expect("subject");
+        let in_default = SubjectRef::new("user-1").expect("subject");
+        assert_ne!(in_acme, in_default);
+        assert_eq!(in_acme.tenant(), &acme);
+        assert_eq!(in_default.tenant().as_str(), TenantId::DEFAULT);
+        assert_eq!(in_acme.id(), in_default.id());
+    }
+
+    #[test]
+    fn subjects_serialize_with_their_tenant() {
+        let subject =
+            SubjectRef::in_tenant(TenantId::new("acme").expect("tenant"), "u").expect("subject");
+        let json = serde_json::to_value(&subject).expect("serialize");
+        assert_eq!(json, serde_json::json!({ "tenant": "acme", "id": "u" }));
+        assert_eq!(
+            serde_json::from_value::<SubjectRef>(json).expect("deserialize"),
+            subject
+        );
+        let defaulted: SubjectRef =
+            serde_json::from_value(serde_json::json!({ "id": "u" })).expect("deserialize");
+        assert_eq!(defaulted, SubjectRef::new("u").expect("subject"));
+        for bad in [
+            serde_json::json!({ "tenant": "Acme", "id": "u" }),
+            serde_json::json!({ "id": " " }),
+        ] {
+            assert!(serde_json::from_value::<SubjectRef>(bad).is_err());
+        }
     }
 }
