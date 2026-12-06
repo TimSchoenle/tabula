@@ -171,6 +171,10 @@ pub enum SectionErrorKind {
     Transient,
     /// Retrying cannot succeed, for example a missing subject or a bad partition.
     Permanent,
+    /// The source is not ready yet, for example a processor's export job still running. The
+    /// task is requeued without spending an attempt, until the job's deadline (or the store's
+    /// deferral limit) passes; then it fails for good.
+    NotReady,
 }
 
 /// Failure raised by a section. The message is stored on the task and the job, so it must not
@@ -183,6 +187,9 @@ pub struct SectionError {
     pub kind: SectionErrorKind,
     /// Human-readable description of the failure. Must not contain subject data.
     pub message: String,
+    /// The earliest the source wants to be asked again, such as an HTTP `Retry-After`. The store
+    /// waits at least this long, capped by its own limit, and never less than its backoff.
+    pub retry_after: Option<Duration>,
 }
 
 impl SectionError {
@@ -191,6 +198,7 @@ impl SectionError {
         Self {
             kind: SectionErrorKind::Transient,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -199,7 +207,24 @@ impl SectionError {
         Self {
             kind: SectionErrorKind::Permanent,
             message: message.into(),
+            retry_after: None,
         }
+    }
+
+    /// The source is not ready yet; ask again after `retry_after`. Spends no attempt.
+    pub fn not_ready(message: impl Into<String>, retry_after: Duration) -> Self {
+        Self {
+            kind: SectionErrorKind::NotReady,
+            message: message.into(),
+            retry_after: Some(retry_after),
+        }
+    }
+
+    /// Sets [`SectionError::retry_after`].
+    #[must_use]
+    pub const fn retry_after(mut self, after: Duration) -> Self {
+        self.retry_after = Some(after);
+        self
     }
 }
 

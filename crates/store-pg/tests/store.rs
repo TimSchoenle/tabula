@@ -297,7 +297,14 @@ async fn a_reclaim_under_the_same_worker_id_fences_the_old_lease() {
 
     for settled in [
         store
-            .fail(first.id, first.lease, FailureKind::Transient, "late", later)
+            .fail(
+                first.id,
+                first.lease,
+                FailureKind::Transient,
+                "late",
+                None,
+                later,
+            )
             .await,
         store.release(first.id, first.lease, later).await,
         store
@@ -493,6 +500,7 @@ async fn exhausting_max_attempts_fails_the_task_and_the_job() {
             first.lease,
             FailureKind::Transient,
             "boom 1",
+            None,
             t0(),
         )
         .await
@@ -522,6 +530,7 @@ async fn exhausting_max_attempts_fails_the_task_and_the_job() {
             second.lease,
             FailureKind::Transient,
             "boom 2",
+            None,
             later,
         )
         .await
@@ -552,6 +561,7 @@ async fn a_permanent_failure_fails_the_job_on_the_first_attempt() {
             task.lease,
             FailureKind::Permanent,
             "bad partition",
+            None,
             t0(),
         )
         .await
@@ -644,7 +654,7 @@ async fn fail_and_release_after_the_job_ended_cancel_the_task() {
     store.cancel_job(job, t0()).await.expect("cancel");
 
     store
-        .fail(a.id, a.lease, FailureKind::Transient, "late", t0())
+        .fail(a.id, a.lease, FailureKind::Transient, "late", None, t0())
         .await
         .expect("fail");
     store.release(b.id, b.lease, t0()).await.expect("release");
@@ -1005,7 +1015,14 @@ async fn a_failed_job_runs_again_when_retried() {
     );
     let task = claim_all_erases(&store).await.remove(0);
     store
-        .fail(task.id, task.lease, FailureKind::Permanent, "boom", t0())
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Permanent,
+            "boom",
+            None,
+            t0(),
+        )
         .await
         .expect("fail");
     assert_eq!(
@@ -1268,7 +1285,14 @@ async fn an_unrepresentable_lease_or_backoff_is_rejected_without_a_write() {
         },
     );
     let failed = slow_retries
-        .fail(task.id, task.lease, FailureKind::Transient, "boom", t0())
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Transient,
+            "boom",
+            None,
+            t0(),
+        )
         .await;
     assert!(matches!(failed, Err(StoreError::Corrupt(_))), "{failed:?}");
     assert_eq!(lease_state(&pool, id).await, leased);
@@ -1589,6 +1613,7 @@ async fn failed_at_assembly(store: &PgJobStore, error: &str) -> JobId {
             assemble.lease,
             FailureKind::Permanent,
             error,
+            None,
             t0(),
         )
         .await
@@ -1846,4 +1871,158 @@ async fn the_same_subject_id_in_two_tenants_is_two_subjects() {
         subjects.push(plan.subject.expect("subject"));
     }
     assert!(subjects.contains(&in_acme) && subjects.contains(&default_subject));
+}
+
+async fn retry_state(pool: &PgPool, task: TaskId) -> (String, i32, i32, OffsetDateTime) {
+    let row = sqlx::query!(
+        "SELECT status, attempts, deferrals, available_at FROM tabula.tasks WHERE id = $1",
+        task.as_uuid()
+    )
+    .fetch_one(pool)
+    .await
+    .expect("task");
+    (row.status, row.attempts, row.deferrals, row.available_at)
+}
+
+async fn claim_extract(store: &PgJobStore, at: OffsetDateTime) -> ClaimedTask {
+    store
+        .claim(&worker("w"), &profile(&["extract.light"], 10), at)
+        .await
+        .expect("claim")
+        .expect("extract is queued")
+}
+
+#[tokio::test]
+async fn a_task_whose_source_is_not_ready_waits_without_spending_an_attempt() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    let job = job_with_extracts(&store, &[1], "extract.light").await;
+    let task = claim_extract(&store, t0()).await;
+    let hint = t0() + Duration::from_secs(120);
+    let settled = store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::NotReady,
+            "export pending",
+            Some(hint),
+            t0(),
+        )
+        .await;
+    assert_eq!(settled, Ok(Settle::Applied));
+    assert_eq!(
+        retry_state(&pool, task.id).await,
+        ("queued".to_owned(), 0, 1, hint),
+        "requeued at the hint, attempt given back, deferral counted"
+    );
+    assert_eq!(status(&store, job).await, JobStatus::Running);
+
+    // A hint past the cap waits only as long as the cap.
+    let again = claim_extract(&store, hint).await;
+    let far = hint + Duration::from_hours(365 * 24);
+    store
+        .fail(
+            again.id,
+            again.lease,
+            FailureKind::NotReady,
+            "export pending",
+            Some(far),
+            hint,
+        )
+        .await
+        .expect("defer");
+    let (_, attempts, deferrals, available_at) = retry_state(&pool, task.id).await;
+    assert_eq!((attempts, deferrals), (0, 2));
+    assert_eq!(
+        available_at,
+        hint + PgStoreConfig::default().retry_after_max
+    );
+}
+
+#[tokio::test]
+async fn a_source_still_not_ready_at_the_deadline_fails_the_job() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    let mut new = new_job(JobKind::Export, 3);
+    new.deadline = Some(t0() + Duration::from_secs(60));
+    let job = new.id;
+    store.create_job(new, t0()).await.expect("create");
+    let plan = claim_plan(&store, job).await;
+    store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("plan");
+    let task = claim_extract(&store, t0()).await;
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::NotReady,
+            "export pending",
+            Some(t0() + Duration::from_secs(120)),
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(status(&store, job).await, JobStatus::Failed);
+    let error = store.job(job).await.expect("read").expect("job").error;
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("deferral limit")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_transient_retry_waits_for_the_later_of_backoff_and_hint() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    job_with_extracts(&store, &[1], "extract.light").await;
+    let task = claim_extract(&store, t0()).await;
+    let hint = t0() + Duration::from_secs(30);
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Transient,
+            "rate limited",
+            Some(hint),
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(
+        retry_state(&pool, task.id).await,
+        ("queued".to_owned(), 1, 0, hint)
+    );
+
+    // A hint shorter than the backoff does not shorten it.
+    let again = claim_extract(&store, hint).await;
+    store
+        .fail(
+            again.id,
+            again.lease,
+            FailureKind::Transient,
+            "rate limited",
+            Some(hint),
+            hint,
+        )
+        .await
+        .expect("fail");
+    let (_, attempts, _, available_at) = retry_state(&pool, task.id).await;
+    assert_eq!(attempts, 2);
+    assert_eq!(available_at, hint + PgStoreConfig::default().retry_base * 2);
+}
+
+async fn status(store: &PgJobStore, job: JobId) -> JobStatus {
+    store.job(job).await.expect("read").expect("job").status
 }

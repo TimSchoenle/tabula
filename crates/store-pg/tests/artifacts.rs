@@ -171,6 +171,7 @@ async fn completing_the_assembly_ends_the_job_and_queues_its_delivery() {
             deliver.lease,
             FailureKind::Transient,
             "bus",
+            None,
             t0(),
         )
         .await
@@ -214,6 +215,7 @@ async fn a_delivery_that_fails_for_good_leaves_the_job_succeeded() {
             deliver.lease,
             FailureKind::Permanent,
             "no",
+            None,
             t0(),
         )
         .await
@@ -281,7 +283,14 @@ async fn a_job_cancelled_during_assembly_records_no_artifacts() {
 async fn archive_pending(store: &PgJobStore, name: &str) -> JobId {
     let task = assembling_for(store, name).await;
     store
-        .fail(task.id, task.lease, FailureKind::Permanent, PENDING, t0())
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Permanent,
+            PENDING,
+            None,
+            t0(),
+        )
         .await
         .expect("fail");
     task.job_id
@@ -296,7 +305,14 @@ async fn resuming_queues_exactly_one_assemble_task_per_job() {
     let second = archive_pending(&store, "b").await;
     let other = assembling_for(&store, "c").await;
     store
-        .fail(other.id, other.lease, FailureKind::Permanent, "disk", t0())
+        .fail(
+            other.id,
+            other.lease,
+            FailureKind::Permanent,
+            "disk",
+            None,
+            t0(),
+        )
         .await
         .expect("fail");
 
@@ -783,6 +799,7 @@ async fn a_leased_delivery_of_a_withdrawn_export_is_never_requeued() {
                         deliver.lease,
                         FailureKind::Transient,
                         "smtp",
+                        None,
                         t0(),
                     )
                     .await
