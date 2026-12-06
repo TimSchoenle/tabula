@@ -830,6 +830,7 @@ impl Inner {
     ) -> Result<Completion, SectionError> {
         match task.phase {
             TaskPhase::Plan => self.plan(task).await,
+            TaskPhase::SectionPlan => self.plan_section(task).await,
             TaskPhase::Extract => {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
@@ -946,37 +947,31 @@ impl Inner {
         Some(Settle::Applied)
     }
 
-    /// Asks every relevant section for partitions and returns one task per partition.
+    /// Starts an export: one [`TaskPhase::SectionPlan`] task per exported section, each in the
+    /// section's class, and the key the export's parts are sealed with.
     ///
-    /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores, so
-    /// it never duplicates work as long as [`Section::plan`] is deterministic.
+    /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores.
     async fn plan(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
         if task.kind == JobKind::Erase {
             return self.plan_erasure(task).await;
         }
-        let subject = subject_of(task)?;
-        let mut next = Vec::new();
-        for section in self.registry.iter() {
-            if section.export_policy() != ExportPolicy::Exported {
-                continue;
-            }
-            let partitions = section.plan(subject, task.as_of).await?;
-            for (seq, partition) in partitions.into_iter().enumerate() {
-                next.push(NewTask {
-                    id: TaskId::new(),
-                    phase: TaskPhase::Extract,
-                    class: section
-                        .task_class(partition.cost)
-                        .unwrap_or_else(|| self.config.class_for(partition.cost)),
-                    section: Some(section.name().to_owned()),
-                    seq: u32::try_from(seq).map_err(|_| {
-                        SectionError::permanent("too many partitions in one section")
-                    })?,
-                    partition: Some(partition),
-                    level: 0,
-                });
-            }
-        }
+        subject_of(task)?;
+        let next = self
+            .registry
+            .iter()
+            .filter(|section| section.export_policy() == ExportPolicy::Exported)
+            .map(|section| NewTask {
+                id: TaskId::new(),
+                phase: TaskPhase::SectionPlan,
+                class: section
+                    .task_class(1)
+                    .unwrap_or_else(|| self.config.class_for(1)),
+                section: Some(section.name().to_owned()),
+                partition: None,
+                seq: 0,
+                level: 0,
+            })
+            .collect();
         // A re-plan after a retry keeps the key the parts already written are sealed with.
         let part_key = if task.part_key.is_none() {
             let (_, wrapped) = PartKey::generate(self.part_keys()?.as_ref(), task.job_id)
@@ -988,6 +983,39 @@ impl Inner {
         Ok(Completion {
             next,
             part_key,
+            ..Completion::default()
+        })
+    }
+
+    /// Asks one section for its partitions and returns one extract task per partition.
+    ///
+    /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores, so
+    /// it never duplicates work as long as [`Section::plan`] is deterministic.
+    async fn plan_section(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+        let section = self.section_of(task)?;
+        let subject = subject_of(task)?;
+        let partitions = bounded(section.as_ref(), section.plan(subject, task.as_of)).await?;
+        let next = partitions
+            .into_iter()
+            .enumerate()
+            .map(|(seq, partition)| {
+                Ok(NewTask {
+                    id: TaskId::new(),
+                    phase: TaskPhase::Extract,
+                    class: section
+                        .task_class(partition.cost)
+                        .unwrap_or_else(|| self.config.class_for(partition.cost)),
+                    section: Some(section.name().to_owned()),
+                    seq: u32::try_from(seq).map_err(|_| {
+                        SectionError::permanent("too many partitions in one section")
+                    })?,
+                    partition: Some(partition),
+                    level: 0,
+                })
+            })
+            .collect::<Result<_, SectionError>>()?;
+        Ok(Completion {
+            next,
             ..Completion::default()
         })
     }
@@ -1097,18 +1125,22 @@ impl Inner {
             .ok_or_else(|| SectionError::permanent(format!("section {name} is not registered")))
     }
 
-    fn scoped<'t>(
-        &self,
-        task: &'t ClaimedTask,
-    ) -> Result<(Arc<dyn Section>, &'t SubjectRef, &'t tabula_core::Partition), SectionError> {
+    fn section_of(&self, task: &ClaimedTask) -> Result<Arc<dyn Section>, SectionError> {
         let name = task
             .section
             .as_deref()
             .ok_or_else(|| SectionError::permanent("task names no section"))?;
-        let section =
-            self.registry.get(name).cloned().ok_or_else(|| {
-                SectionError::permanent(format!("section {name} is not registered"))
-            })?;
+        self.registry
+            .get(name)
+            .cloned()
+            .ok_or_else(|| SectionError::permanent(format!("section {name} is not registered")))
+    }
+
+    fn scoped<'t>(
+        &self,
+        task: &'t ClaimedTask,
+    ) -> Result<(Arc<dyn Section>, &'t SubjectRef, &'t tabula_core::Partition), SectionError> {
+        let section = self.section_of(task)?;
         let partition = task
             .partition
             .as_ref()

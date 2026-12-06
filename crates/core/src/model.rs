@@ -93,8 +93,12 @@ impl JobStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskPhase {
-    /// Asks each section for its partitions.
+    /// Starts the job: an export's plan fans out one [`TaskPhase::SectionPlan`] per exported
+    /// section; an erasure's plan fans out the erase tasks.
     Plan,
+    /// Asks one section for its partitions. Its own task, in the section's class, so a
+    /// section planned in another process is planned there.
+    SectionPlan,
     /// Streams a partition into the blob store.
     Extract,
     /// Combines extracted parts into the deliverable.
@@ -115,6 +119,7 @@ impl TaskPhase {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Plan => "plan",
+            Self::SectionPlan => "section_plan",
             Self::Extract => "extract",
             Self::Assemble => "assemble",
             Self::Erase => "erase",
@@ -129,6 +134,7 @@ impl TaskPhase {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "plan" => Some(Self::Plan),
+            "section_plan" => Some(Self::SectionPlan),
             "extract" => Some(Self::Extract),
             "assemble" => Some(Self::Assemble),
             "erase" => Some(Self::Erase),

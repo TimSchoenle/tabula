@@ -53,12 +53,13 @@ pub fn task_transition(
 
 /// The phase that follows `phase` in a job of `kind`, or `None` at the end of the pipeline.
 ///
-/// An export runs `Plan -> Extract -> Assemble -> Deliver`; an erasure runs
+/// An export runs `Plan -> SectionPlan -> Extract -> Assemble -> Deliver`; an erasure runs
 /// `Plan -> Erase -> Verify -> Finalize`.
 #[must_use]
 pub const fn next_phase(kind: JobKind, phase: TaskPhase) -> Option<TaskPhase> {
     match (kind, phase) {
-        (JobKind::Export, TaskPhase::Plan) => Some(TaskPhase::Extract),
+        (JobKind::Export, TaskPhase::Plan) => Some(TaskPhase::SectionPlan),
+        (JobKind::Export, TaskPhase::SectionPlan) => Some(TaskPhase::Extract),
         (JobKind::Export, TaskPhase::Extract) => Some(TaskPhase::Assemble),
         (JobKind::Export, TaskPhase::Assemble) => Some(TaskPhase::Deliver),
         (JobKind::Erase, TaskPhase::Plan) => Some(TaskPhase::Erase),
@@ -180,6 +181,10 @@ mod tests {
     fn export_pipeline_order() {
         assert_eq!(
             next_phase(JobKind::Export, TaskPhase::Plan),
+            Some(TaskPhase::SectionPlan)
+        );
+        assert_eq!(
+            next_phase(JobKind::Export, TaskPhase::SectionPlan),
             Some(TaskPhase::Extract)
         );
         assert_eq!(
@@ -213,6 +218,7 @@ mod tests {
     #[test]
     fn phases_outside_a_kind_have_no_successor() {
         assert_eq!(next_phase(JobKind::Erase, TaskPhase::Extract), None);
+        assert_eq!(next_phase(JobKind::Erase, TaskPhase::SectionPlan), None);
         assert_eq!(next_phase(JobKind::Export, TaskPhase::Erase), None);
     }
 }

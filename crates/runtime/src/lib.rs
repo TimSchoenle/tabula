@@ -2,8 +2,8 @@
 //! shutdown.
 //!
 //! A [`Worker`] claims tasks matching its [`tabula_core::WorkerProfile`] from a
-//! [`tabula_core::JobStore`], runs each phase (plan, extract, assemble, erase, verify, deliver,
-//! finalize) through the host's sections, [`Finisher`] and [`Finalizer`], and keeps its lease
+//! [`tabula_core::JobStore`], runs each phase (plan, section plan, extract, assemble, erase, verify,
+//! deliver, finalize) through the host's sections, [`Finisher`] and [`Finalizer`], and keeps its lease
 //! alive while it works. The [`Sweeper`] deletes expired deliverables and orphaned blobs. The
 //! integration guide is `README.md`.
 

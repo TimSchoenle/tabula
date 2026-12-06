@@ -71,8 +71,8 @@ struct FakeStore {
     beat_after: Option<Arc<AtomicUsize>>,
     /// The retry hint of the last failure, as `not_before - now`.
     hinted: Mutex<Option<Duration>>,
-    /// The classes of the tasks completions enqueued, in order.
-    enqueued: Mutex<Vec<TaskClass>>,
+    /// The phases and classes of the tasks completions enqueued, in order.
+    enqueued: Mutex<Vec<(TaskPhase, TaskClass)>>,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -239,7 +239,7 @@ impl JobStore for FakeStore {
         self.enqueued
             .lock()
             .expect("lock")
-            .extend(done.next.into_iter().map(|next| next.class));
+            .extend(done.next.into_iter().map(|next| (next.phase, next.class)));
         if !self.complete_delay.is_zero() {
             tokio::time::sleep(self.complete_delay).await;
             let expired = self
@@ -1568,10 +1568,19 @@ fn plan_task() -> ClaimedTask {
     }
 }
 
-/// A section that names a class moves its tasks off the light/heavy split; one that answers
-/// `None` keeps it.
+fn section_plan_task() -> ClaimedTask {
+    ClaimedTask {
+        phase: TaskPhase::SectionPlan,
+        partition: None,
+        ..extract_task(0)
+    }
+}
+
+/// An export's plan does not ask the sections for partitions: it enqueues one plan task per
+/// section, in the class the section names for cost 1. This section classes only costlier
+/// tasks, so its plan stays light.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_section_class_overrides_the_cost_split() {
+async fn an_export_plan_fans_out_one_task_per_section() {
     let h = start(
         FakeStore::new(vec![plan_task()], Beat::Extend),
         TestSection::classed(vec![1, 500], Some(class("extract.api"))),
@@ -1580,13 +1589,35 @@ async fn a_section_class_overrides_the_cost_split() {
     );
     h.until("a settled plan", |s| !s.calls().is_empty()).await;
     let store = h.stop().await;
+    assert!(matches!(store.calls().as_slice(), [Call::Complete(_)]));
     assert_eq!(
         *store.enqueued.lock().expect("lock"),
-        vec![class("extract.light"), class("extract.api")]
+        vec![(TaskPhase::SectionPlan, class("extract.light"))]
+    );
+}
+
+/// A section that names a class moves its tasks off the light/heavy split; one that answers
+/// `None` keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_section_class_overrides_the_cost_split() {
+    let h = start(
+        FakeStore::new(vec![section_plan_task()], Beat::Extend),
+        TestSection::classed(vec![1, 500], Some(class("extract.api"))),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled plan", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert_eq!(
+        *store.enqueued.lock().expect("lock"),
+        vec![
+            (TaskPhase::Extract, class("extract.light")),
+            (TaskPhase::Extract, class("extract.api"))
+        ]
     );
 
     let h = start(
-        FakeStore::new(vec![plan_task()], Beat::Extend),
+        FakeStore::new(vec![section_plan_task()], Beat::Extend),
         TestSection::classed(vec![1, 500], None),
         1,
         Duration::from_secs(1),
@@ -1595,7 +1626,10 @@ async fn a_section_class_overrides_the_cost_split() {
     let store = h.stop().await;
     assert_eq!(
         *store.enqueued.lock().expect("lock"),
-        vec![class("extract.light"), class("extract.heavy")]
+        vec![
+            (TaskPhase::Extract, class("extract.light")),
+            (TaskPhase::Extract, class("extract.heavy"))
+        ]
     );
 }
 
@@ -1635,6 +1669,9 @@ async fn an_erase_plan_puts_each_task_on_its_section_class() {
             "{:?}",
             store.calls()
         );
-        assert_eq!(*store.enqueued.lock().expect("lock"), vec![expected]);
+        assert_eq!(
+            *store.enqueued.lock().expect("lock"),
+            vec![(TaskPhase::Erase, expected)]
+        );
     }
 }
