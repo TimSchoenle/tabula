@@ -3048,6 +3048,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabula-testkit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde_json",
+ "tabula-core",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "testcontainers"
 version = "0.27.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
