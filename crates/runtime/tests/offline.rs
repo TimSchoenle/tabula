@@ -1193,6 +1193,74 @@ async fn an_erase_task_resumes_after_a_lost_lease() {
     assert_eq!(remaining.load(Ordering::SeqCst), 0);
 }
 
+/// An erasure's verify calls no section: it enqueues one check per section that must be empty,
+/// in the section's class. Each check passes or fails on its own section only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verification_fans_out_one_check_per_section() {
+    let remaining = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let eraser = || Countdown {
+        remaining: Arc::clone(&remaining),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let verify = ClaimedTask {
+        phase: TaskPhase::Verify,
+        section: None,
+        partition: None,
+        ..erase_task()
+    };
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![verify], Beat::Extend),
+        erase_registry(eraser()),
+        None,
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled verify", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(matches!(store.calls().as_slice(), [Call::Complete(_)]));
+    assert_eq!(
+        *store.enqueued.lock().expect("lock"),
+        vec![(TaskPhase::SectionVerify, class("extract.light"))]
+    );
+
+    let check = ClaimedTask {
+        phase: TaskPhase::SectionVerify,
+        partition: None,
+        ..erase_task()
+    };
+    let id = check.id;
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![check.clone()], Beat::Extend),
+        erase_registry(eraser()),
+        None,
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled check", |s| !s.calls().is_empty()).await;
+    assert_eq!(
+        h.stop().await.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Transient,
+            "section orders still holds the subject's data".to_owned()
+        )]
+    );
+
+    remaining.store(0, Ordering::SeqCst);
+    let h = start_with(
+        scratch(),
+        FakeStore::new(vec![check], Beat::Extend),
+        erase_registry(eraser()),
+        None,
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("a settled check", |s| !s.calls().is_empty()).await;
+    assert_eq!(h.stop().await.calls(), vec![Call::Complete(id)]);
+}
+
 fn finalize_task() -> ClaimedTask {
     ClaimedTask {
         kind: JobKind::Erase,
