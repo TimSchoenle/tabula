@@ -13,7 +13,7 @@ use tabula_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{PgJobStore, backend, corrupt, expires, to_i64, to_u64};
+use crate::{PgJobStore, abandon, backend, corrupt, expires, to_i64, to_u64};
 
 /// An artifact as a host reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,10 +446,10 @@ impl TicketStore for PgJobStore {
         .await
         .map_err(backend)?;
         let Some(artifact) = artifact else {
-            return Ok(MintOutcome::NotFound);
+            return abandon(tx, MintOutcome::NotFound).await;
         };
         if !artifact.available {
-            return Ok(MintOutcome::Unavailable);
+            return abandon(tx, MintOutcome::Unavailable).await;
         }
         sqlx::query!(
             "DELETE FROM tabula.download_tickets WHERE digest IN (
@@ -495,7 +495,7 @@ impl TicketStore for PgJobStore {
         .await
         .map_err(backend)?;
         let Some(ticket) = ticket else {
-            return Ok(None);
+            return abandon(tx, None).await;
         };
         let granted = if ticket.expires_at > now {
             sqlx::query!(
