@@ -50,7 +50,7 @@ stable, and the crates are not published: depend on a git tag.
 
 | Trait | Crate | What it is for |
 |---|---|---|
-| `Section` | core | One data area. `plan` splits a subject's rows into partitions, each costed in rows. `extract` writes one partition's rows to a `RowSink`, given an `ExtractContext` (subject, partition, `as_of`, job, attempt and a cancellation token). `timeout` optionally bounds each extract, erase batch and verify call. A `SectionError` may carry `retry_after` (honoured up to `PgStoreConfig::retry_after_max`), and `SectionError::not_ready` defers the task without spending an attempt, until the job's deadline or `PgStoreConfig::max_defer`. `describe` gives purpose, legal basis, retention and recipients for the export's README. `export_policy` and `erase_policy` declare what happens to the data. |
+| `Section` | core | One data area. `plan` splits a subject's rows into partitions, each costed in rows. `extract` writes one partition's rows to a `RowSink`, given an `ExtractContext` (subject, partition, `as_of`, job, attempt and a cancellation token). `timeout` optionally bounds each plan, extract, erase batch and verify call. A `SectionError` may carry `retry_after` (honoured up to `PgStoreConfig::retry_after_max`), and `SectionError::not_ready` defers the task without spending an attempt, until the job's deadline or `PgStoreConfig::max_defer`. `describe` gives purpose, legal basis, retention and recipients for the export's README. `export_policy` and `erase_policy` declare what happens to the data. |
 | `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left; both get an `EraseContext`. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
 | `Finisher` | runtime | `assemble` turns a job's parts into deliverables, usually through `tabula_archive::assemble`, which writes sealed volumes. `deliver` tells the subject (the "delivery" step). |
 | `Finalizer` | runtime | An erasure's last phase: the host's final writes (delete the account, write a ledger entry), in the store's transaction, together with `JobStore::complete_finalize`. |
@@ -136,8 +136,10 @@ cost that separates them. Typical splits:
   with a high `max_task_cost`. Every class must be claimed by some process, or its tasks wait
   forever.
 - **Per section:** a section whose `Section::task_class` names a class (one that calls a
-  rate-limited API, say) runs only on workers that claim it. Each such class needs a process that
-  claims it too, or that section's tasks wait like any unclaimed class.
+  rate-limited API, say) runs only on workers that claim it: its plan (cost 1), its extracts and
+  its erase batches. An export's plan only fans out one `section_plan` task per exported section,
+  so each section plans on its own workers, in parallel with the others. Each such class needs a
+  process that claims it too, or that section's tasks wait like any unclaimed class.
 
 `PgStoreConfig::max_in_flight_per_job` stops one large job from taking every slot.
 

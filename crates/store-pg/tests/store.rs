@@ -98,6 +98,46 @@ async fn claim_plan(store: &PgJobStore, job: JobId) -> ClaimedTask {
     plan
 }
 
+/// Completes an export's plan with one section plan for `orders`, recording `part_key`, and
+/// claims that section plan.
+async fn plan_sections(
+    store: &PgJobStore,
+    plan: &ClaimedTask,
+    part_key: Option<WrappedKey>,
+) -> ClaimedTask {
+    let mut next = fan_out(TaskPhase::SectionPlan, &[1], "control");
+    next[0].partition = None;
+    let settled = store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                part_key,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete plan");
+    assert_eq!(settled, Settle::Applied);
+    let section = store
+        .claim(&worker("planner"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("section plan is queued");
+    assert_eq!(section.phase, TaskPhase::SectionPlan);
+    assert_eq!(section.section.as_deref(), Some("orders"));
+    section
+}
+
+/// Claims an export's plan and the section plan it fans out to: the task whose completion
+/// enqueues the extracts.
+async fn claim_section_plan(store: &PgJobStore, job: JobId) -> ClaimedTask {
+    let plan = claim_plan(store, job).await;
+    plan_sections(store, &plan, None).await
+}
+
 /// Creates a job of `kind` and completes its plan with one fan-out task per cost.
 async fn job_with_tasks(
     store: &PgJobStore,
@@ -109,10 +149,9 @@ async fn job_with_tasks(
     let job = new_job(kind, max_attempts);
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
-    let plan = claim_plan(store, id).await;
-    let phase = match kind {
-        JobKind::Export => TaskPhase::Extract,
-        JobKind::Erase => TaskPhase::Erase,
+    let (plan, phase) = match kind {
+        JobKind::Export => (claim_section_plan(store, id).await, TaskPhase::Extract),
+        JobKind::Erase => (claim_plan(store, id).await, TaskPhase::Erase),
     };
     let next = fan_out(phase, costs, task_class);
     let settled = store
@@ -1076,6 +1115,48 @@ async fn ending_a_subjects_exports_cancels_the_running_ones() {
     );
 }
 
+/// An export's plan fans out one section plan per section; a section enqueued twice, as a
+/// retried plan does, stays one task, and the section plan carries the section's class.
+#[tokio::test]
+async fn a_section_plan_is_enqueued_once_per_section() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    let mut next = fan_out(TaskPhase::SectionPlan, &[1, 1], "extract.api");
+    next[1].seq = 0;
+    store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete plan");
+    assert_eq!(phase_count(&pool, id, "section_plan").await, 1);
+    assert_counters(&pool, id).await;
+    assert!(
+        store
+            .claim(&worker("w"), &control(), t0())
+            .await
+            .expect("claim")
+            .is_none(),
+        "the section plan is in the section's class, not the control class"
+    );
+    let section = store
+        .claim(&worker("w"), &profile(&["extract.api"], 10), t0())
+        .await
+        .expect("claim")
+        .expect("section plan");
+    assert_eq!(section.phase, TaskPhase::SectionPlan);
+}
+
 /// Pins plan idempotency: task ids are fresh on every plan run, so only the `(section, seq)`
 /// slot identifies a partition. The same slot enqueued twice must become one task.
 #[tokio::test]
@@ -1085,7 +1166,7 @@ async fn a_fan_out_slot_is_enqueued_once() {
     let job = new_job(JobKind::Export, 3);
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
-    let plan = claim_plan(&store, id).await;
+    let plan = claim_section_plan(&store, id).await;
     let mut next = fan_out(TaskPhase::Extract, &[1, 1], "extract.light");
     next.extend(fan_out(TaskPhase::Extract, &[1, 1], "extract.light"));
     store
@@ -1511,7 +1592,7 @@ async fn complete_refuses_a_finalize_and_a_task_without_a_section() {
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
     let plan = claim_plan(&store, id).await;
-    let mut next = fan_out(TaskPhase::Extract, &[1], "extract.light");
+    let mut next = fan_out(TaskPhase::SectionPlan, &[1], "control");
     next[0].section = None;
     let result = store
         .complete(
@@ -1773,19 +1854,20 @@ async fn the_plans_part_key_reaches_every_later_task() {
         key_id: "kek-1".to_owned(),
         bytes: vec![7; 60],
     };
+    let section = plan_sections(&store, &plan, Some(key.clone())).await;
+    assert_eq!(section.part_key, Some(key.clone()));
     let settled = store
         .complete(
-            plan.id,
-            plan.lease,
+            section.id,
+            section.lease,
             Completion {
                 next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
-                part_key: Some(key.clone()),
                 ..Completion::default()
             },
             t0(),
         )
         .await
-        .expect("complete plan");
+        .expect("complete section plan");
     assert_eq!(settled, Settle::Applied);
 
     let extract = store
@@ -1947,7 +2029,7 @@ async fn a_source_still_not_ready_at_the_deadline_fails_the_job() {
     new.deadline = Some(t0() + Duration::from_secs(60));
     let job = new.id;
     store.create_job(new, t0()).await.expect("create");
-    let plan = claim_plan(&store, job).await;
+    let plan = claim_section_plan(&store, job).await;
     store
         .complete(
             plan.id,

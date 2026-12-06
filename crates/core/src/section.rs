@@ -257,7 +257,7 @@ pub trait Section: Send + Sync {
     /// What erasure does to the section.
     fn erase_policy(&self) -> ErasePolicy;
 
-    /// The longest one extract attempt, one erase batch or one verify call may take; past it
+    /// The longest one plan, one extract attempt, one erase batch or one verify call may take; past it
     /// the attempt fails as transient and is retried. `None`, the default, sets no limit, and a
     /// call that hangs then holds its task until the worker shuts down.
     fn timeout(&self) -> Option<Duration> {
@@ -266,7 +266,7 @@ pub trait Section: Send + Sync {
 
     /// The class of this section's tasks that cost `cost`, overriding the runtime's light/heavy
     /// split. `None`, the default, keeps that split. Extract tasks pass their partition's
-    /// estimated cost; erase tasks pass 1.
+    /// estimated cost; the section's plan task and its erase tasks pass 1.
     ///
     /// Use it to put a section on workers of its own, such as one that calls a rate-limited
     /// API. Only workers whose [`crate::WorkerProfile`] claims the class run these tasks, so a
@@ -277,6 +277,9 @@ pub trait Section: Send + Sync {
     }
 
     /// Splits the subject's data into partitions. Each partition becomes one extract task.
+    ///
+    /// Runs in a task of its own, in the section's class (see [`Section::task_class`]), so
+    /// sections plan in parallel and on the workers that run them.
     ///
     /// Called for exports only. Erasure does not plan: see [`SectionEraser::erase`] for what an
     /// eraser receives instead.
