@@ -1,0 +1,51 @@
+name: CodeQL
+
+# Advanced setup in place of CodeQL default setup. Default setup reads exclusions only from the
+# `github-codeql-config-file` repository property, which a personal-account repository cannot
+# set, so test fixtures and assertion messages raised alerts as if they were production code.
+# The shared action runs with `build-mode: none` and excludes the standard test locations; its
+# README lists them.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Off the hour: GitHub queues the most scheduled runs at the top of the hour and drops some.
+    - cron: "23 4 * * 1"
+
+permissions: {}
+
+# The event is part of the group: a scheduled run and a push to the default branch share its ref,
+# so without it a merge cancelled the weekly analysis.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out the code
+      security-events: write # to upload the SARIF findings to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, rust]
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run CodeQL
+        uses: TimSchoenle/actions/actions/security/codeql@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-security-codeql-v1.1.14
+        with:
+          language: ${{ matrix.language }}

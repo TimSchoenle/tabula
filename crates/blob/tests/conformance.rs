@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-/// Pinned by digest like every image in `deploy/docker-compose.yml`.
+/// Pinned by digest; Renovate moves it (`customManagers` in `renovate.json`).
 const IMAGE: &str = "rustfs/rustfs";
 const TAG: &str = "1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 const ACCESS: &str = "tabulaconformance";

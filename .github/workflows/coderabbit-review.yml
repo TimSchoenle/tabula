@@ -1,0 +1,58 @@
+name: CodeRabbit Review
+
+# workflow_run, not pull_request_target: GitHub runs this file from the default branch, so a pull
+# request cannot rewrite the job that receives the token, and nothing from the pull request is
+# checked out or run. It follows `Generate`, the pull_request workflow that generates files, so
+# CodeRabbit reviews the head after the generated files are committed. The action reads the pull
+# request from the event and skips it when its head has moved since, when it is a draft or a bot's,
+# and when it targets another branch than the default.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- no checkout, no code from the pull request; see above
+    workflows: [Generate]
+    types: [completed]
+
+# A newer push to the same branch supersedes a run that has not posted yet. The head repository is
+# part of the group, so a fork branch with the same name cannot cancel a run of this repository.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  trigger-review:
+    name: Trigger CodeRabbit Review
+    # CodeRabbit does not review public repositories under 10 stars on its own, and answers
+    # `@coderabbitai review` only from a user account, so the comment is posted with a personal
+    # access token. Only a successful run on a branch of this repository asks: a failed Generate run
+    # usually means a patch is about to be committed, and the run on that commit asks instead. A
+    # fork's run stops here, before the job enters the environment that holds the token.
+    # Renovate and release-please branches stop here too: their pull requests are a bot's, which
+    # the action skips, so entering the environment for them only spends a runner.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      !startsWith(github.event.workflow_run.head_branch, 'renovate/') &&
+      !startsWith(github.event.workflow_run.head_branch, 'release-please--')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # CODERABBIT_TRIGGER_TOKEN is an environment secret. The `coderabbit` environment must be
+    # restricted to the default branch in the repository settings, so no workflow a pull request
+    # adds can read it. `deployment: false` keeps each run from recording a deployment.
+    environment:
+      name: coderabbit
+      deployment: false
+    permissions: {} # the comment is posted with the token, not github.token
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+
+      - name: Trigger CodeRabbit Review
+        uses: TimSchoenle/actions/actions/maintenance/trigger-coderabbit-review@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-maintenance-trigger-coderabbit-review-v2.0.5
+        with:
+          token: ${{ secrets.CODERABBIT_TRIGGER_TOKEN }}

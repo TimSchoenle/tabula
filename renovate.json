@@ -1,0 +1,52 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>TimSchoenle/actions//configs/renovate/default",
+    "github>TimSchoenle/actions//configs/renovate/rust-toolchain",
+    "customManagers:githubActionsVersions"
+  ],
+  "packageRules": [
+    {
+      "description": "The MSRV is a compatibility promise, not a dependency: `rust-version` in Cargo.toml, the MSRV badge rendered into the README and the `msrv` CI job move together, as a decision.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDepTypes": [
+        "rust-version"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Both are `=`-pinned in the workspace and `testcontainers-modules` is built against one `testcontainers` line: they move together or the integration suites stop compiling.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "testcontainers",
+        "testcontainers-modules"
+      ],
+      "groupName": "testcontainers"
+    },
+    {
+      "description": "The `sqlx` job runs `sqlx-cli` at `SQLX_CLI_VERSION` against the `sqlx` in Cargo.lock; a CLI from another line writes query data the macros reject.",
+      "matchPackageNames": [
+        "sqlx",
+        "sqlx-cli"
+      ],
+      "groupName": "sqlx"
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "Container images the integration suites start through testcontainers: an `IMAGE` const followed by a `TAG` const, optionally digest-pinned.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^crates/[^/]+/tests/.+\\.rs$/"
+      ],
+      "matchStrings": [
+        "const IMAGE: &str = \"(?<depName>[^\"]+)\";\\s*const TAG: &str = \"(?<currentValue>[^\"@]+)(?:@(?<currentDigest>sha256:[a-f0-9]+))?\";"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}

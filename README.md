@@ -1,4 +1,28 @@
+<!--
+Generated from .github/templates/README.md.hbs. Edit that file, not this one.
+
+CI renders it on every pull request and commits the result back to the branch. A push to `main`
+whose README.md does not match its template fails the `readme` job in .github/workflows/docs.yml,
+which is a required check.
+
+The payload is collected by TimSchoenle/actions/actions/common/readme-variables, which reads
+Cargo.toml and walks docs/. The tag the install snippets pin, the MSRV and the licence all
+come from there, so the release pull request is the commit that corrects them.
+
+Nothing in this comment may contain a mustache that is not a real reference.
+-->
+
 # tabula
+
+A host-agnostic engine for GDPR data-subject requests: exports, erasures and restrictions.
+
+[![Release](https://img.shields.io/github/v/release/TimSchoenle/tabula?sort=semver&filter=v*)](https://github.com/TimSchoenle/tabula/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/TimSchoenle/tabula/ci.yml?branch=main&label=ci)](https://github.com/TimSchoenle/tabula/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/TimSchoenle/tabula/graph/badge.svg)](https://codecov.io/gh/TimSchoenle/tabula)
+[![Licence](https://img.shields.io/github/license/TimSchoenle/tabula)](LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.100-blue)](Cargo.toml)
+
+## What this is
 
 A host-agnostic engine for GDPR data-subject requests: exports (Art. 15 and 20), erasures
 (Art. 17), and the record of restrictions and objections (Art. 18 and 21). It knows no host
@@ -90,19 +114,17 @@ cost that separates them. Typical splits:
 - Both pass the conformance suite in `crates/blob/tests/conformance.rs`. Run a new backend
   through it.
 
-## Developing
+## Contributing
 
-The checked queries in `tabula-store-pg` and its tests compile against `crates/store-pg/.sqlx/`,
-so a build needs no database, a consumer's included. After changing a query or a migration, apply
-the migrations to a scratch database and regenerate:
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers the commit
+convention and the checks CI runs. This README is generated from
+`.github/templates/README.md.hbs`; an edit to the output is overwritten by CI.
 
-```sh
-cd crates/store-pg && DATABASE_URL=postgres://… cargo sqlx prepare -- --all-targets --all-features
-```
+## Security
 
-`SQLX_OFFLINE=true cargo check --workspace --all-targets --all-features` then proves the data is
-complete.
+Do not open a public issue for a vulnerability. [SECURITY.md](SECURITY.md) has the reporting
+instructions and the supported versions.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+`MIT`. See [LICENSE](LICENSE) for the terms.

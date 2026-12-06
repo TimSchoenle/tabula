@@ -1,0 +1,56 @@
+# cargo-deny configuration: `cargo deny check` in CI's `deny` job, with `-D unnecessary-skip` so a
+# skip that no longer matches anything fails. The Generate workflow prunes those automatically.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Every entry: why no fix is possible, why it is not exploitable here, a review date. When the
+# reasoning stops being true, delete the entry and let the gate go red; do not extend the date.
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+# The workspace's own crates are `publish = false`; their MIT licence is checked by review.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl-sys", reason = "every TLS path here is rustls; a consumer should not inherit OpenSSL from a library" },
+    { crate = "native-tls", reason = "pulls openssl-sys; use rustls" },
+]
+# Ecosystem splits, each until its crate converges; the Generate workflow prunes entries that
+# stopped matching. `base64` 0.22 comes with sqlx and testcontainers, the 0.10 `digest` /
+# `crypto-common` line with `crc-fast` under object_store's S3 client; `getrandom`, `hashbrown`,
+# `syn` and `windows-sys` are the usual splits.
+skip = [
+    { crate = "base64" },
+    { crate = "crypto-common" },
+    { crate = "digest" },
+    { crate = "getrandom" },
+    { crate = "hashbrown" },
+    { crate = "syn" },
+    { crate = "windows-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

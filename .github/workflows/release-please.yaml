@@ -1,0 +1,64 @@
+name: release-please
+
+# Release automation. `release-please` maintains one release pull request against `main`,
+# accumulating every conventional commit since the last tag; merging it writes `CHANGELOG.md`,
+# moves `[workspace.package] version` in `Cargo.toml`, tags `v<version>` and publishes the GitHub
+# release. The tag is the artefact: every crate is `publish = false` and consumed as a tagged git
+# dependency, all of them under the one version.
+#
+# The README and `Cargo.lock` are not maintained here. `generate.yaml` re-renders the README from
+# the version in `Cargo.toml` and re-resolves the lockfile on every pull request, so the release
+# pull request carries both.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A release must never be cancelled halfway: the tag, the release and the changelog commit are
+# three separate API calls, and a cancellation between them leaves a state no rerun can infer.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: Release Please
+    environment:
+      name: release
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Nothing for `GITHUB_TOKEN`: every write below (the release commit, the tag, the GitHub
+    # release and the release pull request) is made with the App token minted in this job.
+    permissions: {}
+    # Per package, because `release-please` namespaces its outputs by path once a manifest names
+    # more than one: `<path>--release_created`, where `<path>` is the key under `packages` in
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # An App installation token, not `GITHUB_TOKEN`. Commits pushed with the default token do
+      # not trigger workflows, which would leave the release pull request without the `ci` check
+      # it has to pass and without the README render described above.
+      - name: Generate Bot Token
+        id: generate_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write # release commit, tag and GitHub release
+          permission-pull-requests: write # open and maintain the release pull request
+
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+        with:
+          token: ${{ steps.generate_token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+

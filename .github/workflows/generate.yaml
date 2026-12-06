@@ -1,0 +1,184 @@
+name: Generate
+
+# Every file a tool writes rather than a person. Each generator job runs on the pull request's head
+# and uploads a patch; the Generated Files job is a required check and fails while a patch is not
+# committed yet or a generator failed.
+# generate-commit.yaml, a workflow_run workflow the pull request cannot edit, commits the merged
+# patch to the branch, and the run on that commit decides.
+#
+# Both generators run the pull request's code, so they hold no secret and no write permission and
+# hand on only a patch. The reverse gates stay in ci.yml and docs.yml, which run on
+# every event and therefore also cover the default branch and forks.
+#
+# No `paths` filter: the Generated Files check has to report on every pull request to be required.
+
+on:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: { }
+
+jobs:
+  # Renders README.md. It runs the pull request's own template, so it holds no
+  # secret and a read-only `GITHUB_TOKEN`, and hands on only a patch artifact. generate-commit.yaml
+  # holds the maintenance App's private key, runs nothing from the checkout, and commits the patch.
+  render:
+    name: Render README
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # to fetch code
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
+      artifact_name: ${{ steps.patch.outputs.artifact_name }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Collect the README payload
+        id: variables
+        uses: TimSchoenle/actions/actions/common/readme-variables@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-readme-variables-v2.1.9
+        with:
+          branch: ${{ github.event.repository.default_branch }}
+
+      - name: Render README.md
+        uses: TimSchoenle/actions/actions/common/render-template@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-render-template-v3.0.9
+        with:
+          template: .github/templates/README.md.hbs
+          output: README.md
+          variables: ${{ steps.variables.outputs.variables }}
+
+      - name: Create Patch
+        id: patch
+        uses: TimSchoenle/actions/actions/common/create-patch@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-create-patch-v2.1.3
+        with:
+          artifact_name: docs-readme
+          paths: 'README.md'
+
+  lockfiles:
+    name: Lockfiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # to fetch code
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
+      artifact_name: ${{ steps.patch.outputs.artifact_name }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # The pull request head, not the default merge commit: the patch is committed to the branch,
+      # so it has to be computed against the commit the branch points at, and that is the commit
+      # `commit-patch` checks it against.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      # A release pull request moves the workspace version, which every `tabula-*` entry in the
+      # lockfile records.
+      - name: Resolve the lockfile
+        run: cargo fetch
+
+      - name: Create Patch
+        id: patch
+        uses: TimSchoenle/actions/actions/common/create-patch@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-create-patch-v2.1.3
+        with:
+          artifact_name: update-files-lockfiles
+          paths: 'Cargo.lock'
+
+  # Deletes the [bans] skip entries cargo-deny reports as unnecessary, which `-D unnecessary-skip`
+  # in ci.yml would otherwise fail on, so a dependency update that resolves a duplicate does not need a
+  # hand edit. It runs `cargo metadata` with the toolchain the pull request names, holds no secret
+  # and hands on only a patch; generate-commit.yaml commits a deny.toml change only after
+  # rust/cargo-deny-prune in verify mode has checked that it lost nothing but skip entries. A new duplicate
+  # is never written here: it fails cargo-deny for a person to decide.
+  cargo-deny-skips:
+    name: cargo-deny skip list
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # to fetch code
+    outputs:
+      has_changes: ${{ steps.patch.outputs.has_changes }}
+      artifact_name: ${{ steps.patch.outputs.artifact_name }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # The pull request head, not the default merge commit: the patch is committed to the branch,
+      # so it has to be computed against the commit the branch points at.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # cargo-deny reads the graph through `cargo metadata`.
+      - name: Install pinned toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      # The release cargo-deny-action runs in ci.yml: another release can disagree about which skip
+      # entries are unnecessary.
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-deny@0.22.2
+
+      - name: Prune resolved cargo-deny skip entries
+        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@a89ce2a0556cbbedc9e5927f14d107c2c4ba5995 # tag=actions-rust-cargo-deny-prune-v1.3.0
+        with:
+          source_directory: .
+
+      - name: Create Patch
+        id: patch
+        uses: TimSchoenle/actions/actions/common/create-patch@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-create-patch-v2.1.3
+        with:
+          artifact_name: cargo-deny-skips
+          paths: 'deny.toml'
+
+  # The required check. It needs every generator above and runs whatever their result, so it
+  # reports on every pull request.
+  verdict:
+    name: Generated Files
+    needs: [ render, lockfiles, cargo-deny-skips ]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the commit the merged patch is made from
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+
+      - name: Generated Files Verdict
+        uses: TimSchoenle/actions/actions/common/generated-files-verdict@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-generated-files-verdict-v1.2.9
+        with:
+          needs: ${{ toJSON(needs) }}

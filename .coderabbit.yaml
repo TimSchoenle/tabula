@@ -1,0 +1,86 @@
+# yaml-language-server: $schema=https://storage.googleapis.com/coderabbit_public_assets/schema.v2.json
+tone_instructions: "Direct, no filler, no praise."
+
+reviews:
+  profile: assertive
+
+  auto_review:
+    # Automated pull requests are skipped by author: Renovate opens `renovate/*`, the release
+    # manager app opens `release-please--*`. Both the bot login and the bare slug are listed
+    # because the match is exact.
+    ignore_usernames:
+      - "renovate[bot]"
+      - "renovate"
+      - "automatic-release-manager[bot]"
+      - "automatic-release-manager"
+
+  # Generated or tool-owned files. Review their sources instead.
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!**/target/**"
+    - "!**/CHANGELOG.md"
+    - "!.release-please-manifest.json"
+    - "!README.md" # rendered from .github/templates/README.md.hbs
+    - "!crates/*/.sqlx/**" # written by `cargo sqlx prepare`
+    - "!version.txt"
+
+  path_instructions:
+    - path: "crates/*/src/**/*.rs"
+      instructions: |
+        A GDPR data-subject-request engine consumed by tag from other repositories, so semver
+        applies (pre-1.0: a minor bump is breaking). Flag:
+        - Any path where a job or task can run twice concurrently, or settle after its lease was
+          lost: every write that settles work must be fenced by the lease it was claimed under.
+        - Personal data, keys or download tickets outside `secrecy` types, or reaching `Debug`,
+          `Display`, errors, metrics labels or tracing fields.
+        - An export part, volume or key written in plaintext at rest, or a volume opened without
+          authenticating every chunk before its bytes are used.
+        - An erasure or restriction that can be reported done while a section has not confirmed it.
+        - `unwrap`, `expect`, `panic!` or panicking indexing in non-test code; missing rustdoc,
+          `# Errors` / `# Panics` sections; `#[allow]` instead of `#[expect(..., reason = "...")]`.
+        - Blocking I/O on the async runtime, and cancellation-unsafe loops in the worker and sweeper.
+        `unsafe_code` is forbidden in the workspace; do not suggest `unsafe`.
+    - path: "crates/store-pg/migrations/**"
+      instructions: |
+        Applied migrations are immutable: flag any edit to an existing file (the
+        `migrations_are_unchanged` test pins their checksums). A new migration must be safe to run
+        against a live database and stay inside the `tabula` schema.
+    - path: "crates/*/tests/**"
+      instructions: |
+        Tests. Do not apply documentation or API rules. Flag tests that depend on the network
+        beyond the testcontainers they start, on wall-clock timing without tolerance, or on
+        execution order. A test whose doc comment names a bug pins that bug; flag a change that
+        weakens what it asserts.
+    - path: ".github/workflows/**"
+      instructions: |
+        Every third-party action must be pinned to a full commit SHA with a version comment.
+        Require least-privilege `permissions:`, `persist-credentials: false` on checkout unless
+        pushing, no untrusted `${{ github.event.* }}` interpolation into `run:`, and no
+        `pull_request_target` that checks out or executes pull request code.
+    - path: ".github/templates/**"
+      instructions: |
+        Source of the generated README. Every mustache must reference a real variable, and no
+        string that lives in a manifest may be typed in.
+
+  pre_merge_checks:
+    title:
+      mode: error
+      requirements: |
+        Must follow Conventional Commits: `type(scope)?!?: subject`. Allowed types: feat, fix, perf,
+        revert, docs, refactor, test, style, ci, build, chore, deps. Lowercase, imperative subject,
+        no trailing period. release-please derives the version bump and changelog from it.
+
+  tools:
+    # clippy and action linting already run in CI.
+    clippy:
+      enabled: false
+    zizmor:
+      enabled: false
+    actionlint:
+      enabled: true
+    gitleaks:
+      enabled: true
+    shellcheck:
+      enabled: true
+    markdownlint:
+      enabled: true
