@@ -3,18 +3,18 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tabula_blob::FsBlobStore;
 use tabula_core::{
-    BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, CreateOutcome, ErasePolicy,
-    ExportPolicy, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStore, LeaseId,
-    NewJob, Partition, ReapReport, RowSink, Section, SectionEraser, SectionError, SectionInfo,
-    SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase,
-    WorkerId, WorkerProfile,
+    BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, CreateOutcome, EraseContext,
+    ErasePolicy, ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobId, JobKind, JobPart,
+    JobRecord, JobStore, LeaseId, NewJob, Partition, ReapReport, RowSink, Section, SectionEraser,
+    SectionError, SectionInfo, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass,
+    TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
 use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
@@ -380,6 +380,8 @@ enum Behaviour {
     /// Blocks its thread, as a synchronous driver call would.
     Block(Duration),
     Permanent,
+    /// Never returns, and notes when the context's cancellation fires.
+    AwaitCancel,
 }
 
 struct TestSection {
@@ -391,6 +393,11 @@ struct TestSection {
     started: Arc<AtomicUsize>,
     /// When the last extract call ended, finished or dropped.
     stopped_at: Mutex<Option<Instant>>,
+    /// What the last extract call was told: job, attempt and `as_of`.
+    seen: Mutex<Option<(JobId, u32, OffsetDateTime)>>,
+    /// Set once an extract call's cancellation fired.
+    cancelled: Arc<AtomicBool>,
+    timeout: Option<Duration>,
 }
 
 impl TestSection {
@@ -406,7 +413,16 @@ impl TestSection {
             peak: AtomicUsize::new(0),
             started: Arc::new(AtomicUsize::new(0)),
             stopped_at: Mutex::new(None),
+            seen: Mutex::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            timeout: None,
         })
+    }
+
+    fn timing_out(behaviour: Behaviour, timeout: Duration) -> Arc<Self> {
+        let mut section = Arc::into_inner(Self::new(behaviour)).expect("sole owner");
+        section.timeout = Some(timeout);
+        Arc::new(section)
     }
 }
 
@@ -432,6 +448,10 @@ impl Section for TestSection {
         self.erase_policy.clone()
     }
 
+    fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
     async fn plan(
         &self,
         _subject: &SubjectRef,
@@ -442,10 +462,10 @@ impl Section for TestSection {
 
     async fn extract(
         &self,
-        _subject: &SubjectRef,
-        _partition: &Partition,
+        cx: &ExtractContext<'_>,
         sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
+        *self.seen.lock().expect("lock") = Some((cx.job, cx.attempt, cx.as_of));
         self.started.fetch_add(1, Ordering::SeqCst);
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
@@ -470,6 +490,15 @@ impl Section for TestSection {
                 Ok(())
             }
             Behaviour::Permanent => Err(SectionError::permanent("partition bounds are invalid")),
+            Behaviour::AwaitCancel => {
+                // Detached, as work that outlives the task's abort would be.
+                let (cancel, cancelled) = (cx.cancel.clone(), Arc::clone(&self.cancelled));
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    cancelled.store(true, Ordering::SeqCst);
+                });
+                std::future::pending().await
+            }
         }
     }
 }
@@ -1017,7 +1046,7 @@ impl SectionEraser for Countdown {
         "orders"
     }
 
-    async fn erase(&self, _subject: &SubjectRef, _batch: &Partition) -> Result<u64, SectionError> {
+    async fn erase(&self, _cx: &EraseContext<'_>, _batch: &Partition) -> Result<u64, SectionError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(40)).await;
         let taken = self
@@ -1026,7 +1055,7 @@ impl SectionEraser for Countdown {
         Ok(u64::from(taken.is_ok()))
     }
 
-    async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
+    async fn verify_erased(&self, _cx: &EraseContext<'_>) -> Result<bool, SectionError> {
         Ok(self.remaining.load(Ordering::SeqCst) == 0)
     }
 }
@@ -1365,4 +1394,63 @@ async fn a_committed_finalize_is_done_even_if_the_heartbeat_reports_it_lost() {
         "the heartbeat never ran"
     );
     assert!(store.calls().is_empty(), "calls: {:?}", store.calls());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extract_is_told_its_job_attempt_and_as_of() {
+    let task = extract_task(0);
+    let expected = (task.job_id, task.attempts, task.as_of);
+    let section = TestSection::new(Behaviour::Rows(1));
+    let h = start(
+        FakeStore::new(vec![task], Beat::Extend),
+        Arc::clone(&section),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("complete", |s| !s.calls().is_empty()).await;
+    h.stop().await;
+    assert_eq!(*section.seen.lock().expect("lock"), Some(expected));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extract_past_its_section_timeout_fails_as_transient() {
+    let task = extract_task(0);
+    let id = task.id;
+    let h = start(
+        FakeStore::new(vec![task], Beat::Extend),
+        TestSection::timing_out(Behaviour::Pending, Duration::from_millis(50)),
+        1,
+        Duration::from_secs(1),
+    );
+    h.until("fail", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(
+        matches!(
+            store.calls().as_slice(),
+            [Call::Fail(task, FailureKind::Transient, message)]
+                if *task == id && message.contains("did not finish within")
+        ),
+        "calls: {:?}",
+        store.calls()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_lease_fires_the_extract_cancellation() {
+    let section = TestSection::new(Behaviour::AwaitCancel);
+    let h = start(
+        FakeStore::beat_once_started(
+            vec![extract_task(0)],
+            Beat::Lost,
+            Arc::clone(&section.started),
+        ),
+        Arc::clone(&section),
+        1,
+        Duration::from_millis(100),
+    );
+    h.until("the cancellation", |_| {
+        section.cancelled.load(Ordering::SeqCst)
+    })
+    .await;
+    h.stop().await;
 }

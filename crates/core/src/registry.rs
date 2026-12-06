@@ -189,6 +189,7 @@ mod tests {
     use crate::section::{
         ErasePolicy, ExportPolicy, RowSink, Section, SectionEraser, SectionError, SectionInfo,
     };
+    use crate::{EraseContext, ExtractContext};
 
     struct Named(&'static str);
 
@@ -220,8 +221,7 @@ mod tests {
 
         async fn extract(
             &self,
-            _subject: &SubjectRef,
-            _partition: &Partition,
+            _cx: &ExtractContext<'_>,
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())
@@ -269,13 +269,13 @@ mod tests {
 
         async fn erase(
             &self,
-            _subject: &SubjectRef,
+            _cx: &EraseContext<'_>,
             _batch: &Partition,
         ) -> Result<u64, SectionError> {
             Ok(0)
         }
 
-        async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
+        async fn verify_erased(&self, _cx: &EraseContext<'_>) -> Result<bool, SectionError> {
             Ok(true)
         }
     }

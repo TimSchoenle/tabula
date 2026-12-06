@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy,
-    FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider, LeaseId, NewArtifact, NewTask,
-    ProfileError, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle,
-    StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
-    artifact_prefix,
+    BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, EraseContext, ErasePolicy,
+    ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider,
+    LeaseId, NewArtifact, NewTask, ProfileError, Section, SectionEraser, SectionError,
+    SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId,
+    TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -579,10 +579,13 @@ impl Inner {
 
         // Work and heartbeat run as separate tasks: a section that blocks its thread cannot
         // starve the heartbeat, and a panic surfaces as a `JoinError` instead of a silent slot.
+        // Fired before the work is aborted, for sections whose work outlives an abort.
+        let cancel = CancellationToken::new();
         let mut work = tokio::spawn({
             let inner = Arc::clone(&self);
             let task = task.clone();
-            async move { inner.execute(&task).await }
+            let cancel = cancel.clone();
+            async move { inner.execute(&task, cancel).await }
         });
         let mut beat = tokio::spawn({
             let inner = Arc::clone(&self);
@@ -591,7 +594,9 @@ impl Inner {
         });
 
         let _children = AbortOnDrop(vec![work.abort_handle(), beat.abort_handle()]);
-        let outcome = self.outcome(&task, &mut work, &mut beat, &release).await;
+        let outcome = self
+            .outcome(&task, &mut work, &mut beat, &release, &cancel)
+            .await;
 
         // Work that finished or may still be writing keeps its blobs; any other attempt wrote
         // under its own claim's key, which nothing will record.
@@ -653,6 +658,7 @@ impl Inner {
         work: &mut tokio::task::JoinHandle<Result<Completion, SectionError>>,
         beat: &mut tokio::task::JoinHandle<Stop>,
         release: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Outcome {
         tokio::select! {
             joined = &mut *work => match joined {
@@ -667,6 +673,7 @@ impl Inner {
                 // The lease is gone, so no settle follows. The slot is held until the work has
                 // stopped, so a section that ignores the abort cannot run beside a new claim on
                 // this worker; only shutdown stops the wait.
+                cancel.cancel();
                 let stopped = stop_work(work, self.config.settle_timeout).await;
                 match stopped {
                     // A finalize that returned has committed its task with the host's writes:
@@ -692,6 +699,7 @@ impl Inner {
             () = release.cancelled() => {
                 // Hand the lease back only once the work has stopped writing. Work that had
                 // already finished settles as finished instead.
+                cancel.cancel();
                 match stop_work(work, self.config.settle_timeout).await {
                     Stopped::Finished(Ok(done)) => Outcome::Done(done),
                     Stopped::Finished(Err(_)) | Stopped::Aborted => Outcome::Released,
@@ -807,22 +815,33 @@ impl Inner {
         }
     }
 
-    async fn execute(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+    async fn execute(
+        &self,
+        task: &ClaimedTask,
+        cancel: CancellationToken,
+    ) -> Result<Completion, SectionError> {
         match task.phase {
             TaskPhase::Plan => self.plan(task).await,
             TaskPhase::Extract => {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
                 let sealing = self.unwrap_part_key(task)?;
-                let part = extract_part(
-                    section.as_ref(),
+                let cx = ExtractContext::new(
                     subject,
                     partition,
+                    task.as_of,
+                    task.job_id,
+                    task.attempts,
+                    cancel,
+                );
+                let extract = extract_part(
+                    section.as_ref(),
+                    &cx,
                     self.blobs.as_ref(),
                     key,
                     sealing.as_ref(),
-                )
-                .await?;
+                );
+                let part = bounded(section.as_ref(), extract).await?;
                 Ok(Completion {
                     part: Some(part),
                     ..Completion::default()
@@ -838,22 +857,32 @@ impl Inner {
                     .partition
                     .as_ref()
                     .ok_or_else(|| SectionError::permanent("task carries no partition"))?;
-                let subject = subject_of(task)?;
+                let section = self.section_for(name)?;
+                let cx = EraseContext::new(
+                    subject_of(task)?,
+                    task.as_of,
+                    task.job_id,
+                    task.attempts,
+                    cancel,
+                );
                 // Each batch is its own short transaction; the lease is kept by the heartbeat task
                 // between them, and a retry after a lost lease continues where this stopped.
-                while eraser.erase(subject, partition).await? > 0 {
+                while bounded(section.as_ref(), eraser.erase(&cx, partition)).await? > 0 {
                     tokio::task::yield_now().await;
                 }
                 Ok(Completion::default())
             }
             TaskPhase::Verify => {
-                let subject = subject_of(task)?;
+                let cx = EraseContext::new(
+                    subject_of(task)?,
+                    task.as_of,
+                    task.job_id,
+                    task.attempts,
+                    cancel,
+                );
                 for section in self.registry.iter().filter(|s| verifies(s.as_ref())) {
-                    if !self
-                        .eraser_for(section.name())?
-                        .verify_erased(subject)
-                        .await?
-                    {
+                    let eraser = self.eraser_for(section.name())?;
+                    if !bounded(section.as_ref(), eraser.verify_erased(&cx)).await? {
                         return Err(SectionError::transient(format!(
                             "section {} still holds the subject's data",
                             section.name()
@@ -1047,6 +1076,13 @@ impl Inner {
         })
     }
 
+    fn section_for(&self, name: &str) -> Result<Arc<dyn Section>, SectionError> {
+        self.registry
+            .get(name)
+            .cloned()
+            .ok_or_else(|| SectionError::permanent(format!("section {name} is not registered")))
+    }
+
     fn scoped<'t>(
         &self,
         task: &'t ClaimedTask,
@@ -1065,6 +1101,23 @@ impl Inner {
             .ok_or_else(|| SectionError::permanent("task carries no partition"))?;
         Ok((section, subject_of(task)?, partition))
     }
+}
+
+/// Runs one section call under the section's [`Section::timeout`], if it sets one.
+async fn bounded<T>(
+    section: &dyn Section,
+    call: impl std::future::Future<Output = Result<T, SectionError>>,
+) -> Result<T, SectionError> {
+    let Some(limit) = section.timeout() else {
+        return call.await;
+    };
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(SectionError::transient(format!(
+            "section {} did not finish within {:?}",
+            section.name(),
+            limit
+        )))
+    })
 }
 
 fn failure_kind(err: &SectionError) -> FailureKind {
