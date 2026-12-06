@@ -36,6 +36,7 @@ jobs:
       sqlx: ${{ steps.paths.outputs.sqlx }}
       fmt: ${{ steps.paths.outputs.fmt }}
       fuzz: ${{ steps.paths.outputs.fuzz }}
+      bench: ${{ steps.paths.outputs.bench }}
       release: ${{ steps.release.outputs.release }}
     steps:
       - name: Harden Runner
@@ -80,7 +81,7 @@ jobs:
           RELEASE: ${{ steps.release.outputs.release }}
         run: |
           set -euo pipefail
-          areas=(rust deny sqlx fmt fuzz)
+          areas=(rust deny sqlx fmt fuzz bench)
           declare -A hit
           if [ "$RELEASE" = "true" ]; then
             : # every area stays false
@@ -97,8 +98,10 @@ jobs:
                   hit[deny]=true ;;
                 fuzz/*)
                   hit[fuzz]=true; hit[fmt]=true ;;
+                bench/*)
+                  hit[bench]=true; hit[fmt]=true ;;
                 crates/*)
-                  hit[rust]=true; hit[fmt]=true; hit[fuzz]=true
+                  hit[rust]=true; hit[fmt]=true; hit[fuzz]=true; hit[bench]=true
                   case "$path" in
                     crates/*/Cargo.toml) hit[deny]=true ;;
                   esac
@@ -155,6 +158,7 @@ jobs:
       # `fuzz/` is a workspace of its own; formatted with this toolchain, since the nightly it
       # pins carries no rustfmt.
       - run: cargo fmt --all --check --manifest-path fuzz/Cargo.toml
+      - run: cargo fmt --all --check --manifest-path bench/Cargo.toml
 
   clippy:
     name: clippy (${{ matrix.name }})
@@ -494,6 +498,88 @@ jobs:
               -- -dict=fuzz/dictionaries/tabula.dict -max_total_time=30
           done
 
+  # Instruction counts under callgrind, so the threshold does not flake on a shared runner. The
+  # base commit is measured in the same job and saved as a baseline, then the pull request is
+  # compared against it: a bench whose instruction count grows by more than 5% fails the job.
+  # A bench new in the pull request has nothing to compare against and passes.
+  bench:
+    name: bench (instructions)
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.heavy == 'true' && needs.changes.outputs.bench == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      # Must match `gungraun` in bench/Cargo.lock.
+      # renovate: datasource=crate depName=gungraun-runner
+      GUNGRAUN_RUNNER_VERSION: 0.20.1
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: head
+      # The head checkout is the merge of the pull request into its base, so the base to compare
+      # against is that merge's first parent, not `pull_request.base.sha`: that is where the
+      # branch started, and the base branch may have moved on since.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          path: base
+      - name: check out the merge's base parent
+        working-directory: base
+        run: git checkout --detach HEAD^1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rust-src-dir: head
+          cache-workspaces: |
+            head/bench
+            base/bench
+      # Both runs must share one results directory for the comparison. `runner` is not available
+      # in a job-level `env`, hence a step.
+      - name: shared gungraun home
+        run: echo "GUNGRAUN_HOME=${RUNNER_TEMP}/gungraun" >> "$GITHUB_ENV"
+      - name: install valgrind
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q valgrind
+      - name: install gungraun-runner
+        run: cargo install gungraun-runner --locked --version "$GUNGRAUN_RUNNER_VERSION"
+      - name: lint the benches
+        working-directory: head/bench
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # A base from before `bench/` existed has nothing to compare against.
+      - name: measure the base
+        id: base
+        working-directory: base
+        run: |
+          set -euo pipefail
+          if [ -f bench/Cargo.toml ]; then
+            cd bench
+            cargo bench --locked --bench instructions -- --save-baseline=base
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the base has no bench/ workspace; measuring without a comparison"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: compare the pull request
+        working-directory: head/bench
+        env:
+          PRESENT: ${{ steps.base.outputs.present }}
+        run: |
+          set -euo pipefail
+          if [ "$PRESENT" = "true" ]; then
+            cargo bench --locked --bench instructions -- --baseline=base --callgrind-limits='ir=5%'
+          else
+            cargo bench --locked --bench instructions
+          fi
+
   ci:
     name: ci
     if: always()
@@ -511,6 +597,7 @@ jobs:
         msrv,
         consumer-smoke-test,
         fuzz,
+        bench,
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 5

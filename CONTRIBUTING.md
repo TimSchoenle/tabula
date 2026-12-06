@@ -32,6 +32,9 @@ needs no sanitizer:
 cd fuzz && cargo test
 ```
 
+The benchmarks are a workspace of their own too (`bench/README.md`). CI compares instruction
+counts against the pull request's base and fails on a growth over 5%.
+
 ## Generated files
 
 `README.md` is rendered from `.github/templates/README.md.hbs` by CI; edit the template.
