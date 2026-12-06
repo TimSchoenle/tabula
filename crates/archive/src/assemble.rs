@@ -9,7 +9,7 @@ use futures::{StreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{
     ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, Clock, JobId, JobPart, KeyProvider,
-    LeaseId, NewArtifact, SectionError, SectionRegistry, artifact_prefix,
+    LeaseId, NewArtifact, SectionError, SectionRegistry, WrappedKey, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -17,10 +17,11 @@ use tokio::sync::mpsc;
 use crate::keys::generate_data_key;
 use crate::manifest::{self, Described, MANIFEST_NAME, Placed};
 use crate::metrics::{ARTIFACT_BYTES, ASSEMBLE_DURATION};
+use crate::part::PartKey;
 use crate::plan::{self, PlannedPart};
 use crate::readme::{self, README_NAME};
 use crate::seal::{Sealer, context, sealed_len};
-use crate::zip::{ZipOptions, ZipWriter, entry_bound};
+use crate::zip::{DEFAULT_LEVEL, ZipOptions, ZipWriter, entry_bound};
 
 /// Sealed chunks buffered between the archive writer and the blob store.
 const CHANNEL_DEPTH: usize = 4;
@@ -34,6 +35,7 @@ const MIN_PARTS_PER_VOLUME: u64 = 4;
 pub struct ArchiveConfig {
     prefix: String,
     volume_max_bytes: u64,
+    compression_level: u32,
 }
 
 /// Error returned for archive settings that cannot work.
@@ -43,6 +45,9 @@ pub enum InvalidArchiveConfig {
     /// The file name prefix is not a plain lowercase name.
     #[error("archive prefix {0:?} must be 1 to 32 of [a-z0-9-]")]
     Prefix(String),
+    /// The DEFLATE level is above 9.
+    #[error("compression level {0} is outside 0..=9")]
+    CompressionLevel(u32),
     /// A volume could not hold a few parts of the largest size.
     #[error("a volume cap of {cap} bytes is below {minimum}, four parts of the largest size")]
     VolumeCap {
@@ -80,7 +85,29 @@ impl ArchiveConfig {
         Ok(Self {
             prefix: prefix.to_owned(),
             volume_max_bytes,
+            compression_level: DEFAULT_LEVEL,
         })
+    }
+
+    /// Sets the DEFLATE level of every entry: 0 stores the data in DEFLATE's uncompressed blocks,
+    /// 9 compresses hardest. The default, 6, is zlib's. Parts that are already compressed gain
+    /// little above 1, and assembly is CPU-bound on DEFLATE, so a lower level is faster.
+    ///
+    /// # Errors
+    /// [`InvalidArchiveConfig::CompressionLevel`] for a level above 9.
+    pub fn with_compression_level(mut self, level: u32) -> Result<Self, InvalidArchiveConfig> {
+        if level > 9 {
+            return Err(InvalidArchiveConfig::CompressionLevel(level));
+        }
+        self.compression_level = level;
+        Ok(self)
+    }
+
+    fn zip_options(&self) -> ZipOptions {
+        ZipOptions {
+            level: self.compression_level,
+            ..ZipOptions::default()
+        }
     }
 }
 
@@ -160,6 +187,9 @@ pub struct ArchiveJob<'a> {
     pub registry: &'a SectionRegistry,
     /// The job's parts, by section and position.
     pub parts: &'a [JobPart],
+    /// The wrapped key the parts are sealed with ([`tabula_core::ClaimedTask::part_key`]);
+    /// `None` for a job planned before parts were sealed, whose parts are plaintext.
+    pub part_key: Option<&'a WrappedKey>,
 }
 
 /// How long and how often the volumes can be downloaded.
@@ -193,6 +223,11 @@ pub async fn assemble(
         return Err(ArchiveError::DownloadLimit(terms.max_downloads));
     }
     let started = Instant::now();
+    let part_key = job
+        .part_key
+        .map(|wrapped| PartKey::unwrap(keys, job.job, wrapped))
+        .transpose()
+        .map_err(|_| ArchiveError::Key)?;
     let mut planned = plan::place(job.parts)?;
     let sections = manifest::describe(job.registry);
     let volumes = split_to_fit(config, job, &sections, &mut planned)?;
@@ -205,7 +240,17 @@ pub async fn assemble(
             readme: &readme,
             parts: planned.iter().filter(|p| p.volume == volume).collect(),
         };
-        written.push(write_volume(job, volume, &contents, blobs, keys).await?);
+        written.push(
+            write_volume(
+                job,
+                config.zip_options(),
+                volume,
+                &contents,
+                (blobs, part_key.as_ref()),
+                keys,
+            )
+            .await?,
+        );
     }
     // Dated from the end, so a long assembly does not eat into the time to download it.
     let expires_at = time::Duration::try_from(terms.ttl)
@@ -306,9 +351,10 @@ impl Written {
 
 async fn write_volume(
     job: ArchiveJob<'_>,
+    options: ZipOptions,
     volume: u32,
     contents: &Contents<'_>,
-    blobs: &dyn BlobStore,
+    (blobs, part_key): (&dyn BlobStore, Option<&PartKey>),
     keys: &dyn KeyProvider,
 ) -> Result<Written, ArchiveError> {
     let id = ArtifactId::new();
@@ -332,7 +378,8 @@ async fn write_volume(
             sha256: Sha256::new(),
             bytes: 0,
         };
-        let result = write_contents(job.as_of, contents, blobs, &mut sink).await;
+        let result =
+            write_contents(job.as_of, options, contents, (blobs, part_key), &mut sink).await;
         match result {
             Ok(()) => sink.finish().await,
             Err(err) => {
@@ -434,68 +481,151 @@ impl VolumeSink {
 
 async fn write_contents(
     as_of: OffsetDateTime,
+    options: ZipOptions,
     contents: &Contents<'_>,
-    blobs: &dyn BlobStore,
+    source: (&dyn BlobStore, Option<&PartKey>),
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
-    let mut zip = ZipWriter::new(as_of, ZipOptions::default());
-    let mut out = Vec::new();
+    let mut archive = Archive::new(ZipWriter::new(as_of, options));
     for (name, data) in [
         (MANIFEST_NAME, contents.manifest),
         (README_NAME, contents.readme.as_bytes()),
     ] {
-        zip.begin(name, len(data), &mut out)?;
-        for chunk in data.chunks(FLUSH_BYTES) {
-            zip.write(chunk, &mut out)?;
-            flush_if_full(&mut out, sink).await?;
-        }
-        zip.end(&mut out)?;
+        archive.begin(name, len(data))?;
+        archive.write(data, sink).await?;
+        archive.end(sink).await?;
     }
     for planned in &contents.parts {
-        write_part(planned, blobs, &mut zip, &mut out, sink).await?;
+        write_part(planned, source, &mut archive, sink).await?;
     }
-    zip.finish(&mut out)?;
-    sink.send(&mut out).await
+    archive.finish(sink).await
 }
 
-async fn flush_if_full(out: &mut Vec<u8>, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
-    if out.len() >= FLUSH_BYTES {
-        sink.send(out).await?;
+/// Input gathered before it is compressed: large enough that moving the work to a blocking
+/// thread costs little next to the work itself.
+const DEFLATE_BATCH: usize = 1024 * 1024;
+
+/// The archive being written. DEFLATE is nearly all of assembly's CPU time, so each batch is
+/// compressed on a blocking thread rather than on the runtime's workers, which would otherwise
+/// stall every other task they run for the length of an export.
+struct Archive {
+    /// The writer and its output, lent to the blocking thread while a batch compresses; `None`
+    /// only if that thread panicked.
+    state: Option<(ZipWriter, Vec<u8>)>,
+    batch: Vec<u8>,
+}
+
+impl Archive {
+    fn new(zip: ZipWriter) -> Self {
+        Self {
+            state: Some((zip, Vec::new())),
+            batch: Vec::with_capacity(DEFLATE_BATCH),
+        }
     }
-    Ok(())
+
+    fn state(&mut self) -> io::Result<&mut (ZipWriter, Vec<u8>)> {
+        self.state.as_mut().ok_or_else(lost)
+    }
+
+    fn begin(&mut self, name: &str, size: u64) -> io::Result<()> {
+        let (zip, out) = self.state()?;
+        zip.begin(name, size, out)
+    }
+
+    /// Adds data to the open entry, compressing once a batch is full.
+    async fn write(&mut self, mut data: &[u8], sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        while !data.is_empty() {
+            let room = DEFLATE_BATCH - self.batch.len();
+            let (now, rest) = data.split_at(room.min(data.len()));
+            self.batch.extend_from_slice(now);
+            data = rest;
+            if self.batch.len() == DEFLATE_BATCH {
+                self.deflate(sink).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compresses what the batch holds on a blocking thread, then passes on full output.
+    async fn deflate(&mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let (mut zip, mut out) = self.state.take().ok_or_else(lost)?;
+        let mut batch = std::mem::take(&mut self.batch);
+        let (zip, out, batch, written) = tokio::task::spawn_blocking(move || {
+            let written = zip.write(&batch, &mut out);
+            batch.clear();
+            (zip, out, batch, written)
+        })
+        .await
+        .map_err(|_| io::Error::other("the compression thread panicked"))?;
+        self.state = Some((zip, out));
+        self.batch = batch;
+        written?;
+        let (_, out) = self.state()?;
+        if out.len() >= FLUSH_BYTES {
+            sink.send(out).await?;
+        }
+        Ok(())
+    }
+
+    async fn end(&mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        self.deflate(sink).await?;
+        let (zip, out) = self.state()?;
+        zip.end(out)?;
+        Ok(())
+    }
+
+    async fn finish(mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        self.deflate(sink).await?;
+        let (zip, mut out) = self.state.take().ok_or_else(lost)?;
+        zip.finish(&mut out)?;
+        sink.send(&mut out).await
+    }
+}
+
+fn lost() -> io::Error {
+    io::Error::other("the archive was lost to a failed compression")
 }
 
 /// Copies a part into the archive, checking it against its record on the way: the manifest
 /// vouches for these bytes.
 async fn write_part(
     planned: &PlannedPart<'_>,
-    blobs: &dyn BlobStore,
-    zip: &mut ZipWriter,
-    out: &mut Vec<u8>,
+    (blobs, part_key): (&dyn BlobStore, Option<&PartKey>),
+    archive: &mut Archive,
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let record = &planned.part.record;
     let key = blob_key(record.blob_key.clone())?;
-    let mut body = blobs.get_stream(&key).await.map_err(|err| match err {
+    let stored = blobs.get_stream(&key).await.map_err(|err| match err {
         BlobError::NotFound(_) => ArchiveError::MissingPart,
         err => ArchiveError::Blob(err),
     })?;
+    let mut body = match part_key {
+        Some(part_key) => part_key
+            .open(&record.blob_key, stored)
+            .map_err(|_| ArchiveError::Key)?,
+        None => stored,
+    };
     let mut sha256 = Sha256::new();
     let mut read = 0u64;
-    zip.begin(&planned.path, record.bytes, out)?;
+    archive.begin(&planned.path, record.bytes)?;
     while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
+        // A part that fails to authenticate is not the one recorded.
+        let chunk = chunk.map_err(|err| match err.kind() {
+            io::ErrorKind::InvalidData => ArchiveError::PartMismatch,
+            _ => ArchiveError::Write(err),
+        })?;
         read = read.saturating_add(len(&chunk));
         if read > record.bytes {
             return Err(ArchiveError::PartMismatch);
         }
         sha256.update(&chunk);
-        for piece in chunk.chunks(FLUSH_BYTES) {
-            zip.write(piece, out)?;
-            flush_if_full(out, sink).await?;
-        }
+        archive.write(&chunk, sink).await?;
     }
-    zip.end(out)?;
+    archive.end(sink).await?;
     if read != record.bytes || hex(sha256.finalize().as_ref()) != record.sha256 {
         return Err(ArchiveError::PartMismatch);
     }
@@ -522,8 +652,8 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use tabula_blob::FsBlobStore;
     use tabula_core::{
-        BlobMeta, ErasePolicy, ExportPolicy, PartRecord, Partition, RowSink, Section,
-        SectionErrorKind, SectionInfo, SubjectRef,
+        BlobMeta, ErasePolicy, ExportPolicy, ExtractContext, PartRecord, Partition, PlanContext,
+        RowSink, Section, SectionErrorKind, SectionInfo,
     };
     use time::macros::datetime;
 
@@ -532,6 +662,24 @@ pub(crate) mod tests {
     use crate::seal::{SealedVolume, open_volume};
 
     const AS_OF: OffsetDateTime = datetime!(2026-12-01 10:20:30 UTC);
+
+    #[test]
+    fn a_compression_level_above_nine_is_refused() {
+        let config = ArchiveConfig::new("host", 1 << 30, 1 << 20).expect("config");
+        assert_eq!(
+            config
+                .clone()
+                .with_compression_level(9)
+                .map(|c| c.compression_level),
+            Ok(9)
+        );
+        assert_eq!(
+            config
+                .with_compression_level(10)
+                .map(|c| c.compression_level),
+            Err(InvalidArchiveConfig::CompressionLevel(10))
+        );
+    }
 
     pub(crate) struct TestSection {
         name: &'static str,
@@ -563,17 +711,12 @@ pub(crate) mod tests {
         fn erase_policy(&self) -> ErasePolicy {
             ErasePolicy::Cascade
         }
-        async fn plan(
-            &self,
-            _subject: &SubjectRef,
-            _as_of: OffsetDateTime,
-        ) -> Result<Vec<Partition>, SectionError> {
+        async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())
         }
         async fn extract(
             &self,
-            _subject: &SubjectRef,
-            _partition: &Partition,
+            _cx: &ExtractContext<'_>,
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())
@@ -599,14 +742,32 @@ pub(crate) mod tests {
     struct Scratch {
         dir: PathBuf,
         blobs: FsBlobStore,
+        /// The job's part key; `None` writes plaintext parts, as a job planned before parts
+        /// were sealed has.
+        part_key: Option<(PartKey, WrappedKey)>,
     }
+
+    const JOB: u128 = 7;
 
     impl Scratch {
         fn new() -> Self {
+            let keys = ring("k1", &[("k1", 1)]);
+            let part_key = PartKey::generate(&keys, JobId::from_uuid(uuid::Uuid::from_u128(JOB)))
+                .expect("part key");
+            let mut scratch = Self::plaintext();
+            scratch.part_key = Some(part_key);
+            scratch
+        }
+
+        fn plaintext() -> Self {
             let name = format!("tabula-archive-test-{}", uuid::Uuid::new_v4());
             let dir = std::env::temp_dir().join(name);
             let blobs = FsBlobStore::new(&dir).expect("blob store");
-            Self { dir, blobs }
+            Self {
+                dir,
+                blobs,
+                part_key: None,
+            }
         }
 
         async fn part(&self, section: &str, seq: u32, data: Vec<u8>) -> JobPart {
@@ -617,7 +778,10 @@ pub(crate) mod tests {
                 bytes: len(&data),
                 blob_key: key.clone(),
             };
-            let body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(data))]));
+            let mut body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(data))]));
+            if let Some((part_key, _)) = &self.part_key {
+                body = part_key.seal(&key, body).expect("seal");
+            }
             let key = BlobKey::new(key).expect("key");
             self.blobs.put_stream(&key, body).await.expect("put part");
             JobPart {
@@ -648,13 +812,15 @@ pub(crate) mod tests {
             let config = ArchiveConfig {
                 prefix: "host".to_owned(),
                 volume_max_bytes: cap,
+                compression_level: DEFAULT_LEVEL,
             };
             let job = ArchiveJob {
-                job: JobId::from_uuid(uuid::Uuid::from_u128(7)),
+                job: JobId::from_uuid(uuid::Uuid::from_u128(JOB)),
                 lease: LeaseId::new(),
                 as_of: AS_OF,
                 registry,
                 parts,
+                part_key: self.part_key.as_ref().map(|(_, wrapped)| wrapped),
             };
             let terms = Terms {
                 ttl: Duration::from_secs(3600),
@@ -911,6 +1077,60 @@ pub(crate) mod tests {
         );
     }
 
+    /// A job planned before parts were sealed has plaintext parts and no part key; it still
+    /// assembles.
+    #[tokio::test]
+    async fn plaintext_parts_of_an_older_job_assemble() {
+        let scratch = Scratch::plaintext();
+        let registry = registry([TestSection::new("profile")]);
+        let part = scratch.part("profile", 0, noise(2, 1_000)).await;
+        let artifacts = scratch
+            .assemble(1_000_000, &registry, &[part])
+            .await
+            .expect("assembled");
+        let archive = scratch.open(&artifacts[0]).await;
+        assert_eq!(
+            read_entry(&archive, "sections/profile/part-00001.ndjson"),
+            noise(2, 1_000)
+        );
+    }
+
+    /// Parts are stored sealed: their bytes on disk are not the rows.
+    #[tokio::test]
+    async fn parts_are_not_stored_in_plaintext() {
+        let scratch = Scratch::new();
+        let rows = b"{\"email\":\"subject@example.org\"}\n".repeat(100);
+        let part = scratch.part("profile", 0, rows.clone()).await;
+        let stored = std::fs::read(scratch.dir.join(&part.record.blob_key)).expect("stored part");
+        assert_eq!(len(&stored), crate::sealed_part_len(len(&rows)));
+        assert!(!stored.windows(9).any(|w| w == b"subject@e"));
+    }
+
+    /// Pins a part sealed under another job's key: it must not assemble.
+    #[tokio::test]
+    async fn a_part_under_another_jobs_key_fails() {
+        let scratch = Scratch::new();
+        let registry = registry([TestSection::new("profile")]);
+        let part = scratch.part("profile", 0, noise(3, 100)).await;
+        let keys = ring("k1", &[("k1", 1)]);
+        let (_, other) = PartKey::generate(&keys, JobId::new()).expect("other key");
+        let job = ArchiveJob {
+            job: JobId::from_uuid(uuid::Uuid::from_u128(JOB)),
+            lease: LeaseId::new(),
+            as_of: AS_OF,
+            registry: &registry,
+            parts: std::slice::from_ref(&part),
+            part_key: Some(&other),
+        };
+        let config = ArchiveConfig::new("host", 1_000_000, 1_000).expect("config");
+        let terms = Terms {
+            ttl: Duration::from_secs(3600),
+            max_downloads: 3,
+        };
+        let result = assemble(&config, job, terms, &scratch.blobs, &keys, &FixedClock).await;
+        assert!(matches!(result, Err(ArchiveError::Key)), "{result:?}");
+    }
+
     fn files_under(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir).map_or(0, |entries| {
             entries
@@ -978,17 +1198,12 @@ pub(crate) mod tests {
         fn erase_policy(&self) -> ErasePolicy {
             ErasePolicy::Cascade
         }
-        async fn plan(
-            &self,
-            _subject: &SubjectRef,
-            _as_of: OffsetDateTime,
-        ) -> Result<Vec<Partition>, SectionError> {
+        async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())
         }
         async fn extract(
             &self,
-            _subject: &SubjectRef,
-            _partition: &Partition,
+            _cx: &ExtractContext<'_>,
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())

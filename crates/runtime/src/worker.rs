@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy,
-    FailureKind, Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask,
-    ProfileError, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle,
-    StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
-    artifact_prefix,
+    BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, EraseContext, ErasePolicy,
+    ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider,
+    LeaseId, NewArtifact, NewTask, PlanContext, ProfileError, Section, SectionEraser, SectionError,
+    SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId,
+    TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -18,7 +18,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::extract::{extract_part, part_key, sections_prefix};
-use crate::metrics::{LEASE_LOST, TASK_DURATION, TASK_FAILURES, TASKS_CLAIMED};
+use crate::metrics::{LEASE_LOST, TASK_DEFERRALS, TASK_DURATION, TASK_FAILURES, TASKS_CLAIMED};
+use tabula_archive::PartKey;
 
 /// Most ended jobs one pass sweeps; the rest wait for the next pass.
 const SWEEP_BATCH: u32 = 32;
@@ -199,13 +200,15 @@ struct Inner {
     config: RuntimeConfig,
     finisher: Arc<dyn Finisher>,
     finalizer: Arc<dyn Finalizer>,
+    part_keys: Option<Arc<dyn KeyProvider>>,
 }
 
 /// How a task ended, before it is settled with the store.
 #[derive(Debug)]
 enum Outcome {
     Done(Completion),
-    Failed(FailureKind, String),
+    /// How it failed, why, and the earliest the source wants to be asked again.
+    Failed(FailureKind, String, Option<Duration>),
     /// The lease is gone; another claim owns the task now.
     Lost,
     /// The job ended; the store cancelled the task at the heartbeat.
@@ -247,6 +250,7 @@ impl Worker {
                 config,
                 finisher: Arc::new(MissingFinisher),
                 finalizer: Arc::new(MissingFinalizer),
+                part_keys: None,
             },
         }
     }
@@ -255,6 +259,16 @@ impl Worker {
     #[must_use]
     pub fn with_finisher(mut self, finisher: Arc<dyn Finisher>) -> Self {
         self.inner.finisher = finisher;
+        self
+    }
+
+    /// Sets the key provider that wraps each export's part key. The extract parts are sealed at
+    /// rest under one data key per job, generated when the export is planned; without a provider,
+    /// planning an export fails permanently rather than writing personal data in plaintext.
+    /// Assembly unwraps the same key, so the finisher needs a provider that opens it.
+    #[must_use]
+    pub fn with_part_keys(mut self, keys: Arc<dyn KeyProvider>) -> Self {
+        self.inner.part_keys = Some(keys);
         self
     }
 
@@ -566,10 +580,13 @@ impl Inner {
 
         // Work and heartbeat run as separate tasks: a section that blocks its thread cannot
         // starve the heartbeat, and a panic surfaces as a `JoinError` instead of a silent slot.
+        // Fired before the work is aborted, for sections whose work outlives an abort.
+        let cancel = CancellationToken::new();
         let mut work = tokio::spawn({
             let inner = Arc::clone(&self);
             let task = task.clone();
-            async move { inner.execute(&task).await }
+            let cancel = cancel.clone();
+            async move { inner.execute(&task, cancel).await }
         });
         let mut beat = tokio::spawn({
             let inner = Arc::clone(&self);
@@ -578,7 +595,9 @@ impl Inner {
         });
 
         let _children = AbortOnDrop(vec![work.abort_handle(), beat.abort_handle()]);
-        let outcome = self.outcome(&task, &mut work, &mut beat, &release).await;
+        let outcome = self
+            .outcome(&task, &mut work, &mut beat, &release, &cancel)
+            .await;
 
         // Work that finished or may still be writing keeps its blobs; any other attempt wrote
         // under its own claim's key, which nothing will record.
@@ -599,18 +618,25 @@ impl Inner {
                 self.settle(task.id, store.complete(task.id, task.lease, done, now))
                     .await
             }
-            Outcome::Failed(kind, message) => {
-                ::metrics::counter!(TASK_FAILURES, "class" => class.clone()).increment(1);
-                tracing::warn!(
-                    task = %task.id,
-                    phase = task.phase.as_str(),
-                    ?kind,
-                    error = %message,
-                    "tabula task failed"
-                );
+            Outcome::Failed(kind, message, retry_after) => {
+                if kind == FailureKind::NotReady {
+                    ::metrics::counter!(TASK_DEFERRALS, "section" => section.clone()).increment(1);
+                    tracing::debug!(task = %task.id, error = %message, "tabula task deferred");
+                } else {
+                    ::metrics::counter!(TASK_FAILURES, "class" => class.clone()).increment(1);
+                    tracing::warn!(
+                        task = %task.id,
+                        phase = task.phase.as_str(),
+                        ?kind,
+                        error = %message,
+                        "tabula task failed"
+                    );
+                }
+                let not_before =
+                    retry_after.and_then(|after| now.checked_add(after.try_into().ok()?));
                 self.settle(
                     task.id,
-                    store.fail(task.id, task.lease, kind, &message, now),
+                    store.fail(task.id, task.lease, kind, &message, not_before, now),
                 )
                 .await
             }
@@ -640,20 +666,22 @@ impl Inner {
         work: &mut tokio::task::JoinHandle<Result<Completion, SectionError>>,
         beat: &mut tokio::task::JoinHandle<Stop>,
         release: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Outcome {
         tokio::select! {
             joined = &mut *work => match joined {
                 Ok(Ok(done)) => Outcome::Done(done),
-                Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message),
+                Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message, err.retry_after),
                 Err(err) => {
                     tracing::error!(task = %task.id, error = %err, "tabula task panicked");
-                    Outcome::Failed(FailureKind::Transient, "task panicked".to_owned())
+                    Outcome::Failed(FailureKind::Transient, "task panicked".to_owned(), None)
                 }
             },
             stop = &mut *beat => {
                 // The lease is gone, so no settle follows. The slot is held until the work has
                 // stopped, so a section that ignores the abort cannot run beside a new claim on
                 // this worker; only shutdown stops the wait.
+                cancel.cancel();
                 let stopped = stop_work(work, self.config.settle_timeout).await;
                 match stopped {
                     // A finalize that returned has committed its task with the host's writes:
@@ -679,6 +707,7 @@ impl Inner {
             () = release.cancelled() => {
                 // Hand the lease back only once the work has stopped writing. Work that had
                 // already finished settles as finished instead.
+                cancel.cancel();
                 match stop_work(work, self.config.settle_timeout).await {
                     Stopped::Finished(Ok(done)) => Outcome::Done(done),
                     Stopped::Finished(Err(_)) | Stopped::Aborted => Outcome::Released,
@@ -794,20 +823,35 @@ impl Inner {
         }
     }
 
-    async fn execute(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+    async fn execute(
+        &self,
+        task: &ClaimedTask,
+        cancel: CancellationToken,
+    ) -> Result<Completion, SectionError> {
         match task.phase {
             TaskPhase::Plan => self.plan(task).await,
+            TaskPhase::SectionPlan => self.plan_section(task, cancel).await,
             TaskPhase::Extract => {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
-                let part = extract_part(
-                    section.as_ref(),
+                let sealing = self.unwrap_part_key(task)?;
+                let cx = ExtractContext::new(
                     subject,
                     partition,
+                    task.as_of,
+                    task.job_id,
+                    task.attempts,
+                    cancel,
+                )
+                .with_identifier(identifier_for(section.as_ref(), task)?);
+                let extract = extract_part(
+                    section.as_ref(),
+                    &cx,
                     self.blobs.as_ref(),
                     key,
-                )
-                .await?;
+                    sealing.as_ref(),
+                );
+                let part = bounded(section.as_ref(), extract).await?;
                 Ok(Completion {
                     part: Some(part),
                     ..Completion::default()
@@ -823,27 +867,39 @@ impl Inner {
                     .partition
                     .as_ref()
                     .ok_or_else(|| SectionError::permanent("task carries no partition"))?;
-                let subject = subject_of(task)?;
+                let section = self.section_for(name)?;
+                let cx = EraseContext::new(
+                    subject_of(task)?,
+                    task.as_of,
+                    task.job_id,
+                    task.attempts,
+                    cancel,
+                )
+                .with_identifier(identifier_for(section.as_ref(), task)?);
                 // Each batch is its own short transaction; the lease is kept by the heartbeat task
                 // between them, and a retry after a lost lease continues where this stopped.
-                while eraser.erase(subject, partition).await? > 0 {
+                while bounded(section.as_ref(), eraser.erase(&cx, partition)).await? > 0 {
                     tokio::task::yield_now().await;
                 }
                 Ok(Completion::default())
             }
-            TaskPhase::Verify => {
-                let subject = subject_of(task)?;
-                for section in self.registry.iter().filter(|s| verifies(s.as_ref())) {
-                    if !self
-                        .eraser_for(section.name())?
-                        .verify_erased(subject)
-                        .await?
-                    {
-                        return Err(SectionError::transient(format!(
-                            "section {} still holds the subject's data",
-                            section.name()
-                        )));
-                    }
+            TaskPhase::Verify => Ok(self.plan_verification()),
+            TaskPhase::SectionVerify => {
+                let section = self.section_of(task)?;
+                let eraser = self.eraser_for(section.name())?;
+                let cx = EraseContext::new(
+                    subject_of(task)?,
+                    task.as_of,
+                    task.job_id,
+                    task.attempts,
+                    cancel,
+                )
+                .with_identifier(identifier_for(section.as_ref(), task)?);
+                if !bounded(section.as_ref(), eraser.verify_erased(&cx)).await? {
+                    return Err(SectionError::transient(format!(
+                        "section {} still holds the subject's data",
+                        section.name()
+                    )));
                 }
                 Ok(Completion::default())
             }
@@ -894,47 +950,120 @@ impl Inner {
         Some(Settle::Applied)
     }
 
-    /// Asks every relevant section for partitions and returns one task per partition.
+    /// Starts an export: one [`TaskPhase::SectionPlan`] task per exported section, each in the
+    /// section's class, and the key the export's parts are sealed with.
     ///
-    /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores, so
-    /// it never duplicates work as long as [`Section::plan`] is deterministic.
+    /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores.
+    ///
+    /// Fails permanently, before any section runs, when an exported section keys its data by a
+    /// namespace the job has no identifier in.
     async fn plan(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
         if task.kind == JobKind::Erase {
             return self.plan_erasure(task).await;
         }
-        let subject = subject_of(task)?;
-        let mut next = Vec::new();
-        for section in self.registry.iter() {
-            if section.export_policy() != ExportPolicy::Exported {
-                continue;
-            }
-            let partitions = section.plan(subject, task.as_of).await?;
-            for (seq, partition) in partitions.into_iter().enumerate() {
-                next.push(NewTask {
+        subject_of(task)?;
+        let exported: Vec<_> = self
+            .registry
+            .iter()
+            .filter(|section| section.export_policy() == ExportPolicy::Exported)
+            .collect();
+        for section in &exported {
+            identifier_for(section.as_ref(), task)?;
+        }
+        let next = exported
+            .into_iter()
+            .map(|section| NewTask {
+                id: TaskId::new(),
+                phase: TaskPhase::SectionPlan,
+                class: section
+                    .task_class(1)
+                    .unwrap_or_else(|| self.config.class_for(1)),
+                section: Some(section.name().to_owned()),
+                partition: None,
+                seq: 0,
+                level: 0,
+            })
+            .collect();
+        // A re-plan after a retry keeps the key the parts already written are sealed with.
+        let part_key = if task.part_key.is_none() {
+            let (_, wrapped) = PartKey::generate(self.part_keys()?.as_ref(), task.job_id)
+                .map_err(|e| SectionError::transient(format!("part key: {e}")))?;
+            Some(wrapped)
+        } else {
+            None
+        };
+        Ok(Completion {
+            next,
+            part_key,
+            ..Completion::default()
+        })
+    }
+
+    /// Asks one section for its partitions and returns one extract task per partition.
+    ///
+    /// A retried plan re-enqueues the same `(section, seq)` slots, which the store ignores, so
+    /// it never duplicates work as long as [`Section::plan`] is deterministic.
+    async fn plan_section(
+        &self,
+        task: &ClaimedTask,
+        cancel: CancellationToken,
+    ) -> Result<Completion, SectionError> {
+        let section = self.section_of(task)?;
+        let cx = PlanContext::new(subject_of(task)?, task.as_of, task.job_id, cancel)
+            .with_identifier(identifier_for(section.as_ref(), task)?);
+        let partitions = bounded(section.as_ref(), section.plan(&cx)).await?;
+        let next = partitions
+            .into_iter()
+            .enumerate()
+            .map(|(seq, partition)| {
+                Ok(NewTask {
                     id: TaskId::new(),
                     phase: TaskPhase::Extract,
-                    class: self.config.class_for(partition.cost),
+                    class: section
+                        .task_class(partition.cost)
+                        .unwrap_or_else(|| self.config.class_for(partition.cost)),
                     section: Some(section.name().to_owned()),
                     seq: u32::try_from(seq).map_err(|_| {
                         SectionError::permanent("too many partitions in one section")
                     })?,
                     partition: Some(partition),
                     level: 0,
-                });
-            }
-        }
+                })
+            })
+            .collect::<Result<_, SectionError>>()?;
         Ok(Completion {
             next,
             ..Completion::default()
         })
     }
 
+    fn part_keys(&self) -> Result<&Arc<dyn KeyProvider>, SectionError> {
+        self.part_keys.as_ref().ok_or_else(|| {
+            SectionError::permanent("no key provider is configured to seal the export's parts")
+        })
+    }
+
+    /// The key this export's parts are sealed with; `None` for a job planned before parts were
+    /// sealed, whose parts stay plaintext.
+    fn unwrap_part_key(&self, task: &ClaimedTask) -> Result<Option<PartKey>, SectionError> {
+        task.part_key
+            .as_ref()
+            .map(|wrapped| {
+                // Transient: a key ring missing the key that wrapped it is a configuration
+                // error the operator can fix before the attempts run out.
+                PartKey::unwrap(self.part_keys()?.as_ref(), task.job_id, wrapped)
+                    .map_err(|e| SectionError::transient(format!("part key: {e}")))
+            })
+            .transpose()
+    }
+
     /// Ends the subject's exports, then returns one erase task per section with an eraser,
     /// level by level in the registry's erase order.
     ///
     /// Every section that is erased (`Explicit`, `External`, `Cascade`) must have an eraser, and
-    /// that is checked before anything is deleted. A `RetainedPseudonymised` section gets a task
-    /// only if it declares an eraser, that is, something to pseudonymise.
+    /// every section with an eraser an identifier in its namespace, if it names one; both are
+    /// checked before anything is deleted. A `RetainedPseudonymised` section gets a task only if
+    /// it declares an eraser, that is, something to pseudonymise.
     async fn plan_erasure(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
         let subject = subject_of(task)?;
         for section in self.registry.iter() {
@@ -951,6 +1080,9 @@ impl Inner {
                 }
             }
         }
+        for name in self.registry.erase_levels().iter().flatten() {
+            identifier_for(self.section_for(name)?.as_ref(), task)?;
+        }
         self.end_exports(subject).await?;
         let mut next = Vec::new();
         for (level, names) in self.registry.erase_levels().iter().enumerate() {
@@ -960,7 +1092,11 @@ impl Inner {
                 next.push(NewTask {
                     id: TaskId::new(),
                     phase: TaskPhase::Erase,
-                    class: self.config.class_for(1),
+                    class: self
+                        .registry
+                        .get(name)
+                        .and_then(|section| section.task_class(1))
+                        .unwrap_or_else(|| self.config.class_for(1)),
                     section: Some(name.clone()),
                     partition: Some(tabula_core::Partition {
                         bounds: serde_json::json!({}),
@@ -975,6 +1111,31 @@ impl Inner {
             next,
             ..Completion::default()
         })
+    }
+
+    /// One [`TaskPhase::SectionVerify`] task per section whose data must be gone, each in the
+    /// section's class.
+    fn plan_verification(&self) -> Completion {
+        let next = self
+            .registry
+            .iter()
+            .filter(|section| verifies(section.as_ref()))
+            .map(|section| NewTask {
+                id: TaskId::new(),
+                phase: TaskPhase::SectionVerify,
+                class: section
+                    .task_class(1)
+                    .unwrap_or_else(|| self.config.class_for(1)),
+                section: Some(section.name().to_owned()),
+                partition: None,
+                seq: 0,
+                level: 0,
+            })
+            .collect();
+        Completion {
+            next,
+            ..Completion::default()
+        }
     }
 
     /// Cancels the subject's running exports, makes their artifacts unreadable and deletes
@@ -1003,18 +1164,26 @@ impl Inner {
         })
     }
 
-    fn scoped<'t>(
-        &self,
-        task: &'t ClaimedTask,
-    ) -> Result<(Arc<dyn Section>, &'t SubjectRef, &'t tabula_core::Partition), SectionError> {
+    fn section_for(&self, name: &str) -> Result<Arc<dyn Section>, SectionError> {
+        self.registry
+            .get(name)
+            .cloned()
+            .ok_or_else(|| SectionError::permanent(format!("section {name} is not registered")))
+    }
+
+    fn section_of(&self, task: &ClaimedTask) -> Result<Arc<dyn Section>, SectionError> {
         let name = task
             .section
             .as_deref()
             .ok_or_else(|| SectionError::permanent("task names no section"))?;
-        let section =
-            self.registry.get(name).cloned().ok_or_else(|| {
-                SectionError::permanent(format!("section {name} is not registered"))
-            })?;
+        self.section_for(name)
+    }
+
+    fn scoped<'t>(
+        &self,
+        task: &'t ClaimedTask,
+    ) -> Result<(Arc<dyn Section>, &'t SubjectRef, &'t tabula_core::Partition), SectionError> {
+        let section = self.section_of(task)?;
         let partition = task
             .partition
             .as_ref()
@@ -1023,11 +1192,48 @@ impl Inner {
     }
 }
 
+/// Runs one section call under the section's [`Section::timeout`], if it sets one.
+async fn bounded<T>(
+    section: &dyn Section,
+    call: impl std::future::Future<Output = Result<T, SectionError>>,
+) -> Result<T, SectionError> {
+    let Some(limit) = section.timeout() else {
+        return call.await;
+    };
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(SectionError::transient(format!(
+            "section {} did not finish within {:?}",
+            section.name(),
+            limit
+        )))
+    })
+}
+
 fn failure_kind(err: &SectionError) -> FailureKind {
     match err.kind {
         SectionErrorKind::Permanent => FailureKind::Permanent,
         SectionErrorKind::Transient => FailureKind::Transient,
+        SectionErrorKind::NotReady => FailureKind::NotReady,
     }
+}
+
+/// The task's subject identifier in `section`'s namespace; `None` for a section without one.
+///
+/// A missing identifier is permanent: retrying cannot add it. The message names the section and
+/// the namespace, never an identifier.
+fn identifier_for<'a>(
+    section: &dyn Section,
+    task: &'a ClaimedTask,
+) -> Result<Option<&'a str>, SectionError> {
+    let Some(namespace) = section.namespace() else {
+        return Ok(None);
+    };
+    task.identifiers.get(&namespace).map(Some).ok_or_else(|| {
+        SectionError::permanent(format!(
+            "section {} keys its data by namespace {namespace}, and the job has no identifier in it",
+            section.name()
+        ))
+    })
 }
 
 fn subject_of(task: &ClaimedTask) -> Result<&SubjectRef, SectionError> {

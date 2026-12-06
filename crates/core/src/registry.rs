@@ -181,14 +181,13 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use time::OffsetDateTime;
 
     use super::*;
-    use crate::id::SubjectRef;
     use crate::model::Partition;
     use crate::section::{
         ErasePolicy, ExportPolicy, RowSink, Section, SectionEraser, SectionError, SectionInfo,
     };
+    use crate::{EraseContext, ExtractContext, PlanContext};
 
     struct Named(&'static str);
 
@@ -210,18 +209,13 @@ mod tests {
             ErasePolicy::Explicit
         }
 
-        async fn plan(
-            &self,
-            _subject: &SubjectRef,
-            _as_of: OffsetDateTime,
-        ) -> Result<Vec<Partition>, SectionError> {
+        async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())
         }
 
         async fn extract(
             &self,
-            _subject: &SubjectRef,
-            _partition: &Partition,
+            _cx: &ExtractContext<'_>,
             _sink: &mut dyn RowSink,
         ) -> Result<(), SectionError> {
             Ok(())
@@ -269,13 +263,13 @@ mod tests {
 
         async fn erase(
             &self,
-            _subject: &SubjectRef,
+            _cx: &EraseContext<'_>,
             _batch: &Partition,
         ) -> Result<u64, SectionError> {
             Ok(0)
         }
 
-        async fn verify_erased(&self, _subject: &SubjectRef) -> Result<bool, SectionError> {
+        async fn verify_erased(&self, _cx: &EraseContext<'_>) -> Result<bool, SectionError> {
             Ok(true)
         }
     }

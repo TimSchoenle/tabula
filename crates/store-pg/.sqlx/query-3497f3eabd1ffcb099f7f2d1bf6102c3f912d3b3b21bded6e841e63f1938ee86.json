@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM tabula.jobs\n         WHERE tenant_id = $3 AND subject_ref = $1 AND kind = $2\n           AND status IN ('queued', 'running')\n         LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3497f3eabd1ffcb099f7f2d1bf6102c3f912d3b3b21bded6e841e63f1938ee86"
+}

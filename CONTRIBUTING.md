@@ -25,6 +25,16 @@ The integration suites need Docker for Postgres and RustFS (S3):
 cargo test --workspace --all-features
 ```
 
+The fuzz oracles are a workspace of their own on nightly (`fuzz/README.md`). Their replay suite
+needs no sanitizer:
+
+```bash
+cd fuzz && cargo test
+```
+
+The benchmarks are a workspace of their own too (`bench/README.md`). CI compares instruction
+counts against the pull request's base and fails on a growth over 5%.
+
 ## Generated files
 
 `README.md` is rendered from `.github/templates/README.md.hbs` by CI; edit the template.

@@ -93,16 +93,24 @@ impl JobStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskPhase {
-    /// Asks each section for its partitions.
+    /// Starts the job: an export's plan fans out one [`TaskPhase::SectionPlan`] per exported
+    /// section; an erasure's plan fans out the erase tasks.
     Plan,
+    /// Asks one section for its partitions. Its own task, in the section's class, so a
+    /// section planned in another process is planned there.
+    SectionPlan,
     /// Streams a partition into the blob store.
     Extract,
     /// Combines extracted parts into the deliverable.
     Assemble,
     /// Removes a partition of the subject's data.
     Erase,
-    /// Checks that erasure left nothing behind.
+    /// Starts an erasure's check: fans out one [`TaskPhase::SectionVerify`] per section that
+    /// must be empty.
     Verify,
+    /// Checks that erasure left nothing of the subject in one section. Its own task, in the
+    /// section's class, like [`TaskPhase::SectionPlan`].
+    SectionVerify,
     /// Hands the deliverable to the host.
     Deliver,
     /// Commits an erasure's last step in one host transaction.
@@ -115,10 +123,12 @@ impl TaskPhase {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Plan => "plan",
+            Self::SectionPlan => "section_plan",
             Self::Extract => "extract",
             Self::Assemble => "assemble",
             Self::Erase => "erase",
             Self::Verify => "verify",
+            Self::SectionVerify => "section_verify",
             Self::Deliver => "deliver",
             Self::Finalize => "finalize",
         }
@@ -129,10 +139,12 @@ impl TaskPhase {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "plan" => Some(Self::Plan),
+            "section_plan" => Some(Self::SectionPlan),
             "extract" => Some(Self::Extract),
             "assemble" => Some(Self::Assemble),
             "erase" => Some(Self::Erase),
             "verify" => Some(Self::Verify),
+            "section_verify" => Some(Self::SectionVerify),
             "deliver" => Some(Self::Deliver),
             "finalize" => Some(Self::Finalize),
             _ => None,

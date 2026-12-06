@@ -3,7 +3,9 @@
 
 mod support;
 
-use tabula_core::{NewRestriction, Purpose, RestrictionBasis, RestrictionStore, SubjectRef};
+use tabula_core::{
+    NewRestriction, Purpose, RestrictionBasis, RestrictionStore, SubjectRef, TenantId,
+};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
@@ -97,7 +99,7 @@ async fn a_lift_ends_a_restriction_once_and_keeps_its_history() {
     let push = Purpose::new("notify.push").expect("purpose");
     assert_eq!(
         store
-            .restricted_subjects(&push)
+            .restricted_subjects(&TenantId::default(), &push)
             .await
             .expect("subjects")
             .len(),
@@ -133,7 +135,10 @@ async fn a_lift_ends_a_restriction_once_and_keeps_its_history() {
     assert_eq!(store.active_for(&subject).await.expect("active").len(), 1);
     assert_eq!(store.history_for(&subject).await.expect("history").len(), 2);
     assert_eq!(
-        store.restricted_subjects(&push).await.expect("subjects"),
+        store
+            .restricted_subjects(&TenantId::default(), &push)
+            .await
+            .expect("subjects"),
         vec![SubjectRef::new("other").expect("subject")]
     );
     // Lifted, so the purpose can be restricted afresh.
@@ -264,4 +269,39 @@ async fn an_objection_withdraws_a_scheduled_lift() {
         .await
         .expect("lift due");
     assert!(lifted.is_empty(), "the withdrawn lift still ran");
+}
+
+#[tokio::test]
+async fn restrictions_are_kept_per_tenant() {
+    let store = store().await;
+    let acme = TenantId::new("acme").expect("tenant");
+    let in_acme = NewRestriction {
+        subject: SubjectRef::in_tenant(acme.clone(), "s1").expect("subject"),
+        ..new("s1", "notify.push", RestrictionBasis::Restriction)
+    };
+    let default_id = restrict(
+        &store,
+        &new("s1", "notify.push", RestrictionBasis::Restriction),
+    )
+    .await;
+    let acme_id = restrict(&store, &in_acme).await;
+    assert_ne!(
+        default_id, acme_id,
+        "the same id in another tenant is another subject"
+    );
+
+    let active = store.active_for(&in_acme.subject).await.expect("active");
+    assert_eq!(
+        active.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![acme_id]
+    );
+    assert_eq!(active[0].subject, in_acme.subject);
+    let push = Purpose::new("notify.push").expect("purpose");
+    assert_eq!(
+        store
+            .restricted_subjects(&acme, &push)
+            .await
+            .expect("subjects"),
+        vec![in_acme.subject.clone()]
+    );
 }

@@ -1,0 +1,103 @@
+# A workspace of its own, on purpose. `cargo fuzz` builds with `-Z sanitizer=address`, which is
+# nightly-only, while the root workspace pins a stable toolchain and the `msrv` job builds at
+# `rust-version`. As a member this crate would drag nightly into `cargo fmt --all` and
+# `cargo clippy --workspace`.
+[workspace]
+
+[package]
+name = "tabula-fuzz"
+version = "0.0.0"
+edition = "2024"
+authors = ["Tim Schönle"]
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# The oracles live in a library, not in the target binaries: `tests/seeds.rs` replays the whole
+# committed corpus through them on a plain `cargo test`, and the fuzzer's job is to find new
+# inputs to add to it. An oracle that only runs under a nightly sanitizer is an oracle nobody
+# checks.
+[lib]
+name = "tabula_fuzz"
+path = "src/lib.rs"
+
+# Only the `fuzz_target!` shims use it, and only under `cfg(fuzzing)`, which `cargo fuzz` sets
+# through RUSTFLAGS.
+[target.'cfg(fuzzing)'.dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies]
+tabula-archive = { path = "../crates/archive" }
+tabula-core = { path = "../crates/core" }
+
+# Versions restated rather than inherited: this is a workspace of its own, so `workspace = true`
+# has nothing to resolve against. They must not drift below the root manifest's.
+base64 = "0.23"
+bytes = "1"
+futures = "0.3"
+secrecy = "0.10"
+serde = "1"
+serde_json = "1"
+sha2 = "0.11"
+
+# A fuzz binary must be built with debug assertions on: an arithmetic overflow that panics is a
+# finding, and one that silently wraps is not.
+[profile.release]
+debug = true
+debug-assertions = true
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+# `cargo fuzz` sets `--cfg fuzzing` through RUSTFLAGS, so cargo cannot see it declared anywhere.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+missing_docs = "warn"
+
+# The root workspace's set, restated. An oracle decides whether a finding is real, so it is the
+# last place to accept sloppiness.
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+doc_markdown = "warn"
+must_use_candidate = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "warn"
+unescaped_backticks = "warn"
+
+# `test`/`doc`/`bench = false`: a `fuzz_target!` binary has no `main` a test harness can call.
+
+[[bin]]
+name = "identifiers"
+path = "fuzz_targets/identifiers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ticket"
+path = "fuzz_targets/ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slice_stream"
+path = "fuzz_targets/slice_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_part"
+path = "fuzz_targets/sealed_part.rs"
+test = false
+doc = false
+bench = false

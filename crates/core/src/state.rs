@@ -53,17 +53,22 @@ pub fn task_transition(
 
 /// The phase that follows `phase` in a job of `kind`, or `None` at the end of the pipeline.
 ///
-/// An export runs `Plan -> Extract -> Assemble -> Deliver`; an erasure runs
-/// `Plan -> Erase -> Verify -> Finalize`.
+/// An export runs `Plan -> SectionPlan -> Extract -> Assemble -> Deliver`; an erasure runs
+/// `Plan -> Erase -> Verify -> SectionVerify -> Finalize`.
+///
+/// The singleton phases (`Plan`, `Verify`, `Assemble`, `Deliver`, `Finalize`) call no section:
+/// every call into a section runs in a fan-out task in that section's class.
 #[must_use]
 pub const fn next_phase(kind: JobKind, phase: TaskPhase) -> Option<TaskPhase> {
     match (kind, phase) {
-        (JobKind::Export, TaskPhase::Plan) => Some(TaskPhase::Extract),
+        (JobKind::Export, TaskPhase::Plan) => Some(TaskPhase::SectionPlan),
+        (JobKind::Export, TaskPhase::SectionPlan) => Some(TaskPhase::Extract),
         (JobKind::Export, TaskPhase::Extract) => Some(TaskPhase::Assemble),
         (JobKind::Export, TaskPhase::Assemble) => Some(TaskPhase::Deliver),
         (JobKind::Erase, TaskPhase::Plan) => Some(TaskPhase::Erase),
         (JobKind::Erase, TaskPhase::Erase) => Some(TaskPhase::Verify),
-        (JobKind::Erase, TaskPhase::Verify) => Some(TaskPhase::Finalize),
+        (JobKind::Erase, TaskPhase::Verify) => Some(TaskPhase::SectionVerify),
+        (JobKind::Erase, TaskPhase::SectionVerify) => Some(TaskPhase::Finalize),
         _ => None,
     }
 }
@@ -180,6 +185,10 @@ mod tests {
     fn export_pipeline_order() {
         assert_eq!(
             next_phase(JobKind::Export, TaskPhase::Plan),
+            Some(TaskPhase::SectionPlan)
+        );
+        assert_eq!(
+            next_phase(JobKind::Export, TaskPhase::SectionPlan),
             Some(TaskPhase::Extract)
         );
         assert_eq!(
@@ -205,6 +214,10 @@ mod tests {
         );
         assert_eq!(
             next_phase(JobKind::Erase, TaskPhase::Verify),
+            Some(TaskPhase::SectionVerify)
+        );
+        assert_eq!(
+            next_phase(JobKind::Erase, TaskPhase::SectionVerify),
             Some(TaskPhase::Finalize)
         );
         assert_eq!(next_phase(JobKind::Erase, TaskPhase::Finalize), None);
@@ -213,6 +226,8 @@ mod tests {
     #[test]
     fn phases_outside_a_kind_have_no_successor() {
         assert_eq!(next_phase(JobKind::Erase, TaskPhase::Extract), None);
+        assert_eq!(next_phase(JobKind::Erase, TaskPhase::SectionPlan), None);
+        assert_eq!(next_phase(JobKind::Export, TaskPhase::SectionVerify), None);
         assert_eq!(next_phase(JobKind::Export, TaskPhase::Erase), None);
     }
 }

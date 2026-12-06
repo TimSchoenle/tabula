@@ -1,0 +1,6 @@
+j:={"id":"x"}
+j:={"tenant":"t","id":"x"}
+j:={"tenant":null,"id":"x"}
+j:={"id":"a","id":"b"}
+j:={"id":""}
+j:={}

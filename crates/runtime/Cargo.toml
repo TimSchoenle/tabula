@@ -18,6 +18,8 @@ integration = []
 async-trait = { workspace = true }
 bytes = { workspace = true }
 tabula-core = { path = "../core" }
+# Seals the extract parts at rest, in the volume format.
+tabula-archive = { path = "../archive" }
 futures = { workspace = true }
 metrics = { workspace = true }
 serde_json = { workspace = true }
@@ -32,6 +34,8 @@ uuid = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
 async-trait = { workspace = true }
+base64 = { workspace = true }
+secrecy = { workspace = true }
 tabula-blob = { path = "../blob" }
 tabula-store-pg = { path = "../store-pg" }
 sqlx = { workspace = true }

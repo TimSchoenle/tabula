@@ -28,16 +28,16 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgListener, PgPool};
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
-    JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord, Partition,
-    ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId,
-    WorkerProfile, next_phase,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
+    JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord,
+    Partition, ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase,
+    TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub use artifacts::{ArtifactSummary, DownloadGrant, MintOutcome, ResumeReport};
+pub use artifacts::{ArtifactSummary, ResumeReport};
 
 /// Channel notified whenever tasks are enqueued.
 pub const NOTIFY_CHANNEL: &str = "tabula_tasks";
@@ -143,9 +143,10 @@ impl PgJobStore {
     ) -> Result<(), StoreError> {
         sqlx::query!(
             "UPDATE tabula.jobs SET status = 'cancelled', updated_at = $2
-             WHERE kind = 'export' AND subject_ref = $1 AND status = 'failed'",
-            subject.as_str(),
+             WHERE kind = 'export' AND tenant_id = $3 AND subject_ref = $1 AND status = 'failed'",
+            subject.id(),
             now,
+            subject.tenant().as_str(),
         )
         .execute(&self.pool)
         .await
@@ -181,6 +182,12 @@ pub struct PgStoreConfig {
     pub retry_base: Duration,
     /// Longest retry delay.
     pub retry_max: Duration,
+    /// Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a
+    /// hostile `Retry-After` cannot park a task for years.
+    pub retry_after_max: Duration,
+    /// How long after its creation a job without a deadline may keep deferring tasks whose
+    /// source is not ready; a job with a deadline defers until the deadline instead.
+    pub max_defer: Duration,
 }
 
 impl Default for PgStoreConfig {
@@ -189,6 +196,8 @@ impl Default for PgStoreConfig {
             max_in_flight_per_job: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
             retry_base: Duration::from_secs(1),
             retry_max: Duration::from_secs(300),
+            retry_after_max: Duration::from_hours(1),
+            max_defer: Duration::from_hours(7 * 24),
         }
     }
 }
@@ -230,6 +239,59 @@ impl PgJobStore {
             .min(self.config.retry_max)
     }
 
+    /// A section's retry hint, capped at `retry_after_max` from `now`.
+    fn hinted(
+        &self,
+        not_before: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError> {
+        let cap = expires(now, self.config.retry_after_max)?;
+        Ok(not_before.map(|at| at.clamp(now, cap)))
+    }
+
+    /// Requeues a task whose source is not ready, giving back the attempt its claim took, or
+    /// fails it once the wait would pass the job's deadline or `max_defer` after its creation.
+    async fn defer(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        task: Uuid,
+        locked: &Locked,
+        message: &str,
+        not_before: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let retry_at = match self.hinted(not_before, now)? {
+            Some(at) => at,
+            None => expires(now, self.config.retry_base)?,
+        };
+        let created_at = sqlx::query_scalar!(
+            "SELECT created_at FROM tabula.jobs WHERE id = $1",
+            locked.job.id
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(backend)?;
+        let limit = match locked.job.deadline {
+            Some(deadline) => deadline,
+            None => expires(created_at, self.config.max_defer)?,
+        };
+        if retry_at > limit {
+            let message = format!("{message} (still not ready at the job's deferral limit)");
+            return fail_final(tx, task, locked, &message, now).await;
+        }
+        requeue(tx, task, locked, Some(message), retry_at, now).await?;
+        sqlx::query!(
+            "UPDATE tabula.tasks
+             SET attempts = GREATEST(attempts - 1, 0), deferrals = deferrals + 1
+             WHERE id = $1",
+            task,
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(backend)?;
+        Ok(())
+    }
+
     /// Repairs one expired lease, skipping it if another transaction holds its job or task.
     async fn reap_one(
         &self,
@@ -239,12 +301,12 @@ impl PgJobStore {
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task, Wait::Skip).await? else {
-            return Ok(false);
+            return abandon(tx, false).await;
         };
         let expired =
             locked.status == "leased" && locked.lease_expires_at.is_some_and(|at| at < now);
         if !expired {
-            return Ok(false);
+            return abandon(tx, false).await;
         }
         if !locked.runnable() {
             cancel_leased(&mut tx, task, &locked, now).await?;
@@ -267,6 +329,14 @@ impl PgJobStore {
         tx.commit().await.map_err(backend)?;
         Ok(true)
     }
+}
+
+/// Rolls back a transaction that has nothing to commit, and returns `value`. Dropping it instead
+/// leaves the rollback to sqlx, which runs it only when the connection is next used: until then
+/// the transaction's row locks stay, and a `SKIP LOCKED` claim passes those rows over.
+async fn abandon<T>(tx: Transaction<'_, Postgres>, value: T) -> Result<T, StoreError> {
+    tx.rollback().await.map_err(backend)?;
+    Ok(value)
 }
 
 #[expect(
@@ -543,8 +613,9 @@ async fn insert_task(
         sqlx::query!(
             "INSERT INTO tabula.tasks
                  (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,
-                  priority, deadline, available_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12)
+                  priority, deadline, available_at, created_at, updated_at, tenant_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,
+                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
              ON CONFLICT (job_id, phase)
                  WHERE phase IN ('plan', 'assemble', 'verify', 'deliver', 'finalize')
              DO NOTHING",
@@ -567,10 +638,11 @@ async fn insert_task(
         sqlx::query!(
             "INSERT INTO tabula.tasks
                  (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,
-                  priority, deadline, available_at, created_at, updated_at, level, held)
+                  priority, deadline, available_at, created_at, updated_at, level, held, tenant_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,
-                     $13, $13 > 0)
-             ON CONFLICT (job_id, phase, section, seq) WHERE phase IN ('extract', 'erase')
+                     $13, $13 > 0, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
+             ON CONFLICT (job_id, phase, section, seq)
+                 WHERE phase IN ('section_plan', 'extract', 'erase', 'section_verify')
              DO NOTHING",
             task.id,
             job.id,
@@ -822,9 +894,13 @@ struct ClaimRow {
     partition: Option<serde_json::Value>,
     seq: i32,
     attempts: i32,
+    tenant_id: String,
     subject_ref: Option<String>,
+    subject_identifiers: serde_json::Value,
     as_of: OffsetDateTime,
     options: serde_json::Value,
+    part_key_id: Option<String>,
+    part_key: Option<Vec<u8>>,
 }
 
 impl ClaimRow {
@@ -844,13 +920,15 @@ impl ClaimRow {
                 .map_err(corrupt)?,
             seq: u32::try_from(self.seq).map_err(corrupt)?,
             attempts: u32::try_from(self.attempts).map_err(corrupt)?,
-            subject: self
-                .subject_ref
-                .map(SubjectRef::new)
-                .transpose()
-                .map_err(corrupt)?,
+            subject: subject_of(self.tenant_id, self.subject_ref)?,
+            identifiers: serde_json::from_value(self.subject_identifiers).map_err(corrupt)?,
             as_of: self.as_of,
             options: self.options,
+            part_key: match (self.part_key_id, self.part_key) {
+                (Some(key_id), Some(bytes)) => Some(WrappedKey { key_id, bytes }),
+                (None, None) => None,
+                _ => return Err(corrupt("a job's part key is half recorded")),
+            },
         })
     }
 }
@@ -862,14 +940,16 @@ async fn insert_job(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     let max_attempts = i32::try_from(job.max_attempts.max(1)).unwrap_or(i32::MAX);
+    let identifiers = serde_json::to_value(&job.identifiers).map_err(corrupt)?;
     sqlx::query!(
         "INSERT INTO tabula.jobs
              (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
-              tasks_total, singleton_class, max_attempts, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11)",
+              tasks_total, singleton_class, max_attempts, created_at, updated_at, tenant_id,
+              subject_identifiers)
+         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12, $13)",
         job.id.as_uuid(),
         job.kind.as_str(),
-        job.subject.as_ref().map(SubjectRef::as_str),
+        job.subject.as_ref().map(SubjectRef::id),
         job.external_ref,
         job.priority,
         job.deadline,
@@ -878,6 +958,10 @@ async fn insert_job(
         job.singleton_class.as_str(),
         max_attempts,
         now,
+        job.subject
+            .as_ref()
+            .map_or(TenantId::DEFAULT, |s| s.tenant().as_str()),
+        identifiers,
     )
     .execute(&mut **tx)
     .await
@@ -924,9 +1008,11 @@ pub struct JobSummary {
 async fn lock_active(
     tx: &mut Transaction<'_, Postgres>,
     kind: JobKind,
+    tenant: &str,
     subject: &str,
 ) -> Result<(), StoreError> {
-    let lock_key = format!("tabula.active:{}:{subject}", kind.as_str());
+    // The tenant charset has no ':', so two (tenant, subject) pairs cannot share a key.
+    let lock_key = format!("tabula.active:{}:{tenant}:{subject}", kind.as_str());
     sqlx::query_scalar!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS \"locked\"",
         lock_key,
@@ -956,11 +1042,11 @@ pub struct TaskProgress {
     pub last_error: Option<String>,
 }
 
-/// [`PgJobStore::create_job_unless_active`] inside the host's transaction `tx`, so the job and
+/// [`JobStore::create_job_unless_active`] inside the host's transaction `tx`, so the job and
 /// the host's own writes (an erasure's freeze) commit together.
 ///
 /// # Errors
-/// As [`PgJobStore::create_job_unless_active`].
+/// As [`JobStore::create_job_unless_active`].
 pub async fn create_job_unless_active_in(
     tx: &mut Transaction<'_, Postgres>,
     job: NewJob,
@@ -968,17 +1054,17 @@ pub async fn create_job_unless_active_in(
 ) -> Result<CreateOutcome, StoreError> {
     let subject = job
         .subject
-        .as_ref()
-        .ok_or_else(|| corrupt("a job without a subject cannot be checked for an active one"))?
-        .as_str()
-        .to_owned();
-    lock_active(tx, job.kind, &subject).await?;
+        .clone()
+        .ok_or_else(|| corrupt("a job without a subject cannot be checked for an active one"))?;
+    lock_active(tx, job.kind, subject.tenant().as_str(), subject.id()).await?;
     let active = sqlx::query_scalar!(
         "SELECT id FROM tabula.jobs
-         WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
+         WHERE tenant_id = $3 AND subject_ref = $1 AND kind = $2
+           AND status IN ('queued', 'running')
          LIMIT 1",
-        subject,
+        subject.id(),
         job.kind.as_str(),
+        subject.tenant().as_str(),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -1001,10 +1087,12 @@ pub async fn active_job_in(
 ) -> Result<Option<JobId>, StoreError> {
     let id = sqlx::query_scalar!(
         "SELECT id FROM tabula.jobs
-         WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
+         WHERE tenant_id = $3 AND subject_ref = $1 AND kind = $2
+           AND status IN ('queued', 'running')
          ORDER BY created_at DESC, id DESC LIMIT 1",
-        subject.as_str(),
+        subject.id(),
         kind.as_str(),
+        subject.tenant().as_str(),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -1023,15 +1111,6 @@ pub struct FailedJob {
     pub finished_at: OffsetDateTime,
 }
 
-/// Outcome of [`PgJobStore::create_job_unless_active`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CreateOutcome {
-    /// The job was created.
-    Created,
-    /// A queued or running job of the same kind for the same subject exists; nothing was written.
-    Active(JobId),
-}
-
 struct SummaryRow {
     id: Uuid,
     kind: String,
@@ -1039,12 +1118,22 @@ struct SummaryRow {
     error: Option<String>,
     tasks_total: i64,
     tasks_done: i64,
+    tenant_id: String,
     subject_ref: Option<String>,
     external_ref: String,
     as_of: OffsetDateTime,
     created_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
     delivered_at: Option<OffsetDateTime>,
+}
+
+/// The subject a row names, from its `tenant_id` and `subject_ref` columns.
+fn subject_of(tenant: String, subject: Option<String>) -> Result<Option<SubjectRef>, StoreError> {
+    subject
+        .map(|id| {
+            SubjectRef::in_tenant(TenantId::new(tenant).map_err(corrupt)?, id).map_err(corrupt)
+        })
+        .transpose()
 }
 
 impl SummaryRow {
@@ -1058,11 +1147,7 @@ impl SummaryRow {
                 tasks_total: to_u64(self.tasks_total),
                 tasks_done: to_u64(self.tasks_done),
             },
-            subject: self
-                .subject_ref
-                .map(SubjectRef::new)
-                .transpose()
-                .map_err(corrupt)?,
+            subject: subject_of(self.tenant_id, self.subject_ref)?,
             external_ref: self.external_ref,
             as_of: self.as_of,
             created_at: self.created_at,
@@ -1073,27 +1158,6 @@ impl SummaryRow {
 }
 
 impl PgJobStore {
-    /// Creates `job` unless its subject already has a queued or running job of the same kind.
-    ///
-    /// A transaction-scoped advisory lock on `(kind, subject)` serialises concurrent creators, so
-    /// two requests cannot both pass the existence check.
-    ///
-    /// # Errors
-    /// [`StoreError::Backend`] when the database fails; [`StoreError::Corrupt`] when `job` has
-    /// no subject.
-    pub async fn create_job_unless_active(
-        &self,
-        job: NewJob,
-        now: OffsetDateTime,
-    ) -> Result<CreateOutcome, StoreError> {
-        let mut tx = self.pool.begin().await.map_err(backend)?;
-        let outcome = create_job_unless_active_in(&mut tx, job, now).await?;
-        if outcome == CreateOutcome::Created {
-            tx.commit().await.map_err(backend)?;
-        }
-        Ok(outcome)
-    }
-
     /// Re-runs a failed job: its failed and cancelled tasks are queued again with fresh attempts,
     /// keeping their erase levels. An export whose blob sweep has begun is planned again
     /// instead, since its parts may be gone. `false` when the job is not failed.
@@ -1112,10 +1176,11 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         let Some(failed) = failed else {
-            return Ok(false);
+            return abandon(tx, false).await;
         };
         let export = failed.kind == JobKind::Export.as_str();
         if export && failed.blob_sweep_until.is_some_and(|until| until > now) {
+            tx.rollback().await.map_err(backend)?;
             return Err(StoreError::Busy(job));
         }
         if export && failed.blob_sweep_begun {
@@ -1298,7 +1363,7 @@ impl PgJobStore {
     ) -> Result<Vec<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
              FROM tabula.jobs
              WHERE kind = $1 AND ($2::text IS NULL OR status = $2)
@@ -1328,15 +1393,16 @@ impl PgJobStore {
     ) -> Result<Vec<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
              FROM tabula.jobs
-             WHERE subject_ref = $1 AND kind = $2
+             WHERE tenant_id = $4 AND subject_ref = $1 AND kind = $2
              ORDER BY created_at DESC, id DESC
              LIMIT $3",
-            subject.as_str(),
+            subject.id(),
             kind.as_str(),
             i64::from(limit),
+            subject.tenant().as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -1353,7 +1419,7 @@ impl PgJobStore {
     pub async fn job_summary(&self, job: JobId) -> Result<Option<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
              FROM tabula.jobs WHERE id = $1",
             job.as_uuid(),
@@ -1365,24 +1431,27 @@ impl PgJobStore {
         .transpose()
     }
 
-    /// The newest job of `kind` started for each of the host's requests, by its request id.
+    /// The newest job of `kind` started for each of `tenant`'s requests, by its request id.
+    /// Request ids are the host's and need only be unique within a tenant.
     ///
     /// # Errors
     /// [`StoreError::Backend`] or [`StoreError::Corrupt`].
     pub async fn latest_jobs_for_refs(
         &self,
+        tenant: &TenantId,
         kind: JobKind,
         external_refs: &[String],
     ) -> Result<Vec<JobSummary>, StoreError> {
         sqlx::query_as!(
             SummaryRow,
             "SELECT DISTINCT ON (external_ref)
-                    id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
+                    id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
-             FROM tabula.jobs WHERE external_ref = ANY($1) AND kind = $2
+             FROM tabula.jobs WHERE tenant_id = $3 AND external_ref = ANY($1) AND kind = $2
              ORDER BY external_ref, created_at DESC, id DESC",
             external_refs,
             kind.as_str(),
+            tenant.as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -1393,12 +1462,101 @@ impl PgJobStore {
     }
 }
 
+/// Refuses a completion its task's phase cannot record.
+fn check_completion(kind: JobKind, phase: TaskPhase, done: &Completion) -> Result<(), StoreError> {
+    // A finalize commits the host's writes with its task, so it settles only through
+    // `complete_finalize`; settling it here would succeed the job without them.
+    if phase == TaskPhase::Finalize {
+        return Err(corrupt(
+            "a finalize task completes through complete_finalize",
+        ));
+    }
+    // Singletons are enqueued by `advance`; a caller may only fan out into the next phase.
+    if let Some(bad) = done
+        .next
+        .iter()
+        .find(|t| next_phase(kind, phase) != Some(t.phase) || t.phase.is_singleton())
+    {
+        return Err(corrupt(format!(
+            "a {} task cannot enqueue a {} task",
+            phase.as_str(),
+            bad.phase.as_str()
+        )));
+    }
+    // A fan-out task is unique per section and seq; without a section the index cannot
+    // tell two apart, and its part would not parse back.
+    if let Some(bad) = done.next.iter().find(|t| t.section.is_none()) {
+        return Err(corrupt(format!(
+            "a {} task must name a section",
+            bad.phase.as_str()
+        )));
+    }
+    if done.part_key.is_some() && (phase != TaskPhase::Plan || kind != JobKind::Export) {
+        return Err(corrupt(format!(
+            "a {} task cannot record a part key",
+            phase.as_str()
+        )));
+    }
+    if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
+        return Err(corrupt(format!(
+            "a {} task cannot record artifacts",
+            phase.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Records the export's part key. The first plan to complete fixes it: a re-plan after a retry
+/// keeps it, so parts already written under it still open.
+async fn record_part_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: Uuid,
+    key: &WrappedKey,
+) -> Result<(), StoreError> {
+    sqlx::query!(
+        "UPDATE tabula.jobs SET part_key_id = $2, part_key = $3
+         WHERE id = $1 AND part_key IS NULL",
+        job,
+        key.key_id,
+        key.bytes,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
 #[async_trait]
 impl JobStore for PgJobStore {
     async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         insert_job(&mut tx, job, now).await?;
         tx.commit().await.map_err(backend)
+    }
+
+    async fn create_job_unless_active(
+        &self,
+        job: NewJob,
+        now: OffsetDateTime,
+    ) -> Result<CreateOutcome, StoreError> {
+        // A transaction-scoped advisory lock on `(kind, subject)` serialises concurrent creators.
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let outcome = create_job_unless_active_in(&mut tx, job, now).await?;
+        if outcome == CreateOutcome::Created {
+            tx.commit().await.map_err(backend)?;
+        }
+        Ok(outcome)
+    }
+
+    async fn active_job(
+        &self,
+        kind: JobKind,
+        subject: &SubjectRef,
+    ) -> Result<Option<JobId>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        let active = active_job_in(&mut tx, kind, subject).await?;
+        tx.commit().await.map_err(backend)?;
+        Ok(active)
     }
 
     async fn claim(
@@ -1446,7 +1604,8 @@ bump AS (
     WHERE j.id = pick.job_id AND j.in_flight < $6
       AND (j.status IN ('queued', 'running')
            OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
-    RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options
+    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.subject_identifiers, j.as_of, j.options,
+              j.part_key_id, j.part_key
 )
 UPDATE tabula.tasks t
 SET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,
@@ -1455,8 +1614,9 @@ FROM pick, bump
 WHERE t.id = pick.id AND bump.id = pick.job_id
 RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.kind AS "kind!",
           t.phase AS "phase!", t.class AS "class!", t.section, t.partition, t.seq AS "seq!",
-          t.attempts AS "attempts!", bump.subject_ref, bump.as_of AS "as_of!",
-          bump.options AS "options!"
+          t.attempts AS "attempts!", bump.tenant_id AS "tenant_id!", bump.subject_ref,
+          bump.subject_identifiers AS "subject_identifiers!", bump.as_of AS "as_of!",
+          bump.options AS "options!", bump.part_key_id, bump.part_key
 "#,
             worker.as_str(),
             expires(now, profile.lease)?,
@@ -1531,10 +1691,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         };
         if !locked.owned_by(lease_id) {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         }
         // A job cancelled while its volumes were written must not end up with artifacts: the
         // worker is told the lease is gone, so it deletes them.
@@ -1545,44 +1705,15 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         }
         let phase = TaskPhase::parse(&locked.phase).ok_or_else(|| corrupt(&locked.phase))?;
         let kind = JobKind::parse(&locked.kind).ok_or_else(|| corrupt(&locked.kind))?;
-        // A finalize commits the host's writes with its task, so it settles only through
-        // `complete_finalize`; settling it here would succeed the job without them.
-        if phase == TaskPhase::Finalize {
-            return Err(corrupt(
-                "a finalize task completes through complete_finalize",
-            ));
-        }
-        // Singletons are enqueued by `advance`; a caller may only fan out into the next phase.
-        if let Some(bad) = done
-            .next
-            .iter()
-            .find(|t| next_phase(kind, phase) != Some(t.phase) || t.phase.is_singleton())
-        {
-            return Err(corrupt(format!(
-                "a {} task cannot enqueue a {} task",
-                phase.as_str(),
-                bad.phase.as_str()
-            )));
-        }
-        // A fan-out task is unique per section and seq; without a section the index cannot
-        // tell two apart, and its part would not parse back.
-        if let Some(bad) = done.next.iter().find(|t| t.section.is_none()) {
-            return Err(corrupt(format!(
-                "a {} task must name a section",
-                bad.phase.as_str()
-            )));
-        }
-        if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
-            return Err(corrupt(format!(
-                "a {} task cannot record artifacts",
-                phase.as_str()
-            )));
-        }
+        check_completion(kind, phase, &done)?;
         artifacts::insert_artifacts(&mut tx, locked.job.id, &done.artifacts, now).await?;
+        if let Some(key) = &done.part_key {
+            record_part_key(&mut tx, locked.job.id, key).await?;
+        }
         if let Some(part) = &done.part {
             sqlx::query!(
-                "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+                "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes, tenant_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, (SELECT tenant_id FROM tabula.jobs WHERE id = $2))
                  ON CONFLICT (task_id) DO UPDATE
                  SET blob_key = EXCLUDED.blob_key, sha256 = EXCLUDED.sha256,
                      rows = EXCLUDED.rows, bytes = EXCLUDED.bytes",
@@ -1644,22 +1775,27 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         lease_id: LeaseId,
         kind: FailureKind,
         message: &str,
+        not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         };
         if !locked.owned_by(lease_id) {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         }
         if !locked.runnable() {
             // Requeueing would strand the task: the claim never takes tasks of an ended job.
             cancel_leased(&mut tx, task.as_uuid(), &locked, now).await?;
+        } else if kind == FailureKind::NotReady {
+            self.defer(&mut tx, task.as_uuid(), &locked, message, not_before, now)
+                .await?;
         } else if kind == FailureKind::Permanent || locked.attempts >= locked.max_attempts {
             fail_final(&mut tx, task.as_uuid(), &locked, message, now).await?;
         } else {
-            let retry_at = expires(now, self.backoff(locked.attempts))?;
+            let backoff = expires(now, self.backoff(locked.attempts))?;
+            let retry_at = backoff.max(self.hinted(not_before, now)?.unwrap_or(backoff));
             requeue(
                 &mut tx,
                 task.as_uuid(),
@@ -1682,10 +1818,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         };
         if !locked.owned_by(lease_id) {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         }
         if locked.runnable() {
             requeue(&mut tx, task.as_uuid(), &locked, None, now, now).await?;
@@ -1951,8 +2087,9 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         self.withdraw_failed_exports(subject, now).await?;
         let jobs = sqlx::query!(
             "SELECT id, status FROM tabula.jobs
-             WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
-            subject.as_str(),
+             WHERE kind = 'export' AND tenant_id = $2 AND subject_ref = $1 ORDER BY id",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .fetch_all(&self.pool)
         .await
@@ -1984,15 +2121,18 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<u64, StoreError> {
         let tx = self.own_tx(tx)?;
         sqlx::query!(
-            "DELETE FROM tabula.download_tickets WHERE subject_ref = $1",
-            subject.as_str(),
+            "DELETE FROM tabula.download_tickets WHERE tenant_id = $2 AND subject_ref = $1",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .execute(&mut *tx.tx)
         .await
         .map_err(backend)?;
         let changed = sqlx::query!(
-            "UPDATE tabula.jobs SET subject_ref = NULL WHERE subject_ref = $1",
-            subject.as_str(),
+            "UPDATE tabula.jobs SET subject_ref = NULL, subject_identifiers = '{}'::jsonb
+             WHERE tenant_id = $2 AND subject_ref = $1",
+            subject.id(),
+            subject.tenant().as_str(),
         )
         .execute(&mut *tx.tx)
         .await

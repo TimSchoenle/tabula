@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.tasks\n             SET attempts = GREATEST(attempts - 1, 0), deferrals = deferrals + 1\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bd7db15d2ecb473cf3a26d81faa561e75ecdc956b5bef28e5908f0a0e80d2e99"
+}

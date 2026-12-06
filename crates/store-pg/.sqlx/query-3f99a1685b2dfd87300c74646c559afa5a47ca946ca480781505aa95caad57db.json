@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.jobs SET part_key_id = $2, part_key = $3\n         WHERE id = $1 AND part_key IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f99a1685b2dfd87300c74646c559afa5a47ca946ca480781505aa95caad57db"
+}

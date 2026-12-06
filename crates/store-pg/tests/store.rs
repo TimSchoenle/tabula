@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use tabula_core::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
-    JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError, SubjectRef,
-    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
+    JobKind, JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError,
+    SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId, WorkerProfile, WrappedKey,
 };
-use tabula_store_pg::{CreateOutcome, PgJobStore, PgStoreConfig};
+use tabula_core::{Namespace, SubjectIdentifiers};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
 const LEASE: Duration = Duration::from_secs(30);
@@ -48,6 +49,7 @@ fn new_job(kind: JobKind, max_attempts: u32) -> NewJob {
         id: JobId::new(),
         kind,
         subject: Some(SubjectRef::new("subject-1").expect("valid subject")),
+        identifiers: SubjectIdentifiers::new(),
         external_ref: "request-1".to_owned(),
         priority: 0,
         deadline: None,
@@ -98,6 +100,46 @@ async fn claim_plan(store: &PgJobStore, job: JobId) -> ClaimedTask {
     plan
 }
 
+/// Completes an export's plan with one section plan for `orders`, recording `part_key`, and
+/// claims that section plan.
+async fn plan_sections(
+    store: &PgJobStore,
+    plan: &ClaimedTask,
+    part_key: Option<WrappedKey>,
+) -> ClaimedTask {
+    let mut next = fan_out(TaskPhase::SectionPlan, &[1], "control");
+    next[0].partition = None;
+    let settled = store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                part_key,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete plan");
+    assert_eq!(settled, Settle::Applied);
+    let section = store
+        .claim(&worker("planner"), &control(), t0())
+        .await
+        .expect("claim")
+        .expect("section plan is queued");
+    assert_eq!(section.phase, TaskPhase::SectionPlan);
+    assert_eq!(section.section.as_deref(), Some("orders"));
+    section
+}
+
+/// Claims an export's plan and the section plan it fans out to: the task whose completion
+/// enqueues the extracts.
+async fn claim_section_plan(store: &PgJobStore, job: JobId) -> ClaimedTask {
+    let plan = claim_plan(store, job).await;
+    plan_sections(store, &plan, None).await
+}
+
 /// Creates a job of `kind` and completes its plan with one fan-out task per cost.
 async fn job_with_tasks(
     store: &PgJobStore,
@@ -109,10 +151,9 @@ async fn job_with_tasks(
     let job = new_job(kind, max_attempts);
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
-    let plan = claim_plan(store, id).await;
-    let phase = match kind {
-        JobKind::Export => TaskPhase::Extract,
-        JobKind::Erase => TaskPhase::Erase,
+    let (plan, phase) = match kind {
+        JobKind::Export => (claim_section_plan(store, id).await, TaskPhase::Extract),
+        JobKind::Erase => (claim_plan(store, id).await, TaskPhase::Erase),
     };
     let next = fan_out(phase, costs, task_class);
     let settled = store
@@ -297,7 +338,14 @@ async fn a_reclaim_under_the_same_worker_id_fences_the_old_lease() {
 
     for settled in [
         store
-            .fail(first.id, first.lease, FailureKind::Transient, "late", later)
+            .fail(
+                first.id,
+                first.lease,
+                FailureKind::Transient,
+                "late",
+                None,
+                later,
+            )
             .await,
         store.release(first.id, first.lease, later).await,
         store
@@ -493,6 +541,7 @@ async fn exhausting_max_attempts_fails_the_task_and_the_job() {
             first.lease,
             FailureKind::Transient,
             "boom 1",
+            None,
             t0(),
         )
         .await
@@ -522,6 +571,7 @@ async fn exhausting_max_attempts_fails_the_task_and_the_job() {
             second.lease,
             FailureKind::Transient,
             "boom 2",
+            None,
             later,
         )
         .await
@@ -552,6 +602,7 @@ async fn a_permanent_failure_fails_the_job_on_the_first_attempt() {
             task.lease,
             FailureKind::Permanent,
             "bad partition",
+            None,
             t0(),
         )
         .await
@@ -644,7 +695,7 @@ async fn fail_and_release_after_the_job_ended_cancel_the_task() {
     store.cancel_job(job, t0()).await.expect("cancel");
 
     store
-        .fail(a.id, a.lease, FailureKind::Transient, "late", t0())
+        .fail(a.id, a.lease, FailureKind::Transient, "late", None, t0())
         .await
         .expect("fail");
     store.release(b.id, b.lease, t0()).await.expect("release");
@@ -713,7 +764,7 @@ async fn an_empty_plan_skips_straight_to_assemble() {
 }
 
 #[tokio::test]
-async fn an_erase_job_runs_plan_erase_verify_finalize_to_success() {
+async fn an_erase_job_runs_plan_erase_verify_section_verify_finalize_to_success() {
     let pool = support::fresh_pool().await;
     let store = store(pool.clone(), 8);
     let job = job_with_tasks(&store, JobKind::Erase, 3, &[1, 1], "erase").await;
@@ -736,8 +787,29 @@ async fn an_erase_job_runs_plan_erase_verify_finalize_to_success() {
         .expect("claim")
         .expect("verify");
     assert_eq!(verify.phase, TaskPhase::Verify);
+    let mut checks = fan_out(TaskPhase::SectionVerify, &[1], "erase");
+    checks[0].partition = None;
     store
-        .complete(verify.id, verify.lease, Completion::default(), t0())
+        .complete(
+            verify.id,
+            verify.lease,
+            Completion {
+                next: checks,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete");
+    let check = store
+        .claim(&worker("e"), &eraser, t0())
+        .await
+        .expect("claim")
+        .expect("section verify");
+    assert_eq!(check.phase, TaskPhase::SectionVerify);
+    assert_eq!(check.section.as_deref(), Some("orders"));
+    store
+        .complete(check.id, check.lease, Completion::default(), t0())
         .await
         .expect("complete");
     let record = store.job(job).await.expect("read").expect("job");
@@ -900,6 +972,32 @@ async fn subject_refs(pool: &PgPool) -> Vec<Option<String>> {
         .expect("read")
 }
 
+async fn subject_identifiers(pool: &PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar!("SELECT subject_identifiers FROM tabula.jobs ORDER BY created_at, id")
+        .fetch_all(pool)
+        .await
+        .expect("read")
+}
+
+fn email(address: &str) -> SubjectIdentifiers {
+    SubjectIdentifiers::new()
+        .with(Namespace::new("email").expect("namespace"), address)
+        .expect("identifiers")
+}
+
+/// A job's identifiers reach every claim of its tasks unchanged.
+#[tokio::test]
+async fn a_claim_carries_the_jobs_identifiers() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool, 4);
+    let mut job = new_job(JobKind::Export, 3);
+    job.identifiers = email("subject-1@example.org");
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create");
+    let plan = claim_plan(&store, id).await;
+    assert_eq!(plan.identifiers, email("subject-1@example.org"));
+}
+
 /// The finalize transaction is all or nothing: without the task's completion it does not
 /// commit, and dropped it leaves every job of the subject as it was.
 #[tokio::test]
@@ -907,12 +1005,15 @@ async fn a_finalize_transaction_commits_only_with_its_task_completed() {
     let pool = support::fresh_pool().await;
     let store = store(pool.clone(), 8);
     let job = erase_job_with_levels(&store, &[]).await;
+    let mut export = new_job(JobKind::Export, 3);
+    export.identifiers = email("subject-1@example.org");
     store
-        .create_job(new_job(JobKind::Export, 3), t0() + Duration::from_secs(1))
+        .create_job(export, t0() + Duration::from_secs(1))
         .await
         .expect("export");
     let mut other = new_job(JobKind::Export, 3);
     other.subject = Some(SubjectRef::new("subject-2").expect("valid subject"));
+    other.identifiers = email("subject-2@example.org");
     store
         .create_job(other, t0() + Duration::from_secs(2))
         .await
@@ -989,6 +1090,15 @@ async fn a_finalize_transaction_commits_only_with_its_task_completed() {
         [None, None, Some("subject-2".to_owned())],
         "only the erased subject is forgotten"
     );
+    assert_eq!(
+        subject_identifiers(&pool).await,
+        [
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({"email": "subject-2@example.org"})
+        ],
+        "the erased subject's identifiers go with it"
+    );
     assert_counters(&pool, job).await;
 }
 
@@ -1005,7 +1115,14 @@ async fn a_failed_job_runs_again_when_retried() {
     );
     let task = claim_all_erases(&store).await.remove(0);
     store
-        .fail(task.id, task.lease, FailureKind::Permanent, "boom", t0())
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Permanent,
+            "boom",
+            None,
+            t0(),
+        )
         .await
         .expect("fail");
     assert_eq!(
@@ -1059,6 +1176,48 @@ async fn ending_a_subjects_exports_cancels_the_running_ones() {
     );
 }
 
+/// An export's plan fans out one section plan per section; a section enqueued twice, as a
+/// retried plan does, stays one task, and the section plan carries the section's class.
+#[tokio::test]
+async fn a_section_plan_is_enqueued_once_per_section() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    let mut next = fan_out(TaskPhase::SectionPlan, &[1, 1], "extract.api");
+    next[1].seq = 0;
+    store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next,
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete plan");
+    assert_eq!(phase_count(&pool, id, "section_plan").await, 1);
+    assert_counters(&pool, id).await;
+    assert!(
+        store
+            .claim(&worker("w"), &control(), t0())
+            .await
+            .expect("claim")
+            .is_none(),
+        "the section plan is in the section's class, not the control class"
+    );
+    let section = store
+        .claim(&worker("w"), &profile(&["extract.api"], 10), t0())
+        .await
+        .expect("claim")
+        .expect("section plan");
+    assert_eq!(section.phase, TaskPhase::SectionPlan);
+}
+
 /// Pins plan idempotency: task ids are fresh on every plan run, so only the `(section, seq)`
 /// slot identifies a partition. The same slot enqueued twice must become one task.
 #[tokio::test]
@@ -1068,7 +1227,7 @@ async fn a_fan_out_slot_is_enqueued_once() {
     let job = new_job(JobKind::Export, 3);
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
-    let plan = claim_plan(&store, id).await;
+    let plan = claim_section_plan(&store, id).await;
     let mut next = fan_out(TaskPhase::Extract, &[1, 1], "extract.light");
     next.extend(fan_out(TaskPhase::Extract, &[1, 1], "extract.light"));
     store
@@ -1268,7 +1427,14 @@ async fn an_unrepresentable_lease_or_backoff_is_rejected_without_a_write() {
         },
     );
     let failed = slow_retries
-        .fail(task.id, task.lease, FailureKind::Transient, "boom", t0())
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Transient,
+            "boom",
+            None,
+            t0(),
+        )
         .await;
     assert!(matches!(failed, Err(StoreError::Corrupt(_))), "{failed:?}");
     assert_eq!(lease_state(&pool, id).await, leased);
@@ -1396,6 +1562,17 @@ async fn only_one_active_job_per_subject_and_kind_is_created() {
         }
     }
     assert_eq!(created, 1);
+    let first = SubjectRef::new("subject-1").expect("valid subject");
+    let active = store
+        .active_job(JobKind::Export, &first)
+        .await
+        .expect("active");
+    assert!(active.is_some());
+    assert_eq!(
+        store.active_job(JobKind::Erase, &first).await,
+        Ok(None),
+        "another kind has no active job yet"
+    );
 
     // Another kind, or another subject, is not blocked.
     let erase = new_job(JobKind::Erase, 3);
@@ -1442,6 +1619,10 @@ async fn only_one_active_job_per_subject_and_kind_is_created() {
         .expect("list");
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].record.id, next_id, "newest first");
+    assert_eq!(
+        store.active_job(JobKind::Export, &subject).await,
+        Ok(Some(next_id))
+    );
     assert_eq!(jobs[1].record.status, JobStatus::Cancelled);
 
     let summary = store
@@ -1472,7 +1653,7 @@ async fn complete_refuses_a_finalize_and_a_task_without_a_section() {
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
     let plan = claim_plan(&store, id).await;
-    let mut next = fan_out(TaskPhase::Extract, &[1], "extract.light");
+    let mut next = fan_out(TaskPhase::SectionPlan, &[1], "control");
     next[0].section = None;
     let result = store
         .complete(
@@ -1574,6 +1755,7 @@ async fn failed_at_assembly(store: &PgJobStore, error: &str) -> JobId {
             assemble.lease,
             FailureKind::Permanent,
             error,
+            None,
             t0(),
         )
         .await
@@ -1718,4 +1900,272 @@ async fn ending_a_subjects_exports_withdraws_the_failed_ones() {
         JobStatus::Cancelled
     );
     assert!(!store.retry_job(failed, t0()).await.expect("retry"));
+}
+
+#[tokio::test]
+async fn the_plans_part_key_reaches_every_later_task() {
+    let store = store(support::fresh_pool().await, 4);
+    let job = new_job(JobKind::Export, 3);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create job");
+    let plan = claim_plan(&store, id).await;
+    assert_eq!(plan.part_key, None, "a new job has no part key yet");
+
+    let key = WrappedKey {
+        key_id: "kek-1".to_owned(),
+        bytes: vec![7; 60],
+    };
+    let section = plan_sections(&store, &plan, Some(key.clone())).await;
+    assert_eq!(section.part_key, Some(key.clone()));
+    let settled = store
+        .complete(
+            section.id,
+            section.lease,
+            Completion {
+                next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("complete section plan");
+    assert_eq!(settled, Settle::Applied);
+
+    let extract = store
+        .claim(&worker("w"), &profile(&["extract.light"], 10), t0())
+        .await
+        .expect("claim")
+        .expect("extract is queued");
+    assert_eq!(extract.part_key, Some(key));
+
+    let refused = store
+        .complete(
+            extract.id,
+            extract.lease,
+            Completion {
+                part_key: Some(WrappedKey {
+                    key_id: "kek-1".to_owned(),
+                    bytes: vec![8; 60],
+                }),
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Corrupt(_))),
+        "only the plan records a part key: {refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_subject_id_in_two_tenants_is_two_subjects() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    let acme = TenantId::new("acme").expect("tenant");
+    let in_acme = SubjectRef::in_tenant(acme, "subject-1").expect("subject");
+    let mut acme_job = new_job(JobKind::Export, 3);
+    acme_job.subject = Some(in_acme.clone());
+    let acme_id = acme_job.id;
+    let default_job = new_job(JobKind::Export, 3);
+    let default_id = default_job.id;
+    for job in [acme_job, default_job] {
+        assert_eq!(
+            store.create_job_unless_active(job, t0()).await,
+            Ok(CreateOutcome::Created),
+            "an active job in another tenant does not block"
+        );
+    }
+    assert_eq!(
+        store.active_job(JobKind::Export, &in_acme).await,
+        Ok(Some(acme_id))
+    );
+    let default_subject = SubjectRef::new("subject-1").expect("subject");
+    assert_eq!(
+        store.active_job(JobKind::Export, &default_subject).await,
+        Ok(Some(default_id))
+    );
+
+    // Every child row carries its job's tenant, and cannot carry another.
+    let tenants: Vec<String> = sqlx::query_scalar!(
+        "SELECT tenant_id FROM tabula.tasks WHERE job_id = $1",
+        acme_id.as_uuid()
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read");
+    assert_eq!(tenants, vec!["acme".to_owned()]);
+    let moved = sqlx::query!(
+        "UPDATE tabula.tasks SET tenant_id = 'default' WHERE job_id = $1",
+        acme_id.as_uuid()
+    )
+    .execute(&pool)
+    .await;
+    assert!(moved.is_err(), "a task cannot leave its job's tenant");
+
+    // A claim reports the subject with its tenant.
+    let mut subjects = Vec::new();
+    for _ in 0..2 {
+        let plan = store
+            .claim(&worker("planner"), &control(), t0())
+            .await
+            .expect("claim")
+            .expect("plan");
+        subjects.push(plan.subject.expect("subject"));
+    }
+    assert!(subjects.contains(&in_acme) && subjects.contains(&default_subject));
+}
+
+async fn retry_state(pool: &PgPool, task: TaskId) -> (String, i32, i32, OffsetDateTime) {
+    let row = sqlx::query!(
+        "SELECT status, attempts, deferrals, available_at FROM tabula.tasks WHERE id = $1",
+        task.as_uuid()
+    )
+    .fetch_one(pool)
+    .await
+    .expect("task");
+    (row.status, row.attempts, row.deferrals, row.available_at)
+}
+
+async fn claim_extract(store: &PgJobStore, at: OffsetDateTime) -> ClaimedTask {
+    store
+        .claim(&worker("w"), &profile(&["extract.light"], 10), at)
+        .await
+        .expect("claim")
+        .expect("extract is queued")
+}
+
+#[tokio::test]
+async fn a_task_whose_source_is_not_ready_waits_without_spending_an_attempt() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    let job = job_with_extracts(&store, &[1], "extract.light").await;
+    let task = claim_extract(&store, t0()).await;
+    let hint = t0() + Duration::from_secs(120);
+    let settled = store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::NotReady,
+            "export pending",
+            Some(hint),
+            t0(),
+        )
+        .await;
+    assert_eq!(settled, Ok(Settle::Applied));
+    assert_eq!(
+        retry_state(&pool, task.id).await,
+        ("queued".to_owned(), 0, 1, hint),
+        "requeued at the hint, attempt given back, deferral counted"
+    );
+    assert_eq!(status(&store, job).await, JobStatus::Running);
+
+    // A hint past the cap waits only as long as the cap.
+    let again = claim_extract(&store, hint).await;
+    let far = hint + Duration::from_hours(365 * 24);
+    store
+        .fail(
+            again.id,
+            again.lease,
+            FailureKind::NotReady,
+            "export pending",
+            Some(far),
+            hint,
+        )
+        .await
+        .expect("defer");
+    let (_, attempts, deferrals, available_at) = retry_state(&pool, task.id).await;
+    assert_eq!((attempts, deferrals), (0, 2));
+    assert_eq!(
+        available_at,
+        hint + PgStoreConfig::default().retry_after_max
+    );
+}
+
+#[tokio::test]
+async fn a_source_still_not_ready_at_the_deadline_fails_the_job() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    let mut new = new_job(JobKind::Export, 3);
+    new.deadline = Some(t0() + Duration::from_secs(60));
+    let job = new.id;
+    store.create_job(new, t0()).await.expect("create");
+    let plan = claim_section_plan(&store, job).await;
+    store
+        .complete(
+            plan.id,
+            plan.lease,
+            Completion {
+                next: fan_out(TaskPhase::Extract, &[1], "extract.light"),
+                ..Completion::default()
+            },
+            t0(),
+        )
+        .await
+        .expect("plan");
+    let task = claim_extract(&store, t0()).await;
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::NotReady,
+            "export pending",
+            Some(t0() + Duration::from_secs(120)),
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(status(&store, job).await, JobStatus::Failed);
+    let error = store.job(job).await.expect("read").expect("job").error;
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("deferral limit")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_transient_retry_waits_for_the_later_of_backoff_and_hint() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 4);
+    job_with_extracts(&store, &[1], "extract.light").await;
+    let task = claim_extract(&store, t0()).await;
+    let hint = t0() + Duration::from_secs(30);
+    store
+        .fail(
+            task.id,
+            task.lease,
+            FailureKind::Transient,
+            "rate limited",
+            Some(hint),
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(
+        retry_state(&pool, task.id).await,
+        ("queued".to_owned(), 1, 0, hint)
+    );
+
+    // A hint shorter than the backoff does not shorten it.
+    let again = claim_extract(&store, hint).await;
+    store
+        .fail(
+            again.id,
+            again.lease,
+            FailureKind::Transient,
+            "rate limited",
+            Some(hint),
+            hint,
+        )
+        .await
+        .expect("fail");
+    let (_, attempts, _, available_at) = retry_state(&pool, task.id).await;
+    assert_eq!(attempts, 2);
+    assert_eq!(available_at, hint + PgStoreConfig::default().retry_base * 2);
+}
+
+async fn status(store: &PgJobStore, job: JobId) -> JobStatus {
+    store.job(job).await.expect("read").expect("job").status
 }

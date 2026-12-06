@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tabula.download_tickets WHERE tenant_id = $2 AND subject_ref = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a4c0daa129a4b386faea6d70516f885fe5f9a5e0103d852eb2e166f8479d75d2"
+}

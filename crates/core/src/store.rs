@@ -8,8 +8,19 @@ use time::OffsetDateTime;
 
 use crate::artifact::NewArtifact;
 use crate::id::{JobId, LeaseId, SubjectRef, TaskId, WorkerId};
+use crate::keys::WrappedKey;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
+use crate::namespace::SubjectIdentifiers;
 use crate::profile::WorkerProfile;
+
+/// Outcome of [`JobStore::create_job_unless_active`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// The job was created.
+    Created,
+    /// A queued or running job of the same kind for the same subject exists; nothing was written.
+    Active(JobId),
+}
 
 /// Failure of a store operation.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -42,6 +53,11 @@ pub struct NewJob {
     pub kind: JobKind,
     /// The data subject, if the job is about one.
     pub subject: Option<SubjectRef>,
+    /// The subject's identifiers in the namespaces its sections key their data by. Must hold
+    /// one for every exported (or, for an erasure, erasable) section that names a
+    /// [`crate::Section::namespace`], or the job fails at planning. Cleared with the subject
+    /// when it is erased.
+    pub identifiers: SubjectIdentifiers,
     /// The host's request id. Opaque to the engine.
     pub external_ref: String,
     /// Lower runs first.
@@ -111,6 +127,9 @@ pub struct Completion {
     pub next: Vec<NewTask>,
     /// The volumes an assemble task wrote.
     pub artifacts: Vec<NewArtifact>,
+    /// The wrapped data key the job's parts are sealed with. Set only by the plan task of an
+    /// export; the store keeps it on the job and hands it out with every later claim.
+    pub part_key: Option<WrappedKey>,
 }
 
 /// A task handed to a worker, with the job context it needs.
@@ -138,10 +157,15 @@ pub struct ClaimedTask {
     pub attempts: u32,
     /// The job's data subject, if any.
     pub subject: Option<SubjectRef>,
+    /// The job's subject identifiers, as [`NewJob::identifiers`].
+    pub identifiers: SubjectIdentifiers,
     /// The job's as-of time.
     pub as_of: OffsetDateTime,
     /// The job's host-defined options.
     pub options: serde_json::Value,
+    /// The wrapped data key the job's parts are sealed with, once its plan has completed.
+    /// `None` before that, for an erasure, and for an export planned before parts were sealed.
+    pub part_key: Option<WrappedKey>,
 }
 
 /// Result of extending a lease.
@@ -162,6 +186,8 @@ pub enum FailureKind {
     Transient,
     /// Fails the task and its job at once.
     Permanent,
+    /// Requeued without spending an attempt, until the deferral limit passes.
+    NotReady,
 }
 
 /// Counts of what one reap pass changed.
@@ -244,6 +270,25 @@ pub trait JobStore: Send + Sync {
     /// Creates a job and enqueues its `Plan` task.
     async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError>;
 
+    /// Creates `job` unless its subject already has a queued or running job of the same kind,
+    /// which is then returned and nothing is written. Concurrent calls for one subject and kind
+    /// create at most one job.
+    ///
+    /// # Errors
+    /// Also [`StoreError::Corrupt`] when `job` has no subject.
+    async fn create_job_unless_active(
+        &self,
+        job: NewJob,
+        now: OffsetDateTime,
+    ) -> Result<CreateOutcome, StoreError>;
+
+    /// The newest queued or running job of `kind` for `subject`.
+    async fn active_job(
+        &self,
+        kind: JobKind,
+        subject: &SubjectRef,
+    ) -> Result<Option<JobId>, StoreError>;
+
     /// Claims one task that `profile` can run, or returns `None` when none is available.
     /// A task whose lease expired is claimable once [`JobStore::reap`] has requeued it; that
     /// claim counts as a new attempt.
@@ -273,7 +318,9 @@ pub trait JobStore: Send + Sync {
     /// [`StoreError::Corrupt`] when `done.next` holds a task for the wrong phase, when the task
     /// is a `Finalize` (it completes only through `complete_finalize`, in the host's
     /// transaction, so the host's writes and the completion commit together), or when a
-    /// follow-up `Extract` or `Erase` task has no section.
+    /// follow-up `Extract` or `Erase` task has no section, or when a task other than an
+    /// export's plan records a part key. A part key on a job that already holds one is ignored:
+    /// the first plan to complete fixes it.
     async fn complete(
         &self,
         task: TaskId,
@@ -284,7 +331,10 @@ pub trait JobStore: Send + Sync {
 
     /// Records a failed attempt. A [`FailureKind::Transient`] failure is retried with backoff
     /// until the attempts run out; a [`FailureKind::Permanent`] one, or the last attempt, fails
-    /// the task and its job at once. On a job that already ended the task is cancelled instead,
+    /// the task and its job at once. A [`FailureKind::NotReady`] one is requeued without
+    /// spending the attempt, and fails the task and its job once it would wait past the job's
+    /// deadline or the store's deferral limit. A retry waits until `not_before` if that is
+    /// later than the backoff, within a store-defined cap. On a job that already ended the task is cancelled instead,
     /// except the `Deliver` task of a `Succeeded` export that was not withdrawn (its artifacts
     /// purged on request, see `end_subject_exports`): it is retried like any other task, and
     /// when it fails for good it fails alone, leaving the job `Succeeded` (the volumes exist and
@@ -295,6 +345,7 @@ pub trait JobStore: Send + Sync {
         lease_id: LeaseId,
         kind: FailureKind,
         message: &str,
+        not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError>;
 
@@ -340,8 +391,8 @@ pub trait JobStore: Send + Sync {
     /// Opens a transaction for finalising an erasure.
     async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError>;
 
-    /// Clears the subject reference of every job of `subject`, inside `tx`. Returns the jobs
-    /// changed.
+    /// Clears the subject reference and the identifiers of every job of `subject`, inside `tx`.
+    /// Returns the jobs changed.
     ///
     /// # Errors
     /// [`StoreError::Corrupt`] when `tx` is not this store's transaction.

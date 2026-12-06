@@ -55,8 +55,11 @@ aes-gcm = "0.11"
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
-flate2 = "1"
+# zlib-rs, not the default miniz_oxide: assembly measured 58 MiB/s against 27, with DEFLATE at
+# about 95% of its CPU. Pure Rust like miniz_oxide, so no C toolchain is needed.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
+hmac = "0.13"
 metrics = "0.25"
 rand = "0.10"
 secrecy = { version = "0.10", features = ["serde"] }

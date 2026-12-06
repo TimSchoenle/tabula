@@ -35,10 +35,11 @@ stable, and the crates are not published: depend on a git tag.
 | Crate | Owns | I/O |
 |---|---|---|
 | `tabula-core` | types, the job and task state machine, the traits below, key validation | none |
-| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
+| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
 | `tabula-blob` | `BlobStore`: filesystem; with feature `s3`, any S3-compatible bucket | disk / HTTP |
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
+| `tabula-testkit` | test helpers for hosts: in-memory stores and the section conformance kit | memory |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -49,16 +50,42 @@ stable, and the crates are not published: depend on a git tag.
 
 | Trait | Crate | What it is for |
 |---|---|---|
-| `Section` | core | One data area. `plan` splits a subject's rows into partitions, each costed in rows. `extract` writes one partition's rows to a `RowSink`. `describe` gives purpose, legal basis, retention and recipients for the export's README. `export_policy` and `erase_policy` declare what happens to the data. |
-| `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
+| `Section` | core | One data area. `plan` splits a subject's rows into partitions, each costed in rows. `extract` writes one partition's rows to a `RowSink`, given an `ExtractContext` (subject, partition, `as_of`, job, attempt and a cancellation token). `timeout` optionally bounds each plan, extract, erase batch and verify call. A `SectionError` may carry `retry_after` (honoured up to `PgStoreConfig::retry_after_max`), and `SectionError::not_ready` defers the task without spending an attempt, until the job's deadline or `PgStoreConfig::max_defer`. `namespace` names the identifier the section keys its data by (an email address, a CRM id): every call then gets it in its context, from the job's `SubjectIdentifiers`, and a job without one fails at planning. `plan` gets a `PlanContext`. `describe` gives purpose, legal basis, retention and recipients for the export's README. `export_policy` and `erase_policy` declare what happens to the data. |
+| `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left; both get an `EraseContext`. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
 | `Finisher` | runtime | `assemble` turns a job's parts into deliverables, usually through `tabula_archive::assemble`, which writes sealed volumes. `deliver` tells the subject (the "delivery" step). |
 | `Finalizer` | runtime | An erasure's last phase: the host's final writes (delete the account, write a ledger entry), in the store's transaction, together with `JobStore::complete_finalize`. |
-| `KeyProvider` | core | Wraps and unwraps the per-volume data key under the host's key-encryption keys. `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation. |
+| `KeyProvider` | core | Wraps and unwraps the data keys under the host's key-encryption keys: one per volume, and one per export job that seals its extracted parts at rest (`Worker::with_part_keys`). `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation. |
 | `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
 | `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
 
-A host uses, but does not implement, `JobStore`, `ArtifactStore` and `RestrictionStore`
-(`tabula_store_pg::PgJobStore` implements all three), and `BlobStore` (`tabula_blob`).
+A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore` and
+`RestrictionStore` (`tabula_store_pg::PgJobStore` implements all four), and `BlobStore`
+(`tabula_blob`).
+
+### Testing sections
+
+`tabula_testkit::conformance` checks a host's sections against the contract the engine relies
+on, from the host's own tests and against data seeded for a test subject. `check_export` plans
+twice and expects the same partitions, then extracts every one. `check_erasure` erases until
+`erase` returns 0, replays it (it must remove nothing and succeed), expects `verify_erased` to
+answer `true`, and, for a section whose rows are deleted, expects an export afterwards to find
+none. Both report an error message that contains the subject's id, so give the test subject an
+id that cannot occur by chance.
+
+`tabula_testkit::memory` runs the worker without Postgres or a bucket: `MemoryStore` implements
+`JobStore`, `ArtifactStore` and `TicketStore` with the Postgres store's semantics, and
+`MemoryBlobStore` implements `BlobStore`. Workers that share a queue share one
+`Arc<MemoryStore>`. In a finalizer, `MemoryTx::on_commit` stands in for the host's own writes,
+which run only if the transaction commits. Restrictions and the Postgres-only operator methods
+(listing, retry, purge on request) have no in-memory version yet.
+
+### Download tickets
+
+A ticket is a short-lived, single-use bearer value for one download of one volume.
+`TicketHasher::mint` generates one and stores only its digest; `TicketHasher::redeem` consumes it.
+The digest is SHA-256 by default. `TicketScheme::hmac` keys it with a server-side secret, and a
+hasher built as `TicketHasher::new(current, Some(previous))` keeps redeeming tickets minted
+under the previous scheme, so keep the previous one for at least the longest ticket lifetime.
 
 ### Restrictions
 
@@ -69,14 +96,23 @@ selects whom to process**, not ask the store once per subject:
 
 ```sql
 … AND NOT EXISTS (SELECT 1 FROM tabula.processing_restrictions r
-                  WHERE r.purpose = $1 AND r.subject_ref = <subject>::text AND r.lifted_at IS NULL)
+                  WHERE r.tenant_id = <tenant>::text AND r.purpose = $1
+                    AND r.subject_ref = <subject>::text AND r.lifted_at IS NULL)
 ```
 
-The partial index `(purpose, subject_ref) WHERE lifted_at IS NULL` serves exactly that query.
-`restricted_subjects(purpose)` is for a batch job that cannot join. Writes take a `StoreTx` from
+The partial index `(tenant_id, purpose, subject_ref) WHERE lifted_at IS NULL` serves exactly that
+query. `restricted_subjects(tenant, purpose)` is for a batch job that cannot join. Writes take a `StoreTx` from
 `begin()`, so the host can commit its own record of the request in the same transaction.
 `schedule_lift` and `lift_due` exist for Art. 18(3), which requires telling the subject before a
 lift: schedule the lift, notify the subject, and run `lift_due` periodically.
+
+### Tenants
+
+A `SubjectRef` is a tenant and an id: `SubjectRef::new(id)` uses the default tenant,
+`SubjectRef::in_tenant(tenant, id)` names one. Every table carries `tenant_id`, and everything
+keyed by subject matches tenant and id together, so the same id in two tenants is two subjects.
+A single-tenant host never names a tenant. Workers serve every tenant; a job without a subject
+belongs to the default one. Host SQL against `tabula.*` filters on `tenant_id` as well.
 
 ### Migrations
 
@@ -95,10 +131,16 @@ cost it takes, and its lease. `RuntimeConfig` names the light and heavy extract 
 cost that separates them. Typical splits:
 
 - **One process:** claims the control class (plan, assemble, verify, deliver, finalize), light and
-  heavy.
+  heavy. The control class runs engine work and the host's `Finisher` and `Finalizer`, never a
+  section: plans, extracts, erase batches and erasure checks are tasks in the section's class.
 - **Scaled:** small workers take control and light work; a few large ones take heavy partitions
   with a high `max_task_cost`. Every class must be claimed by some process, or its tasks wait
   forever.
+- **Per section:** a section whose `Section::task_class` names a class (one that calls a
+  rate-limited API, say) runs only on workers that claim it: its plan and erasure check (cost 1),
+  its extracts and its erase batches. An export's plan only fans out one `section_plan` task per exported section,
+  so each section plans on its own workers, in parallel with the others. Each such class needs a
+  process that claims it too, or that section's tasks wait like any unclaimed class.
 
 `PgStoreConfig::max_in_flight_per_job` stops one large job from taking every slot.
 

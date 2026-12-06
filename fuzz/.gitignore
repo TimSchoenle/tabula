@@ -1,0 +1,15 @@
+# libFuzzer's working corpus. It reads every directory on the command line and writes new inputs
+# into the first, so the two are kept apart: `seeds/` is committed and only read, `corpus/` is
+# where the machine writes. The per-target directories are tracked through `.gitkeep`, because
+# libFuzzer refuses a corpus directory that does not exist.
+/corpus/*/*
+!/corpus/*/.gitkeep
+
+# Crash, timeout and OOM reproducers. One worth keeping becomes a named seed under `seeds/`.
+/artifacts/
+/coverage/
+/target/
+
+# Not committed: no gate resolves this crate with `--locked`, so a lockfile would rot unnoticed.
+# The root `Cargo.lock` is committed and is not this.
+Cargo.lock
