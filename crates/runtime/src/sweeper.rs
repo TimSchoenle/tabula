@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_core::{
+use futures::StreamExt as _;
+use tabula_core::{
     ArtifactStore, BlobError, BlobKey, BlobStore, Clock, PurgeClaim, PurgeReason, StoreError,
 };
-use futures::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::ARTIFACTS_PURGED;
@@ -117,10 +117,10 @@ impl Sweeper {
                 Ok(report) if report != SweepReport::default() => tracing::info!(
                     purged = report.purged,
                     orphans = report.orphans,
-                    "dsr swept export artifacts"
+                    "tabula swept export artifacts"
                 ),
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "dsr artifact sweep failed"),
+                Err(err) => tracing::warn!(error = %err, "tabula artifact sweep failed"),
             }
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -199,7 +199,7 @@ impl Sweeper {
                             job = %claim.job,
                             volume = claim.volume,
                             error = %err,
-                            "dsr could not purge an artifact"
+                            "tabula could not purge an artifact"
                         );
                         failed.insert(claim.artifact);
                         first_error.get_or_insert(err);
@@ -252,7 +252,7 @@ impl Sweeper {
                 match key {
                     Ok(key) => found.push(String::from(key)),
                     Err(err) => {
-                        tracing::warn!(error = %err, "dsr could not list a blob");
+                        tracing::warn!(error = %err, "tabula could not list a blob");
                         failed.get_or_insert(BlobError::from(err).into());
                     }
                 }
@@ -262,7 +262,7 @@ impl Sweeper {
                 match self.blobs.delete(&key).await {
                     Ok(()) => deleted += 1,
                     Err(err) => {
-                        tracing::warn!(error = %err, "dsr could not delete an orphan blob");
+                        tracing::warn!(error = %err, "tabula could not delete an orphan blob");
                         failed.get_or_insert(err.into());
                     }
                 }

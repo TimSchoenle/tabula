@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_core::{
+use tabula_core::{
     BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy,
     FailureKind, Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask,
     ProfileError, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle,
@@ -234,7 +234,7 @@ impl Worker {
         clock: Arc<dyn Clock>,
         config: RuntimeConfig,
     ) -> Self {
-        let id = WorkerId::new(format!("dsr-worker-{}", uuid::Uuid::now_v7()))
+        let id = WorkerId::new(format!("tabula-worker-{}", uuid::Uuid::now_v7()))
             .unwrap_or_else(|_| unreachable!("a generated worker id is short and non-blank"));
         Self {
             inner: Inner {
@@ -342,7 +342,7 @@ impl Worker {
                     continue;
                 }
                 Ok(None) => {}
-                Err(err) => tracing::warn!(worker = %inner.id, error = %err, "dsr claim failed"),
+                Err(err) => tracing::warn!(worker = %inner.id, error = %err, "tabula claim failed"),
             }
             drop(permit);
             tokio::select! {
@@ -370,7 +370,7 @@ impl Worker {
                 })
                 .await;
             if released.is_err() {
-                tracing::warn!(worker = %inner.id, "dsr tasks did not release in time; their leases will expire");
+                tracing::warn!(worker = %inner.id, "tabula tasks did not release in time; their leases will expire");
                 tasks.abort_all();
             }
         }
@@ -382,7 +382,7 @@ fn log_join(joined: Result<(), tokio::task::JoinError>) {
     if let Err(err) = joined
         && err.is_panic()
     {
-        tracing::error!(error = %err, "dsr task runner panicked");
+        tracing::error!(error = %err, "tabula task runner panicked");
     }
 }
 
@@ -450,16 +450,16 @@ impl Drop for AbortOnDrop {
 impl Inner {
     async fn reap(&self) {
         match self.store.reap(self.clock.now()).await {
-            Ok(report) if report != dsr_core::ReapReport::default() => {
+            Ok(report) if report != tabula_core::ReapReport::default() => {
                 tracing::info!(
                     requeued = report.requeued,
                     failed = report.failed,
                     cancelled = report.cancelled,
-                    "dsr reaped expired leases"
+                    "tabula reaped expired leases"
                 );
             }
             Ok(_) => {}
-            Err(err) => tracing::warn!(error = %err, "dsr reap failed"),
+            Err(err) => tracing::warn!(error = %err, "tabula reap failed"),
         }
     }
 
@@ -473,7 +473,7 @@ impl Inner {
         {
             Ok(due) => due,
             Err(err) => {
-                tracing::warn!(error = %err, "dsr could not list blob sweeps");
+                tracing::warn!(error = %err, "tabula could not list blob sweeps");
                 return;
             }
         };
@@ -488,7 +488,7 @@ impl Inner {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
-                    tracing::warn!(job = %sweep.job, error = %err, "dsr could not reserve a blob sweep");
+                    tracing::warn!(job = %sweep.job, error = %err, "tabula could not reserve a blob sweep");
                     continue;
                 }
             }
@@ -505,24 +505,24 @@ impl Inner {
                     )))
                 }),
                 Err(err) => {
-                    tracing::error!(job = %sweep.job, error = %err, "dsr job has no blob prefix");
+                    tracing::error!(job = %sweep.job, error = %err, "tabula job has no blob prefix");
                     continue;
                 }
             };
             match deleted {
                 Ok(_) => {
                     if let Err(err) = self.store.record_blob_sweep(sweep, self.clock.now()).await {
-                        tracing::warn!(job = %sweep.job, error = %err, "dsr could not record a blob sweep");
+                        tracing::warn!(job = %sweep.job, error = %err, "tabula could not record a blob sweep");
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(job = %sweep.job, error = %err, "dsr blob sweep failed");
+                    tracing::warn!(job = %sweep.job, error = %err, "tabula blob sweep failed");
                     let deferred = self
                         .store
                         .defer_blob_sweep(sweep, self.config.blob_sweep_delay, self.clock.now())
                         .await;
                     if let Err(err) = deferred {
-                        tracing::warn!(job = %sweep.job, error = %err, "dsr could not defer a blob sweep");
+                        tracing::warn!(job = %sweep.job, error = %err, "tabula could not defer a blob sweep");
                     }
                 }
             }
@@ -556,7 +556,7 @@ impl Inner {
             // The claim answered after its own lease ran out: another worker may already hold
             // the task, so no work starts. The release is fenced by the lease, so it only hands
             // the task back if nobody has reclaimed it.
-            tracing::warn!(task = %task.id, "dsr claim arrived after its lease expired");
+            tracing::warn!(task = %task.id, "tabula claim arrived after its lease expired");
             ::metrics::counter!(LEASE_LOST).increment(1);
             let now = self.clock.now();
             self.settle(task.id, self.store.release(task.id, task.lease, now))
@@ -590,7 +590,7 @@ impl Inner {
             Outcome::Lost => Some(Settle::LeaseLost),
             Outcome::Cancelled => None,
             Outcome::Unsettled => {
-                tracing::warn!(task = %task.id, "dsr task did not stop in time; its lease will expire");
+                tracing::warn!(task = %task.id, "tabula task did not stop in time; its lease will expire");
                 None
             }
             // Finalize settled its task in the transaction it committed.
@@ -606,7 +606,7 @@ impl Inner {
                     phase = task.phase.as_str(),
                     ?kind,
                     error = %message,
-                    "dsr task failed"
+                    "tabula task failed"
                 );
                 self.settle(
                     task.id,
@@ -646,7 +646,7 @@ impl Inner {
                 Ok(Ok(done)) => Outcome::Done(done),
                 Ok(Err(err)) => Outcome::Failed(failure_kind(&err), err.message),
                 Err(err) => {
-                    tracing::error!(task = %task.id, error = %err, "dsr task panicked");
+                    tracing::error!(task = %task.id, error = %err, "tabula task panicked");
                     Outcome::Failed(FailureKind::Transient, "task panicked".to_owned())
                 }
             },
@@ -663,7 +663,7 @@ impl Inner {
                     }
                     stopped => {
                         if matches!(stopped, Stopped::Running) {
-                            tracing::warn!(task = %task.id, "dsr task outlived its lease; holding its slot");
+                            tracing::warn!(task = %task.id, "tabula task outlived its lease; holding its slot");
                             tokio::select! {
                                 _ = &mut *work => {}
                                 () = release.cancelled() => {}
@@ -726,9 +726,9 @@ impl Inner {
         match tokio::time::timeout(self.config.settle_timeout, delete).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
-                tracing::warn!(task = %task.id, error = %err, "dsr could not discard blobs");
+                tracing::warn!(task = %task.id, error = %err, "tabula could not discard blobs");
             }
-            Err(_) => tracing::warn!(task = %task.id, "dsr blob discard timed out"),
+            Err(_) => tracing::warn!(task = %task.id, "tabula blob discard timed out"),
         }
     }
 
@@ -741,11 +741,11 @@ impl Inner {
         match tokio::time::timeout(self.config.settle_timeout, call).await {
             Ok(Ok(settled)) => Some(settled),
             Ok(Err(err)) => {
-                tracing::warn!(%task, error = %err, "dsr could not settle task; its lease will expire");
+                tracing::warn!(%task, error = %err, "tabula could not settle task; its lease will expire");
                 None
             }
             Err(_) => {
-                tracing::warn!(%task, "dsr settle timed out; the task's lease will expire");
+                tracing::warn!(%task, "tabula settle timed out; the task's lease will expire");
                 None
             }
         }
@@ -781,7 +781,7 @@ impl Inner {
                 }
                 Ok(Ok(Heartbeat::Cancelled)) => return Stop::Cancelled,
                 Ok(Err(err)) => {
-                    tracing::warn!(%task, error = %err, "dsr heartbeat failed");
+                    tracing::warn!(%task, error = %err, "tabula heartbeat failed");
                     let deadline = last_ok + self.profile.lease;
                     if Instant::now() >= deadline {
                         return Stop::Lost;
@@ -849,7 +849,7 @@ impl Inner {
             }
             TaskPhase::Assemble => {
                 let parts = self.store.parts(task.job_id).await.map_err(|err| {
-                    tracing::warn!(job = %task.job_id, error = %err, "dsr could not list parts");
+                    tracing::warn!(job = %task.job_id, error = %err, "tabula could not list parts");
                     SectionError::transient("could not list the job's parts")
                 })?;
                 let artifacts = self
@@ -889,7 +889,7 @@ impl Inner {
             .await
             .is_err()
         {
-            tracing::warn!(task = %task.id, "dsr after-commit hook timed out; the erasure stands");
+            tracing::warn!(task = %task.id, "tabula after-commit hook timed out; the erasure stands");
         }
         Some(Settle::Applied)
     }
@@ -962,7 +962,7 @@ impl Inner {
                     phase: TaskPhase::Erase,
                     class: self.config.class_for(1),
                     section: Some(name.clone()),
-                    partition: Some(dsr_core::Partition {
+                    partition: Some(tabula_core::Partition {
                         bounds: serde_json::json!({}),
                         cost: 1,
                     }),
@@ -988,7 +988,7 @@ impl Inner {
         for job in jobs {
             let prefix = job_prefix(job)?;
             self.blobs.delete_prefix(&prefix).await.map_err(|e| {
-                tracing::warn!(%job, error = %e, "dsr could not delete an ended export's blobs");
+                tracing::warn!(%job, error = %e, "tabula could not delete an ended export's blobs");
                 SectionError::transient("an ended export's blobs could not be deleted")
             })?;
         }
@@ -1006,7 +1006,7 @@ impl Inner {
     fn scoped<'t>(
         &self,
         task: &'t ClaimedTask,
-    ) -> Result<(Arc<dyn Section>, &'t SubjectRef, &'t dsr_core::Partition), SectionError> {
+    ) -> Result<(Arc<dyn Section>, &'t SubjectRef, &'t tabula_core::Partition), SectionError> {
         let name = task
             .section
             .as_deref()
@@ -1046,12 +1046,12 @@ fn verifies(section: &dyn Section) -> bool {
 }
 
 /// Everything a job wrote to the blob store.
-fn job_prefix(job: dsr_core::JobId) -> Result<BlobKey, SectionError> {
+fn job_prefix(job: tabula_core::JobId) -> Result<BlobKey, SectionError> {
     BlobKey::new(format!("jobs/{job}")).map_err(|e| SectionError::permanent(e.to_string()))
 }
 
 /// The detail goes to the log, not to the task: a job's error is shown to operators.
 fn store_failure(err: &StoreError) -> SectionError {
-    tracing::warn!(error = %err, "dsr store call failed inside a task");
+    tracing::warn!(error = %err, "tabula store call failed inside a task");
     SectionError::transient("the job store failed")
 }

@@ -7,13 +7,13 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dsr_core::{
+use sqlx::PgPool;
+use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError, SubjectRef,
     TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
-use dsr_store_pg::{CreateOutcome, PgJobStore, PgStoreConfig};
-use sqlx::PgPool;
+use tabula_store_pg::{CreateOutcome, PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
 const LEASE: Duration = Duration::from_secs(30);
@@ -137,7 +137,7 @@ async fn job_with_extracts(store: &PgJobStore, costs: &[u64], extract_class: &st
 
 async fn leased_count(pool: &PgPool, job: JobId) -> i64 {
     sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM dsr.tasks WHERE job_id = $1 AND status = 'leased'"#,
+        r#"SELECT count(*) AS "n!" FROM tabula.tasks WHERE job_id = $1 AND status = 'leased'"#,
         job.as_uuid(),
     )
     .fetch_one(pool)
@@ -147,7 +147,7 @@ async fn leased_count(pool: &PgPool, job: JobId) -> i64 {
 
 async fn phase_count(pool: &PgPool, job: JobId, phase: &str) -> i64 {
     sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM dsr.tasks WHERE job_id = $1 AND phase = $2"#,
+        r#"SELECT count(*) AS "n!" FROM tabula.tasks WHERE job_id = $1 AND phase = $2"#,
         job.as_uuid(),
         phase,
     )
@@ -157,10 +157,13 @@ async fn phase_count(pool: &PgPool, job: JobId, phase: &str) -> i64 {
 }
 
 async fn task_status(pool: &PgPool, task: TaskId) -> String {
-    sqlx::query_scalar!("SELECT status FROM dsr.tasks WHERE id = $1", task.as_uuid())
-        .fetch_one(pool)
-        .await
-        .expect("task")
+    sqlx::query_scalar!(
+        "SELECT status FROM tabula.tasks WHERE id = $1",
+        task.as_uuid()
+    )
+    .fetch_one(pool)
+    .await
+    .expect("task")
 }
 
 /// Checks the job's counters against its task rows. Drift here is how a stranded task shows:
@@ -168,10 +171,10 @@ async fn task_status(pool: &PgPool, task: TaskId) -> String {
 async fn assert_counters(pool: &PgPool, job: JobId) {
     let row = sqlx::query!(
         r#"SELECT j.in_flight, j.tasks_total, j.tasks_done,
-                  (SELECT count(*) FROM dsr.tasks t WHERE t.job_id = j.id AND t.status = 'leased') AS "leased!",
-                  (SELECT count(*) FROM dsr.tasks t WHERE t.job_id = j.id) AS "total!",
-                  (SELECT count(*) FROM dsr.tasks t WHERE t.job_id = j.id AND t.status = 'done') AS "done!"
-           FROM dsr.jobs j WHERE j.id = $1"#,
+                  (SELECT count(*) FROM tabula.tasks t WHERE t.job_id = j.id AND t.status = 'leased') AS "leased!",
+                  (SELECT count(*) FROM tabula.tasks t WHERE t.job_id = j.id) AS "total!",
+                  (SELECT count(*) FROM tabula.tasks t WHERE t.job_id = j.id AND t.status = 'done') AS "done!"
+           FROM tabula.jobs j WHERE j.id = $1"#,
         job.as_uuid(),
     )
     .fetch_one(pool)
@@ -608,7 +611,7 @@ async fn cancelling_a_job_cancels_queued_tasks_and_stops_leased_ones_at_heartbea
     let record = store.job(job).await.expect("read").expect("job");
     assert_eq!(record.status, JobStatus::Cancelled);
     let open = sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM dsr.tasks
+        r#"SELECT count(*) AS "n!" FROM tabula.tasks
            WHERE job_id = $1 AND status IN ('queued', 'leased')"#,
         job.as_uuid(),
     )
@@ -891,7 +894,7 @@ async fn an_erasure_cannot_be_cancelled() {
 }
 
 async fn subject_refs(pool: &PgPool) -> Vec<Option<String>> {
-    sqlx::query_scalar!("SELECT subject_ref FROM dsr.jobs ORDER BY created_at, id")
+    sqlx::query_scalar!("SELECT subject_ref FROM tabula.jobs ORDER BY created_at, id")
         .fetch_all(pool)
         .await
         .expect("read")
@@ -1193,25 +1196,25 @@ async fn creating_a_job_wakes_a_waiting_worker() {
 #[tokio::test]
 async fn migrations_keep_their_history_out_of_the_host_table() {
     let pool = support::fresh_pool().await;
-    let dsr = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM dsr._sqlx_migrations"#)
+    let tabula = sqlx::query_scalar!(r#"SELECT count(*) AS "n!" FROM tabula._sqlx_migrations"#)
         .fetch_one(&pool)
         .await
-        .expect("dsr history exists");
-    assert!(dsr >= 1);
+        .expect("tabula history exists");
+    assert!(tabula >= 1);
     let public = sqlx::query_scalar!("SELECT to_regclass('public._sqlx_migrations')::text")
         .fetch_one(&pool)
         .await
         .expect("lookup");
     assert_eq!(public, None);
     // Running again is a no-op.
-    dsr_store_pg::migrate(&pool)
+    tabula_store_pg::migrate(&pool)
         .await
         .expect("re-run migrations");
 }
 
 async fn lease_state(pool: &PgPool, job: JobId) -> (String, i32, Option<OffsetDateTime>) {
     let row = sqlx::query!(
-        "SELECT status, attempts, lease_expires_at FROM dsr.tasks WHERE job_id = $1",
+        "SELECT status, attempts, lease_expires_at FROM tabula.tasks WHERE job_id = $1",
         job.as_uuid(),
     )
     .fetch_one(pool)
@@ -1520,27 +1523,27 @@ async fn a_transaction_commits_only_through_its_own_store_and_role() {
     let other = PgJobStore::new(support::fresh_pool().await, PgStoreConfig::default());
     let tx = JobStore::begin(&store).await.expect("begin");
     assert!(matches!(
-        dsr_core::RestrictionStore::commit(&store, tx).await,
+        tabula_core::RestrictionStore::commit(&store, tx).await,
         Err(StoreError::Corrupt(_))
     ));
-    let tx = dsr_core::RestrictionStore::begin(&store)
+    let tx = tabula_core::RestrictionStore::begin(&store)
         .await
         .expect("begin");
     assert!(matches!(
         JobStore::commit(&store, tx).await,
         Err(StoreError::Corrupt(_))
     ));
-    let tx = dsr_core::RestrictionStore::begin(&store)
+    let tx = tabula_core::RestrictionStore::begin(&store)
         .await
         .expect("begin");
     assert!(matches!(
-        dsr_core::RestrictionStore::commit(&other, tx).await,
+        tabula_core::RestrictionStore::commit(&other, tx).await,
         Err(StoreError::Corrupt(_))
     ));
-    let tx = dsr_core::RestrictionStore::begin(&store)
+    let tx = tabula_core::RestrictionStore::begin(&store)
         .await
         .expect("begin");
-    dsr_core::RestrictionStore::commit(&store, tx)
+    tabula_core::RestrictionStore::commit(&store, tx)
         .await
         .expect("own commit");
 }
@@ -1608,7 +1611,7 @@ async fn a_retry_after_the_blob_sweep_plans_the_export_again() {
     assert!(store.retry_job(job, t0() + delay).await.expect("retry"));
     assert_eq!(phase_count(&pool, job, "extract").await, 0);
     assert_eq!(phase_count(&pool, job, "assemble").await, 0);
-    let parts: i64 = sqlx::query_scalar("SELECT count(*) FROM dsr.parts WHERE job_id = $1")
+    let parts: i64 = sqlx::query_scalar("SELECT count(*) FROM tabula.parts WHERE job_id = $1")
         .bind(job.as_uuid())
         .fetch_one(&pool)
         .await

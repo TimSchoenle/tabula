@@ -1,0 +1,6 @@
+# The toolchain everything is built with; CI reads it from here. `rust-version` in `Cargo.toml` is
+# the minimum supported version, checked by the `msrv` job, and moves separately.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

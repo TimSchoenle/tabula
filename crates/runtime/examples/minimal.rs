@@ -1,14 +1,14 @@
 //! The smallest complete host of the engine: one in-memory section, the filesystem blob store,
 //! the Postgres job store, and one export job run end to end by a single worker.
 //!
-//! Needs a Postgres the example may create a `dsr` schema in:
+//! Needs a Postgres the example may create a `tabula` schema in:
 //!
 //! ```text
-//! DSR_DATABASE_URL=postgres://user:pass@localhost/scratch cargo run -p dsr-runtime --example minimal
+//! TABULA_DATABASE_URL=postgres://user:pass@localhost/scratch cargo run -p tabula-runtime --example minimal
 //! ```
 //!
 //! A real host replaces three things: its sections (one per data area, reading its own tables),
-//! the finisher (which turns parts into what the subject receives; `dsr-archive` seals them into
+//! the finisher (which turns parts into what the subject receives; `tabula-archive` seals them into
 //! encrypted ZIP volumes), and the delivery inside it (telling the subject).
 
 use std::num::NonZeroU32;
@@ -16,15 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_blob::FsBlobStore;
-use dsr_core::{
+use futures::StreamExt as _;
+use tabula_blob::FsBlobStore;
+use tabula_core::{
     BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
     JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo,
     SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
-use dsr_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
-use dsr_store_pg::{PgJobStore, PgStoreConfig};
-use futures::StreamExt as _;
+use tabula_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -146,14 +146,14 @@ fn class(name: &str) -> Result<TaskClass, Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let url = std::env::var("DSR_DATABASE_URL")
-        .map_err(|_| "set DSR_DATABASE_URL to a Postgres the example may write to")?;
+    let url = std::env::var("TABULA_DATABASE_URL")
+        .map_err(|_| "set TABULA_DATABASE_URL to a Postgres the example may write to")?;
     let pool = sqlx::PgPool::connect(&url).await?;
     // The engine's own schema and history table; a host runs this from its migration step.
-    dsr_store_pg::migrate(&pool).await?;
+    tabula_store_pg::migrate(&pool).await?;
 
     let store: Arc<dyn JobStore> = Arc::new(PgJobStore::new(pool, PgStoreConfig::default()));
-    let root = std::env::temp_dir().join(format!("dsr-minimal-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("tabula-minimal-{}", uuid::Uuid::new_v4()));
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root)?);
     let registry = SectionRegistry::new(vec![Arc::new(Notes {
         rows: vec![

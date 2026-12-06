@@ -1,0 +1,19 @@
+# Normalize everything Git considers text to LF on checkout.
+* text=auto eol=lf
+
+*.rs text eol=lf diff=rust
+*.toml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sql text eol=lf
+*.md text eol=lf diff=markdown
+*.sh text eol=lf
+LICENSE text eol=lf
+
+# Machine-written: collapsed in GitHub diffs, still diffable locally.
+CHANGELOG.md linguist-generated=true
+.release-please-manifest.json linguist-generated=true
+Cargo.lock linguist-generated=true
+version.txt linguist-generated=true
+crates/store-pg/.sqlx/** linguist-generated=true

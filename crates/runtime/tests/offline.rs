@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use dsr_blob::FsBlobStore;
-use dsr_core::{
+use tabula_blob::FsBlobStore;
+use tabula_core::{
     BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, ErasePolicy, ExportPolicy, FailureKind,
     Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStore, LeaseId, NewJob, Partition,
     ReapReport, RowSink, Section, SectionEraser, SectionError, SectionInfo, SectionRegistry,
     Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
-use dsr_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
+use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -507,7 +507,7 @@ impl Drop for Scratch {
 }
 
 fn scratch() -> Scratch {
-    Scratch(std::env::temp_dir().join(format!("dsr-offline-{}", uuid::Uuid::new_v4())))
+    Scratch(std::env::temp_dir().join(format!("tabula-offline-{}", uuid::Uuid::new_v4())))
 }
 
 fn start(
@@ -839,7 +839,7 @@ async fn assemble_does_not_put_store_detail_in_the_job_error() {
     };
     let id = task.id;
     let h = start(
-        FakeStore::failing_parts(vec![task], "column blob_key of dsr.parts is missing"),
+        FakeStore::failing_parts(vec![task], "column blob_key of tabula.parts is missing"),
         TestSection::new(Behaviour::Rows(1)),
         1,
         Duration::from_secs(1),
@@ -923,7 +923,7 @@ async fn a_claim_that_answers_after_its_lease_does_not_run() {
 }
 
 async fn put(blobs: &FsBlobStore, key: &str) {
-    let body: dsr_core::ByteStream = Box::pin(futures::stream::iter([Ok(
+    let body: tabula_core::ByteStream = Box::pin(futures::stream::iter([Ok(
         bytes::Bytes::from_static(b"{}\n"),
     )]));
     blobs

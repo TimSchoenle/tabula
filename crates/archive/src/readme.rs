@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use dsr_core::{ExportPolicy, JobId};
+use tabula_core::{ExportPolicy, JobId};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 

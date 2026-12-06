@@ -1,5 +1,5 @@
-//! Postgres job store for the data-subject-request engine, in its own `dsr` schema.
-//! See `crates/README.md` for how a host integrates the engine.
+//! Postgres job store for the data-subject-request engine, in its own `tabula` schema.
+//! See `README.md` for how a host integrates the engine.
 //!
 //! Lock order: an operation that settles a task locks the job row first, then the task row, and
 //! may wait for both. The claim is the one exception: it locks a queued task with `SKIP LOCKED`
@@ -25,14 +25,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_core::{
+use sqlx::postgres::{PgListener, PgPool};
+use sqlx::{Postgres, Transaction};
+use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord, Partition,
     ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId,
     WorkerProfile, next_phase,
 };
-use sqlx::postgres::{PgListener, PgPool};
-use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -40,7 +40,7 @@ use uuid::Uuid;
 pub use artifacts::{ArtifactSummary, DownloadGrant, MintOutcome, ResumeReport};
 
 /// Channel notified whenever tasks are enqueued.
-pub const NOTIFY_CHANNEL: &str = "dsr_tasks";
+pub const NOTIFY_CHANNEL: &str = "tabula_tasks";
 
 /// Expired leases repaired per reap batch.
 const REAP_BATCH: i64 = 64;
@@ -142,7 +142,7 @@ impl PgJobStore {
         now: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query!(
-            "UPDATE dsr.jobs SET status = 'cancelled', updated_at = $2
+            "UPDATE tabula.jobs SET status = 'cancelled', updated_at = $2
              WHERE kind = 'export' AND subject_ref = $1 AND status = 'failed'",
             subject.as_str(),
             now,
@@ -156,19 +156,19 @@ impl PgJobStore {
 
 /// Runs this crate's migrations.
 ///
-/// The history lives in `dsr._sqlx_migrations`, not the host's `public._sqlx_migrations`, so the
+/// The history lives in `tabula._sqlx_migrations`, not the host's `public._sqlx_migrations`, so the
 /// two migrators never see each other's versions. A tool that embeds the same migrations with
 /// `sqlx::migrate!` must use the same schema and table name.
 ///
-/// Run it before any host migration that refers to schema `dsr` (a `GRANT`, say): this creates
+/// Run it before any host migration that refers to schema `tabula` (a `GRANT`, say): this creates
 /// the schema.
 ///
 /// # Errors
 /// Returns the migration error from sqlx.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     let mut migrator = sqlx::migrate!("./migrations");
-    migrator.create_schema("dsr");
-    migrator.dangerous_set_table_name("dsr._sqlx_migrations");
+    migrator.create_schema("tabula");
+    migrator.dangerous_set_table_name("tabula._sqlx_migrations");
     migrator.run(pool).await
 }
 
@@ -353,7 +353,7 @@ async fn lock_task(
     task: Uuid,
     wait: Wait,
 ) -> Result<Option<Locked>, StoreError> {
-    let job_id = sqlx::query_scalar!("SELECT job_id FROM dsr.tasks WHERE id = $1", task)
+    let job_id = sqlx::query_scalar!("SELECT job_id FROM tabula.tasks WHERE id = $1", task)
         .fetch_optional(&mut **tx)
         .await
         .map_err(backend)?;
@@ -364,7 +364,7 @@ async fn lock_task(
         sqlx::query!(
             "SELECT kind, status, singleton_class, max_attempts, priority, deadline,
                     delivery_withdrawn
-             FROM dsr.jobs WHERE id = $1 FOR UPDATE SKIP LOCKED",
+             FROM tabula.jobs WHERE id = $1 FOR UPDATE SKIP LOCKED",
             job_id,
         )
         .fetch_optional(&mut **tx)
@@ -385,7 +385,7 @@ async fn lock_task(
         sqlx::query!(
             "SELECT kind, status, singleton_class, max_attempts, priority, deadline,
                     delivery_withdrawn
-             FROM dsr.jobs WHERE id = $1 FOR UPDATE",
+             FROM tabula.jobs WHERE id = $1 FOR UPDATE",
             job_id,
         )
         .fetch_optional(&mut **tx)
@@ -459,7 +459,7 @@ async fn lock_task_row(
     let row = if wait == Wait::Skip {
         sqlx::query!(
             "SELECT phase, status, lease_id, lease_expires_at, attempts, max_attempts
-             FROM dsr.tasks WHERE id = $1 FOR UPDATE SKIP LOCKED",
+             FROM tabula.tasks WHERE id = $1 FOR UPDATE SKIP LOCKED",
             task,
         )
         .fetch_optional(&mut **tx)
@@ -478,7 +478,7 @@ async fn lock_task_row(
     } else {
         sqlx::query!(
             "SELECT phase, status, lease_id, lease_expires_at, attempts, max_attempts
-             FROM dsr.tasks WHERE id = $1 FOR UPDATE",
+             FROM tabula.tasks WHERE id = $1 FOR UPDATE",
             task,
         )
         .fetch_optional(&mut **tx)
@@ -541,7 +541,7 @@ async fn insert_task(
         .map_err(corrupt)?;
     let result = if task.phase.is_singleton() {
         sqlx::query!(
-            "INSERT INTO dsr.tasks
+            "INSERT INTO tabula.tasks
                  (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,
                   priority, deadline, available_at, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12)
@@ -565,7 +565,7 @@ async fn insert_task(
         .await
     } else {
         sqlx::query!(
-            "INSERT INTO dsr.tasks
+            "INSERT INTO tabula.tasks
                  (id, job_id, phase, class, section, partition, seq, cost, status, max_attempts,
                   priority, deadline, available_at, created_at, updated_at, level, held)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $12, $12,
@@ -604,7 +604,7 @@ async fn advance(
     now: OffsetDateTime,
 ) -> Result<bool, StoreError> {
     let outstanding = sqlx::query_scalar!(
-        r#"SELECT count(*) AS "n!" FROM dsr.tasks
+        r#"SELECT count(*) AS "n!" FROM tabula.tasks
            WHERE job_id = $1 AND status IN ('queued', 'leased') AND NOT held"#,
         locked.job.id,
     )
@@ -617,9 +617,9 @@ async fn advance(
     // The level below is done: release the lowest held one. Held tasks count as outstanding, so
     // the phase cannot end before every level has run.
     let released = sqlx::query!(
-        "UPDATE dsr.tasks SET held = false, available_at = $2, updated_at = $2
+        "UPDATE tabula.tasks SET held = false, available_at = $2, updated_at = $2
          WHERE job_id = $1 AND held AND status = 'queued' AND level = (
-             SELECT min(level) FROM dsr.tasks
+             SELECT min(level) FROM tabula.tasks
              WHERE job_id = $1 AND held AND status = 'queued'
          )",
         locked.job.id,
@@ -653,7 +653,7 @@ async fn advance(
                 let inserted = insert_task(tx, &locked.job, row, now).await?;
                 if inserted {
                     sqlx::query!(
-                        "UPDATE dsr.jobs SET tasks_total = tasks_total + 1 WHERE id = $1",
+                        "UPDATE tabula.jobs SET tasks_total = tasks_total + 1 WHERE id = $1",
                         locked.job.id,
                     )
                     .execute(&mut **tx)
@@ -675,7 +675,7 @@ async fn succeed(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query!(
-        "UPDATE dsr.jobs
+        "UPDATE tabula.jobs
          SET status = 'succeeded', finished_at = COALESCE(finished_at, $2), updated_at = $2,
              delivered_at = CASE WHEN $3 THEN $2 ELSE delivered_at END
          WHERE id = $1",
@@ -699,7 +699,7 @@ async fn fail_final(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query!(
-        "UPDATE dsr.tasks
+        "UPDATE tabula.tasks
          SET status = 'failed', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,
              last_error = $2, updated_at = $3
          WHERE id = $1",
@@ -711,7 +711,7 @@ async fn fail_final(
     .await
     .map_err(backend)?;
     sqlx::query!(
-        "UPDATE dsr.jobs
+        "UPDATE tabula.jobs
          SET in_flight = in_flight - 1,
              error = CASE WHEN status IN ('queued', 'running') THEN $2 ELSE error END,
              finished_at = CASE WHEN status IN ('queued', 'running') THEN $3 ELSE finished_at END,
@@ -739,9 +739,9 @@ async fn cancel_queued(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query!(
-        "UPDATE dsr.tasks SET status = 'cancelled', updated_at = $2
+        "UPDATE tabula.tasks SET status = 'cancelled', updated_at = $2
          WHERE id IN (
-             SELECT id FROM dsr.tasks WHERE job_id = $1 AND status = 'queued'
+             SELECT id FROM tabula.tasks WHERE job_id = $1 AND status = 'queued'
              FOR UPDATE SKIP LOCKED
          )",
         job,
@@ -756,7 +756,7 @@ async fn cancel_queued(
 /// Returns a leased slot of the job.
 async fn release_slot(tx: &mut Transaction<'_, Postgres>, job: Uuid) -> Result<(), StoreError> {
     sqlx::query!(
-        "UPDATE dsr.jobs SET in_flight = in_flight - 1 WHERE id = $1",
+        "UPDATE tabula.jobs SET in_flight = in_flight - 1 WHERE id = $1",
         job
     )
     .execute(&mut **tx)
@@ -773,7 +773,7 @@ async fn cancel_leased(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query!(
-        "UPDATE dsr.tasks
+        "UPDATE tabula.tasks
          SET status = 'cancelled', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,
              updated_at = $2
          WHERE id = $1",
@@ -796,7 +796,7 @@ async fn requeue(
     now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     sqlx::query!(
-        "UPDATE dsr.tasks
+        "UPDATE tabula.tasks
          SET status = 'queued', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,
              last_error = COALESCE($2, last_error), available_at = $3, updated_at = $4
          WHERE id = $1",
@@ -863,7 +863,7 @@ async fn insert_job(
 ) -> Result<(), StoreError> {
     let max_attempts = i32::try_from(job.max_attempts.max(1)).unwrap_or(i32::MAX);
     sqlx::query!(
-        "INSERT INTO dsr.jobs
+        "INSERT INTO tabula.jobs
              (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
               tasks_total, singleton_class, max_attempts, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11)",
@@ -926,7 +926,7 @@ async fn lock_active(
     kind: JobKind,
     subject: &str,
 ) -> Result<(), StoreError> {
-    let lock_key = format!("dsr.active:{}:{subject}", kind.as_str());
+    let lock_key = format!("tabula.active:{}:{subject}", kind.as_str());
     sqlx::query_scalar!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS \"locked\"",
         lock_key,
@@ -947,7 +947,7 @@ pub struct TaskProgress {
     /// Its erase level.
     pub level: u32,
     /// Its status.
-    pub status: dsr_core::TaskStatus,
+    pub status: tabula_core::TaskStatus,
     /// Whether it waits for a lower erase level.
     pub held: bool,
     /// Attempts made so far.
@@ -974,7 +974,7 @@ pub async fn create_job_unless_active_in(
         .to_owned();
     lock_active(tx, job.kind, &subject).await?;
     let active = sqlx::query_scalar!(
-        "SELECT id FROM dsr.jobs
+        "SELECT id FROM tabula.jobs
          WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
          LIMIT 1",
         subject,
@@ -1000,7 +1000,7 @@ pub async fn active_job_in(
     subject: &SubjectRef,
 ) -> Result<Option<JobId>, StoreError> {
     let id = sqlx::query_scalar!(
-        "SELECT id FROM dsr.jobs
+        "SELECT id FROM tabula.jobs
          WHERE subject_ref = $1 AND kind = $2 AND status IN ('queued', 'running')
          ORDER BY created_at DESC, id DESC LIMIT 1",
         subject.as_str(),
@@ -1104,7 +1104,7 @@ impl PgJobStore {
     pub async fn retry_job(&self, job: JobId, now: OffsetDateTime) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let failed = sqlx::query!(
-            "SELECT kind, singleton_class, blob_sweep_begun, blob_sweep_until FROM dsr.jobs
+            "SELECT kind, singleton_class, blob_sweep_begun, blob_sweep_until FROM tabula.jobs
              WHERE id = $1 AND status = 'failed' FOR UPDATE",
             job.as_uuid(),
         )
@@ -1128,7 +1128,7 @@ impl PgJobStore {
         // A held task stays held; the lowest level still owing work is released below, as a
         // completion would.
         sqlx::query!(
-            "UPDATE dsr.tasks
+            "UPDATE tabula.tasks
              SET status = 'queued', attempts = 0, available_at = $2, updated_at = $2
              WHERE job_id = $1 AND status IN ('failed', 'cancelled')",
             job.as_uuid(),
@@ -1138,9 +1138,9 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "UPDATE dsr.tasks SET held = true
+            "UPDATE tabula.tasks SET held = true
              WHERE job_id = $1 AND status = 'queued' AND phase = 'erase' AND level > (
-                 SELECT min(level) FROM dsr.tasks
+                 SELECT min(level) FROM tabula.tasks
                  WHERE job_id = $1 AND status = 'queued' AND phase = 'erase'
              )",
             job.as_uuid(),
@@ -1149,9 +1149,9 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "UPDATE dsr.tasks SET held = false
+            "UPDATE tabula.tasks SET held = false
              WHERE job_id = $1 AND status = 'queued' AND phase = 'erase' AND level = (
-                 SELECT min(level) FROM dsr.tasks
+                 SELECT min(level) FROM tabula.tasks
                  WHERE job_id = $1 AND status = 'queued' AND phase = 'erase'
              )",
             job.as_uuid(),
@@ -1160,7 +1160,7 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "UPDATE dsr.jobs
+            "UPDATE tabula.jobs
              SET status = 'queued', error = NULL, finished_at = NULL, blob_sweeps = 0,
                  blob_sweep_retry_at = NULL, updated_at = $2
              WHERE id = $1",
@@ -1184,16 +1184,16 @@ impl PgJobStore {
         class: &str,
         now: OffsetDateTime,
     ) -> Result<(), StoreError> {
-        sqlx::query!("DELETE FROM dsr.parts WHERE job_id = $1", job.as_uuid())
+        sqlx::query!("DELETE FROM tabula.parts WHERE job_id = $1", job.as_uuid())
             .execute(&mut **tx)
             .await
             .map_err(backend)?;
-        sqlx::query!("DELETE FROM dsr.tasks WHERE job_id = $1", job.as_uuid())
+        sqlx::query!("DELETE FROM tabula.tasks WHERE job_id = $1", job.as_uuid())
             .execute(&mut **tx)
             .await
             .map_err(backend)?;
         let ctx = sqlx::query!(
-            "UPDATE dsr.jobs
+            "UPDATE tabula.jobs
              SET status = 'queued', error = NULL, finished_at = NULL, blob_sweeps = 0,
                  blob_sweep_retry_at = NULL, blob_sweep_begun = false, tasks_total = 1,
                  tasks_done = 0, in_flight = 0, updated_at = $2
@@ -1231,7 +1231,7 @@ impl PgJobStore {
     pub async fn task_progress(&self, job: JobId) -> Result<Vec<TaskProgress>, StoreError> {
         let rows = sqlx::query!(
             "SELECT phase, section, level, status, attempts, last_error, held
-             FROM dsr.tasks WHERE job_id = $1
+             FROM tabula.tasks WHERE job_id = $1
              ORDER BY created_at, level, section NULLS FIRST, seq",
             job.as_uuid(),
         )
@@ -1244,7 +1244,7 @@ impl PgJobStore {
                     phase: TaskPhase::parse(&r.phase).ok_or_else(|| corrupt(&r.phase))?,
                     section: r.section,
                     level: u32::try_from(r.level).map_err(corrupt)?,
-                    status: dsr_core::TaskStatus::parse(&r.status)
+                    status: tabula_core::TaskStatus::parse(&r.status)
                         .ok_or_else(|| corrupt(&r.status))?,
                     held: r.held,
                     attempts: u32::try_from(r.attempts).map_err(corrupt)?,
@@ -1265,7 +1265,7 @@ impl PgJobStore {
         limit: u32,
     ) -> Result<Vec<FailedJob>, StoreError> {
         let rows = sqlx::query!(
-            r#"SELECT id, error, finished_at AS "finished_at!" FROM dsr.jobs
+            r#"SELECT id, error, finished_at AS "finished_at!" FROM tabula.jobs
                WHERE kind = $1 AND status = 'failed' AND finished_at >= $2
                ORDER BY finished_at, id
                LIMIT $3"#,
@@ -1300,7 +1300,7 @@ impl PgJobStore {
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
-             FROM dsr.jobs
+             FROM tabula.jobs
              WHERE kind = $1 AND ($2::text IS NULL OR status = $2)
              ORDER BY created_at DESC, id DESC
              LIMIT $3",
@@ -1330,7 +1330,7 @@ impl PgJobStore {
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
-             FROM dsr.jobs
+             FROM tabula.jobs
              WHERE subject_ref = $1 AND kind = $2
              ORDER BY created_at DESC, id DESC
              LIMIT $3",
@@ -1355,7 +1355,7 @@ impl PgJobStore {
             SummaryRow,
             "SELECT id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
-             FROM dsr.jobs WHERE id = $1",
+             FROM tabula.jobs WHERE id = $1",
             job.as_uuid(),
         )
         .fetch_optional(&self.pool)
@@ -1379,7 +1379,7 @@ impl PgJobStore {
             "SELECT DISTINCT ON (external_ref)
                     id, kind, status, error, tasks_total, tasks_done, subject_ref, external_ref,
                     as_of, created_at, finished_at, delivered_at
-             FROM dsr.jobs WHERE external_ref = ANY($1) AND kind = $2
+             FROM tabula.jobs WHERE external_ref = ANY($1) AND kind = $2
              ORDER BY external_ref, created_at DESC, id DESC",
             external_refs,
             kind.as_str(),
@@ -1422,13 +1422,13 @@ impl JobStore for PgJobStore {
             r#"
 WITH pick AS (
     SELECT c.id, c.job_id, c.phase
-    FROM dsr.tasks c
+    FROM tabula.tasks c
     WHERE c.status = 'queued' AND NOT c.held
       AND c.available_at <= $3
       AND c.class = ANY($4)
       AND c.cost <= $5
       AND EXISTS (
-          SELECT 1 FROM dsr.jobs j
+          SELECT 1 FROM tabula.jobs j
           WHERE j.id = c.job_id AND j.in_flight < $6
             AND (j.status IN ('queued', 'running')
                  OR (j.status = 'succeeded' AND c.phase = 'deliver' AND NOT j.delivery_withdrawn))
@@ -1438,7 +1438,7 @@ WITH pick AS (
     FOR UPDATE OF c SKIP LOCKED
 ),
 bump AS (
-    UPDATE dsr.jobs j
+    UPDATE tabula.jobs j
     SET in_flight = j.in_flight + 1,
         status = CASE WHEN j.status = 'queued' THEN 'running' ELSE j.status END,
         updated_at = $3
@@ -1448,7 +1448,7 @@ bump AS (
            OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
     RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options
 )
-UPDATE dsr.tasks t
+UPDATE tabula.tasks t
 SET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,
     attempts = t.attempts + 1, updated_at = $3
 FROM pick, bump
@@ -1480,8 +1480,8 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         now: OffsetDateTime,
     ) -> Result<Heartbeat, StoreError> {
         let result = sqlx::query!(
-            "UPDATE dsr.tasks t SET lease_expires_at = $3, updated_at = $4
-             FROM dsr.jobs j
+            "UPDATE tabula.tasks t SET lease_expires_at = $3, updated_at = $4
+             FROM tabula.jobs j
              WHERE t.id = $1 AND t.lease_id = $2 AND t.status = 'leased'
                AND j.id = t.job_id
                AND (j.status IN ('queued', 'running')
@@ -1506,7 +1506,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             }
             Some(locked) if locked.owned_by(lease_id) => {
                 sqlx::query!(
-                    "UPDATE dsr.tasks SET lease_expires_at = $2, updated_at = $3 WHERE id = $1",
+                    "UPDATE tabula.tasks SET lease_expires_at = $2, updated_at = $3 WHERE id = $1",
                     task.as_uuid(),
                     expires(now, lease)?,
                     now,
@@ -1581,7 +1581,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         artifacts::insert_artifacts(&mut tx, locked.job.id, &done.artifacts, now).await?;
         if let Some(part) = &done.part {
             sqlx::query!(
-                "INSERT INTO dsr.parts (task_id, job_id, blob_key, sha256, rows, bytes)
+                "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes)
                  VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (task_id) DO UPDATE
                  SET blob_key = EXCLUDED.blob_key, sha256 = EXCLUDED.sha256,
@@ -1598,7 +1598,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             .map_err(backend)?;
         }
         sqlx::query!(
-            "UPDATE dsr.tasks
+            "UPDATE tabula.tasks
              SET status = 'done', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,
                  updated_at = $2
              WHERE id = $1",
@@ -1617,7 +1617,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             }
         }
         sqlx::query!(
-            "UPDATE dsr.jobs
+            "UPDATE tabula.jobs
              SET tasks_done = tasks_done + 1, tasks_total = tasks_total + $2,
                  in_flight = in_flight - 1, updated_at = $3
              WHERE id = $1",
@@ -1690,7 +1690,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         if locked.runnable() {
             requeue(&mut tx, task.as_uuid(), &locked, None, now, now).await?;
             sqlx::query!(
-                "UPDATE dsr.tasks SET attempts = GREATEST(attempts - 1, 0) WHERE id = $1",
+                "UPDATE tabula.tasks SET attempts = GREATEST(attempts - 1, 0) WHERE id = $1",
                 task.as_uuid(),
             )
             .execute(&mut *tx)
@@ -1709,9 +1709,9 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         // row is share-locked too: `retry_job` locks it before requeueing, so a retry either
         // waits for this cancel and requeues the task, or holds the job and the task is skipped.
         let stranded = sqlx::query!(
-            "UPDATE dsr.tasks SET status = 'cancelled', updated_at = $1
+            "UPDATE tabula.tasks SET status = 'cancelled', updated_at = $1
              WHERE id IN (
-                 SELECT t.id FROM dsr.tasks t JOIN dsr.jobs j ON j.id = t.job_id
+                 SELECT t.id FROM tabula.tasks t JOIN tabula.jobs j ON j.id = t.job_id
                  WHERE t.status = 'queued' AND j.status NOT IN ('queued', 'running')
                    AND NOT (j.status = 'succeeded' AND t.phase = 'deliver' AND NOT j.delivery_withdrawn)
                  FOR UPDATE OF t SKIP LOCKED
@@ -1731,7 +1731,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             // Unlocked read; each candidate is re-checked under `SKIP LOCKED` locks, so the reap
             // never waits behind a claim or a settle.
             let batch = sqlx::query!(
-                "SELECT id, lease_expires_at AS \"expires!\" FROM dsr.tasks
+                "SELECT id, lease_expires_at AS \"expires!\" FROM tabula.tasks
                  WHERE status = 'leased' AND lease_expires_at < $1
                    AND ($2::timestamptz IS NULL OR lease_expires_at >= $2)
                  ORDER BY lease_expires_at, id
@@ -1761,7 +1761,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     async fn cancel_job(&self, job: JobId, now: OffsetDateTime) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let row = sqlx::query!(
-            "SELECT kind, status FROM dsr.jobs WHERE id = $1 FOR UPDATE",
+            "SELECT kind, status FROM tabula.jobs WHERE id = $1 FOR UPDATE",
             job.as_uuid(),
         )
         .fetch_optional(&mut *tx)
@@ -1779,7 +1779,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         let status = JobStatus::parse(&row.status).ok_or_else(|| corrupt(&row.status))?;
         if !status.is_terminal() {
             sqlx::query!(
-                "UPDATE dsr.jobs SET status = 'cancelled', finished_at = $2, updated_at = $2
+                "UPDATE tabula.jobs SET status = 'cancelled', finished_at = $2, updated_at = $2
                  WHERE id = $1",
                 job.as_uuid(),
                 now,
@@ -1794,7 +1794,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
 
     async fn job(&self, job: JobId) -> Result<Option<JobRecord>, StoreError> {
         let row = sqlx::query!(
-            "SELECT id, kind, status, error, tasks_total, tasks_done FROM dsr.jobs WHERE id = $1",
+            "SELECT id, kind, status, error, tasks_total, tasks_done FROM tabula.jobs WHERE id = $1",
             job.as_uuid(),
         )
         .fetch_optional(&self.pool)
@@ -1816,7 +1816,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError> {
         let rows = sqlx::query!(
             "SELECT t.section, t.seq, p.blob_key, p.sha256, p.rows, p.bytes
-             FROM dsr.parts p JOIN dsr.tasks t ON t.id = p.task_id
+             FROM tabula.parts p JOIN tabula.tasks t ON t.id = p.task_id
              WHERE p.job_id = $1
              ORDER BY t.section, t.seq",
             job.as_uuid(),
@@ -1849,7 +1849,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         limit: u32,
     ) -> Result<Vec<BlobSweep>, StoreError> {
         let rows = sqlx::query!(
-            "SELECT id, blob_sweeps FROM dsr.jobs
+            "SELECT id, blob_sweeps FROM tabula.jobs
              WHERE finished_at IS NOT NULL AND blob_sweeps < $1
                AND finished_at <= $2::timestamptz - make_interval(secs => $3::float8 * (blob_sweeps + 1))
                AND (blob_sweep_retry_at IS NULL OR blob_sweep_retry_at <= $2::timestamptz)
@@ -1884,7 +1884,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         // worker holds is not reserved twice: its record would end the hold while this delete
         // still ran.
         let begun = sqlx::query!(
-            "UPDATE dsr.jobs SET blob_sweep_begun = true, blob_sweep_until = $4, updated_at = $3
+            "UPDATE tabula.jobs SET blob_sweep_begun = true, blob_sweep_until = $4, updated_at = $3
              WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL
                AND (blob_sweep_until IS NULL OR blob_sweep_until <= $3)",
             sweep.job.as_uuid(),
@@ -1906,7 +1906,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<(), StoreError> {
         // Compared, not incremented blindly: two workers that ran the same sweep record it once.
         sqlx::query!(
-            "UPDATE dsr.jobs
+            "UPDATE tabula.jobs
              SET blob_sweeps = blob_sweeps + 1, blob_sweep_retry_at = NULL,
                  blob_sweep_until = NULL, updated_at = $3
              WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL",
@@ -1928,7 +1928,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<(), StoreError> {
         let retry_at = expires(now, delay)?;
         sqlx::query!(
-            "UPDATE dsr.jobs SET blob_sweep_retry_at = $3, blob_sweep_until = NULL
+            "UPDATE tabula.jobs SET blob_sweep_retry_at = $3, blob_sweep_until = NULL
              WHERE id = $1 AND blob_sweeps = $2",
             sweep.job.as_uuid(),
             i32::try_from(sweep.done).unwrap_or(i32::MAX),
@@ -1950,7 +1950,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         // cancel below then ends.
         self.withdraw_failed_exports(subject, now).await?;
         let jobs = sqlx::query!(
-            "SELECT id, status FROM dsr.jobs
+            "SELECT id, status FROM tabula.jobs
              WHERE kind = 'export' AND subject_ref = $1 ORDER BY id",
             subject.as_str(),
         )
@@ -1984,14 +1984,14 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<u64, StoreError> {
         let tx = self.own_tx(tx)?;
         sqlx::query!(
-            "DELETE FROM dsr.download_tickets WHERE subject_ref = $1",
+            "DELETE FROM tabula.download_tickets WHERE subject_ref = $1",
             subject.as_str(),
         )
         .execute(&mut *tx.tx)
         .await
         .map_err(backend)?;
         let changed = sqlx::query!(
-            "UPDATE dsr.jobs SET subject_ref = NULL WHERE subject_ref = $1",
+            "UPDATE tabula.jobs SET subject_ref = NULL WHERE subject_ref = $1",
             subject.as_str(),
         )
         .execute(&mut *tx.tx)
@@ -2025,7 +2025,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
             )));
         }
         sqlx::query!(
-            "UPDATE dsr.tasks
+            "UPDATE tabula.tasks
              SET status = 'done', lease_owner = NULL, lease_id = NULL, lease_expires_at = NULL,
                  updated_at = $2
              WHERE id = $1",
@@ -2036,7 +2036,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         .await
         .map_err(backend)?;
         sqlx::query!(
-            "UPDATE dsr.jobs
+            "UPDATE tabula.jobs
              SET tasks_done = tasks_done + 1, in_flight = in_flight - 1, updated_at = $2
              WHERE id = $1",
             locked.job.id,

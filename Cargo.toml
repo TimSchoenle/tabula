@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+# One version for every crate: they are released together, under one tag. release-please moves it.
+version = "0.1.0"
+edition = "2024"
+authors = ["Tim Schönle"]
+# Read by the README pipeline for the one-line description; each crate has its own.
+description = "A host-agnostic engine for GDPR data-subject requests: exports, erasures and restrictions."
+license = "MIT"
+repository = "https://github.com/TimSchoenle/tabula"
+# The floor the dependencies impose; moved by decision, never by Renovate. The `msrv` job builds
+# on it.
+rust-version = "1.100"
+
+[workspace.lints.cargo]
+# `description` above is for the README payload, not for any crate to inherit.
+unused_workspace_package_fields = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+# `#[expect(…, reason = "…")]`, never a bare `#[allow(…)]`: an `expect` warns once its claim
+# stops holding.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Duplicate transitive versions are budgeted in `deny.toml`, with a reason per skip.
+multiple_crate_versions = "allow"
+must_use_candidate = "allow"
+# The doc-comment gate (TimSchoenle/actions docs/doc-comments/RUST.md). `pedantic` carries some
+# of these; naming them keeps them if the group changes.
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+doc_markdown = "warn"
+too_long_first_doc_paragraph = "warn"
+doc_link_with_quotes = "warn"
+doc_broken_link = "warn"
+doc_include_without_cfg = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+unescaped_backticks = "warn"
+
+[workspace.dependencies]
+aes-gcm = "0.11"
+async-trait = "0.1"
+base64 = "0.23"
+bytes = "1"
+flate2 = "1"
+futures = "0.3"
+metrics = "0.25"
+rand = "0.10"
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+# No TLS feature: a library must not choose the host's TLS stack. A host that connects to
+# Postgres over TLS enables `tls-rustls` or `tls-native-tls` on its own `sqlx` dependency, and
+# Cargo unifies the features.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "time", "json", "macros", "migrate"] }
+testcontainers = "=0.27.3"
+testcontainers-modules = "=0.15.0"
+thiserror = "2"
+time = { version = "0.3", features = ["serde", "macros", "formatting", "parsing"] }
+# No features here: each crate names the ones it uses, so a host does not inherit `full`.
+tokio = { version = "1.43", default-features = false }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "v7", "serde", "std"] }

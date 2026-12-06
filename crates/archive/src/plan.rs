@@ -1,7 +1,7 @@
 //! Decides which volume each part goes into, before anything is written: every volume's manifest
 //! lists all of them.
 
-use dsr_core::{JobPart, SectionName};
+use tabula_core::{JobPart, SectionName};
 
 use crate::assemble::ArchiveError;
 use crate::zip::{END_OVERHEAD, entry_bound};

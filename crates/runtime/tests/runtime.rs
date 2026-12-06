@@ -11,16 +11,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dsr_blob::FsBlobStore;
-use dsr_core::{
+use futures::StreamExt as _;
+use sha2::{Digest as _, Sha256};
+use tabula_blob::FsBlobStore;
+use tabula_core::{
     BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
     JobStore, NewArtifact, NewJob, Partition, RowSink, Section, SectionError, SectionInfo,
     SectionRegistry, SubjectRef, TaskClass, WorkerProfile,
 };
-use dsr_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
-use dsr_store_pg::{PgJobStore, PgStoreConfig};
-use futures::StreamExt as _;
-use sha2::{Digest as _, Sha256};
+use tabula_runtime::{Finisher, RuntimeConfig, SystemClock, Worker};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -231,7 +231,7 @@ async fn two_differently_sized_workers_complete_an_export() {
             ..PgStoreConfig::default()
         },
     ));
-    let root = std::env::temp_dir().join(format!("dsr-runtime-test-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("tabula-runtime-test-{}", uuid::Uuid::new_v4()));
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root).expect("blob root"));
     let registry = SectionRegistry::new(
         sections()

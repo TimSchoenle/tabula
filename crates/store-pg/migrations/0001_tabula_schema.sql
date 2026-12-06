@@ -1,6 +1,6 @@
-CREATE SCHEMA IF NOT EXISTS dsr;
+CREATE SCHEMA IF NOT EXISTS tabula;
 
-CREATE TABLE dsr.jobs (
+CREATE TABLE tabula.jobs (
     id              UUID PRIMARY KEY,
     kind            TEXT NOT NULL CHECK (kind IN ('export', 'erase')),
     subject_ref     TEXT,
@@ -24,9 +24,9 @@ CREATE TABLE dsr.jobs (
     CHECK (tasks_done <= tasks_total)
 );
 
-CREATE TABLE dsr.tasks (
+CREATE TABLE tabula.tasks (
     id                UUID PRIMARY KEY,
-    job_id            UUID NOT NULL REFERENCES dsr.jobs (id) ON DELETE CASCADE,
+    job_id            UUID NOT NULL REFERENCES tabula.jobs (id) ON DELETE CASCADE,
     phase             TEXT NOT NULL CHECK (phase IN ('plan', 'extract', 'assemble', 'erase', 'verify', 'deliver')),
     class             TEXT NOT NULL,
     section           TEXT,
@@ -50,22 +50,22 @@ CREATE TABLE dsr.tasks (
 
 -- A second singleton or a second fan-out part for the same slot is a conflict, not a duplicate
 -- task: the store's inserts name these indexes as their ON CONFLICT target.
-CREATE UNIQUE INDEX tasks_singleton_idx ON dsr.tasks (job_id, phase)
+CREATE UNIQUE INDEX tasks_singleton_idx ON tabula.tasks (job_id, phase)
     WHERE phase IN ('plan', 'assemble', 'verify', 'deliver');
-CREATE UNIQUE INDEX tasks_fanout_idx ON dsr.tasks (job_id, phase, section, seq)
+CREATE UNIQUE INDEX tasks_fanout_idx ON tabula.tasks (job_id, phase, section, seq)
     WHERE phase IN ('extract', 'erase');
-CREATE INDEX tasks_queue_idx ON dsr.tasks (class, priority, deadline NULLS LAST, id)
+CREATE INDEX tasks_queue_idx ON tabula.tasks (class, priority, deadline NULLS LAST, id)
     WHERE status = 'queued';
-CREATE INDEX tasks_lease_idx ON dsr.tasks (lease_expires_at) WHERE status = 'leased';
-CREATE INDEX tasks_job_idx ON dsr.tasks (job_id, phase);
+CREATE INDEX tasks_lease_idx ON tabula.tasks (lease_expires_at) WHERE status = 'leased';
+CREATE INDEX tasks_job_idx ON tabula.tasks (job_id, phase);
 
-CREATE TABLE dsr.parts (
-    task_id   UUID PRIMARY KEY REFERENCES dsr.tasks (id) ON DELETE CASCADE,
-    job_id    UUID NOT NULL REFERENCES dsr.jobs (id) ON DELETE CASCADE,
+CREATE TABLE tabula.parts (
+    task_id   UUID PRIMARY KEY REFERENCES tabula.tasks (id) ON DELETE CASCADE,
+    job_id    UUID NOT NULL REFERENCES tabula.jobs (id) ON DELETE CASCADE,
     blob_key  TEXT NOT NULL,
     sha256    TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     rows      BIGINT NOT NULL CHECK (rows >= 0),
     bytes     BIGINT NOT NULL CHECK (bytes >= 0)
 );
 
-CREATE INDEX parts_job_idx ON dsr.parts (job_id);
+CREATE INDEX parts_job_idx ON tabula.parts (job_id);

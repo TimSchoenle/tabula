@@ -12,10 +12,10 @@ use aead_stream::{NewStream as _, StreamBE32, StreamPrimitive as _};
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::Payload;
 use bytes::{Bytes, BytesMut};
-use dsr_core::{ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, KeyProvider, WrappedKey};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rand::RngExt as _;
 use secrecy::SecretSlice;
+use tabula_core::{ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, KeyProvider, WrappedKey};
 
 use crate::keys::{WrongKeyLength, cipher_for};
 use crate::metrics::DOWNLOADS;
@@ -314,7 +314,7 @@ pub async fn open_volume_range(
     });
     // Trims the partial chunks at either edge.
     let skip = start - first * chunk;
-    let mut plain = dsr_core::slice_stream(Box::pin(plain), skip, skip + (end - start));
+    let mut plain = tabula_core::slice_stream(Box::pin(plain), skip, skip + (end - start));
     let head = match plain.next().await {
         Some(Ok(head)) => head,
         Some(Err(err)) if err.kind() != io::ErrorKind::InvalidData => {
@@ -582,16 +582,16 @@ mod tests {
     async fn stored(
         len: usize,
     ) -> (
-        dsr_blob::FsBlobStore,
+        tabula_blob::FsBlobStore,
         ScratchDir,
         SealedVolume,
         Vec<u8>,
         crate::AesKeyRing,
     ) {
         let dir = ScratchDir(
-            std::env::temp_dir().join(format!("dsr-seal-range-{}", uuid::Uuid::new_v4())),
+            std::env::temp_dir().join(format!("tabula-seal-range-{}", uuid::Uuid::new_v4())),
         );
-        let blobs = dsr_blob::FsBlobStore::new(&dir.0).expect("store");
+        let blobs = tabula_blob::FsBlobStore::new(&dir.0).expect("store");
         let keys = crate::keys::tests::ring("a", &[("a", 1)]);
         let id = ArtifactId::new();
         let data_key = generate_data_key();
@@ -619,7 +619,7 @@ mod tests {
     }
 
     async fn read_range(
-        blobs: &dsr_blob::FsBlobStore,
+        blobs: &tabula_blob::FsBlobStore,
         keys: &crate::AesKeyRing,
         sealed: &SealedVolume,
         start: u64,

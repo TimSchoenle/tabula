@@ -1,0 +1,21 @@
+# Build output for the workspace and every example under it.
+target/
+
+# Backup files emitted by `rustfmt`.
+**/*.rs.bk
+
+# A local `cargo sqlx prepare` scratch database, and anything holding a secret.
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and OS metadata.
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

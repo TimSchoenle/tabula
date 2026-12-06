@@ -1,7 +1,7 @@
 //! `manifest.json`: what an export holds, and the digests to check it against.
 
-use dsr_core::{ExportPolicy, JobId, SectionInfo, SectionRegistry};
 use serde::Serialize;
+use tabula_core::{ExportPolicy, JobId, SectionInfo, SectionRegistry};
 use time::OffsetDateTime;
 
 /// Version of the manifest's shape. Raised on any change a reader could trip over.

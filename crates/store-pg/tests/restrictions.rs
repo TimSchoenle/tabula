@@ -3,8 +3,8 @@
 
 mod support;
 
-use dsr_core::{NewRestriction, Purpose, RestrictionBasis, RestrictionStore, SubjectRef};
-use dsr_store_pg::{PgJobStore, PgStoreConfig};
+use tabula_core::{NewRestriction, Purpose, RestrictionBasis, RestrictionStore, SubjectRef};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
 fn t0() -> OffsetDateTime {
@@ -24,7 +24,7 @@ async fn store() -> PgJobStore {
     PgJobStore::new(support::fresh_pool().await, PgStoreConfig::default())
 }
 
-async fn restrict(store: &PgJobStore, restriction: &NewRestriction) -> dsr_core::RestrictionId {
+async fn restrict(store: &PgJobStore, restriction: &NewRestriction) -> tabula_core::RestrictionId {
     let mut tx = store.begin().await.expect("begin");
     let id = store
         .restrict(&mut *tx, restriction, t0())

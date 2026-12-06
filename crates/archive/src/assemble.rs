@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dsr_core::{
+use futures::{StreamExt as _, stream};
+use sha2::{Digest as _, Sha256};
+use tabula_core::{
     ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, Clock, JobId, JobPart, KeyProvider,
     LeaseId, NewArtifact, SectionError, SectionRegistry, artifact_prefix,
 };
-use futures::{StreamExt as _, stream};
-use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
@@ -139,7 +139,7 @@ impl From<ArchiveError> for SectionError {
             | ArchiveError::DownloadLimit(_)
             | ArchiveError::Manifest => Self::permanent(err.to_string()),
             ArchiveError::Blob(_) | ArchiveError::Write(_) => {
-                tracing::warn!(error = %err, "dsr archive I/O failed");
+                tracing::warn!(error = %err, "tabula archive I/O failed");
                 Self::transient("the archive could not be written")
             }
             _ => Self::transient(err.to_string()),
@@ -284,7 +284,7 @@ struct Written {
     id: ArtifactId,
     volume: u32,
     blob_key: String,
-    wrapped_key: dsr_core::WrappedKey,
+    wrapped_key: tabula_core::WrappedKey,
     sha256: String,
     bytes: u64,
 }
@@ -520,8 +520,8 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use dsr_blob::FsBlobStore;
-    use dsr_core::{
+    use tabula_blob::FsBlobStore;
+    use tabula_core::{
         BlobMeta, ErasePolicy, ExportPolicy, PartRecord, Partition, RowSink, Section,
         SectionErrorKind, SectionInfo, SubjectRef,
     };
@@ -603,7 +603,7 @@ pub(crate) mod tests {
 
     impl Scratch {
         fn new() -> Self {
-            let name = format!("dsr-archive-test-{}", uuid::Uuid::new_v4());
+            let name = format!("tabula-archive-test-{}", uuid::Uuid::new_v4());
             let dir = std::env::temp_dir().join(name);
             let blobs = FsBlobStore::new(&dir).expect("blob store");
             Self { dir, blobs }
@@ -1041,7 +1041,7 @@ pub(crate) mod tests {
             &self,
             prefix: &BlobKey,
             cutoff: OffsetDateTime,
-        ) -> Result<dsr_core::KeyStream, BlobError> {
+        ) -> Result<tabula_core::KeyStream, BlobError> {
             self.0.list_before(prefix, cutoff).await
         }
         async fn delete_prefix(&self, prefix: &BlobKey) -> Result<u64, BlobError> {

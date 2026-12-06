@@ -1,7 +1,7 @@
 //! Core types, state machine and traits of the data-subject-request engine.
 //!
 //! Holds no I/O and no knowledge of any host application; stores and hosts implement the traits
-//! defined here. The integration guide is `crates/README.md`.
+//! defined here. The integration guide is `README.md`.
 
 pub mod artifact;
 pub mod blob;

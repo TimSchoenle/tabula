@@ -1,6 +1,6 @@
 //! Blob stores for the engine: the filesystem store here, and with the `s3` feature an
 //! S3-compatible one in `s3`.
-//! See `crates/README.md` for how a host integrates the engine.
+//! See `README.md` for how a host integrates the engine.
 //!
 //! The filesystem store writes atomically and never reaches through a symlink or outside its root.
 //! The root must be owned by the engine alone. Paths are checked for symlinks before each
@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use futures::{StreamExt, stream};
+use tabula_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncSeekExt as _, AsyncWriteExt};
 use uuid::Uuid;
@@ -353,7 +353,7 @@ impl BlobStore for FsBlobStore {
         // reader pauses, and a reader that pauses to delete what it was given needs that pool
         // for the delete, which a small pool would leave it without.
         std::thread::Builder::new()
-            .name("dsr-blob-list".to_owned())
+            .name("tabula-blob-list".to_owned())
             .spawn(move || {
                 let mut emit = |item| tx.blocking_send(item).is_ok();
                 list_tree(&root, &base, cutoff, &mut emit);
@@ -594,7 +594,7 @@ mod tests {
 
     impl Scratch {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("dsr-blob-test-{}", Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("tabula-blob-test-{}", Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("scratch dir");
             Self(dir)
         }

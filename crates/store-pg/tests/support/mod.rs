@@ -1,6 +1,6 @@
 //! Test harness: one reused Postgres container, one fresh migrated database per test.
 //!
-//! Also compiled into `dsr-runtime`'s integration tests by path, so keep it free of anything
+//! Also compiled into `tabula-runtime`'s integration tests by path, so keep it free of anything
 //! specific to this crate's tests.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,8 +19,8 @@ const TAG: &str = "pg18";
 /// after about a thousand, and then no connection succeeds, not even the sweep's.
 const SHM_BYTES: u64 = 512 * 1024 * 1024;
 // Not the host harness's container: the two suites must not sweep each other's databases.
-const CONTAINER: &str = "dsr-test-postgres-pg18";
-const DB_PREFIX: &str = "dsr_test_";
+const CONTAINER: &str = "tabula-test-postgres-pg18";
+const DB_PREFIX: &str = "tabula_test_";
 // Reused containers keep every database ever created; older ones are left by exited binaries.
 const STALE_AFTER: Duration = Duration::from_secs(3600);
 
@@ -125,7 +125,7 @@ async fn sweep(base_url: &str) {
     admin.close().await.ok();
 }
 
-/// Creates a fresh database with the `dsr` schema migrated, and returns a pool on it.
+/// Creates a fresh database with the `tabula` schema migrated, and returns a pool on it.
 pub(crate) async fn fresh_pool() -> PgPool {
     let shared = shared().await;
     let name = format!("{DB_PREFIX}{}_{}", unix_secs(), Uuid::new_v4().simple());
@@ -142,8 +142,8 @@ pub(crate) async fn fresh_pool() -> PgPool {
         .connect(&format!("{}/{name}", shared.base_url))
         .await
         .expect("connect test database");
-    dsr_store_pg::migrate(&pool)
+    tabula_store_pg::migrate(&pool)
         .await
-        .expect("migrate dsr schema");
+        .expect("migrate tabula schema");
     pool
 }
