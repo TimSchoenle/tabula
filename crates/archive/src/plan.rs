@@ -1,7 +1,7 @@
 //! Decides which volume each part goes into, before anything is written: every volume's manifest
 //! lists all of them.
 
-use dsr_core::JobPart;
+use dsr_core::{JobPart, SectionName};
 
 use crate::assemble::ArchiveError;
 use crate::zip::{END_OVERHEAD, entry_bound};
@@ -17,14 +17,11 @@ pub(crate) struct PlannedPart<'a> {
 /// The archive path of a part. Built from a section name checked here and a number, never from
 /// data, so it cannot leave the directory it is extracted into.
 fn entry_path(part: &JobPart) -> Result<String, ArchiveError> {
-    let name = &part.section;
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if !valid {
-        return Err(ArchiveError::SectionName(name.clone()));
-    }
+    // The registry's own rule, so every section it accepts can be assembled. Its alphabet
+    // (`[a-z0-9_-]`) has no separator or dot, so the name cannot climb out of `sections/`.
+    let name = SectionName::new(part.section.as_str())
+        .map_err(|_| ArchiveError::SectionName(part.section.clone()))?;
+    let name = name.as_str();
     Ok(format!(
         "sections/{name}/part-{:05}.ndjson",
         u64::from(part.seq) + 1

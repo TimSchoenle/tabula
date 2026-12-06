@@ -1,6 +1,7 @@
 //! Assembles a job's parts into sealed volumes, streaming each from blob store to blob store.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
 use crate::keys::generate_data_key;
-use crate::manifest::{self, MANIFEST_NAME, Placed};
+use crate::manifest::{self, Described, MANIFEST_NAME, Placed};
 use crate::metrics::{ARTIFACT_BYTES, ASSEMBLE_DURATION};
 use crate::plan::{self, PlannedPart};
 use crate::readme::{self, README_NAME};
@@ -121,6 +122,9 @@ pub enum ArchiveError {
     /// The manifest could not be rendered.
     #[error("the manifest could not be rendered")]
     Manifest,
+    /// The download limit is zero or larger than the artifact store can record.
+    #[error("download limit {0} is outside 1..=2147483647")]
+    DownloadLimit(u32),
     /// The blob store stopped reading the volume; its own error says why.
     #[error("the blob writer stopped")]
     WriterStopped,
@@ -132,6 +136,7 @@ impl From<ArchiveError> for SectionError {
             ArchiveError::SectionName(_)
             | ArchiveError::TooManyVolumes
             | ArchiveError::MissingPart
+            | ArchiveError::DownloadLimit(_)
             | ArchiveError::Manifest => Self::permanent(err.to_string()),
             ArchiveError::Blob(_) | ArchiveError::Write(_) => {
                 tracing::warn!(error = %err, "dsr archive I/O failed");
@@ -171,7 +176,8 @@ pub struct Terms {
 /// Neither an archive nor a part is held in memory or written to local disk.
 ///
 /// # Errors
-/// [`ArchiveError`] when a part is missing or altered, or when storage fails. Volumes already
+/// [`ArchiveError`] when a part is missing or altered, when storage fails, or when
+/// `terms.max_downloads` is 0 or above `i32::MAX` (checked before anything is written). Volumes already
 /// written stay under [`artifact_prefix`] for the caller to delete.
 pub async fn assemble(
     config: &ArchiveConfig,
@@ -181,11 +187,17 @@ pub async fn assemble(
     keys: &dyn KeyProvider,
     clock: &dyn Clock,
 ) -> Result<Vec<NewArtifact>, ArchiveError> {
+    // Checked before anything is written: the artifact store records the limit as a positive
+    // 32-bit count, and a limit it rejects would fail every retry after the whole export is up.
+    if terms.max_downloads == 0 || i32::try_from(terms.max_downloads).is_err() {
+        return Err(ArchiveError::DownloadLimit(terms.max_downloads));
+    }
     let started = Instant::now();
     let mut planned = plan::place(job.parts)?;
-    let volumes = split_to_fit(config, job, &mut planned)?;
-    let manifest = render_manifest(config, job, volumes, &planned)?;
-    let readme = readme::render(job.job, job.as_of, job.registry, volumes);
+    let sections = manifest::describe(job.registry);
+    let volumes = split_to_fit(config, job, &sections, &mut planned)?;
+    let manifest = render_manifest(config, job, &sections, volumes, &planned)?;
+    let readme = readme::render(job.job, job.as_of, &sections, volumes);
     let mut written = Vec::new();
     for volume in 1..=volumes {
         let contents = Contents {
@@ -212,6 +224,7 @@ pub async fn assemble(
 fn split_to_fit(
     config: &ArchiveConfig,
     job: ArchiveJob<'_>,
+    sections: &[Described<'_>],
     planned: &mut [PlannedPart<'_>],
 ) -> Result<u32, ArchiveError> {
     for (number, part) in (1u32..).zip(planned.iter_mut()) {
@@ -220,8 +233,8 @@ fn split_to_fit(
     let most = u32::try_from(planned.len())
         .map_err(|_| ArchiveError::TooManyVolumes)?
         .max(1);
-    let manifest = render_manifest(config, job, most, planned)?;
-    let readme = readme::render(job.job, job.as_of, job.registry, most);
+    let manifest = render_manifest(config, job, sections, most, planned)?;
+    let readme = readme::render(job.job, job.as_of, sections, most);
     let overhead = entry_bound(MANIFEST_NAME, len(&manifest))
         .saturating_add(entry_bound(README_NAME, len(readme.as_bytes())));
     plan::split(planned, config.volume_max_bytes, overhead)
@@ -234,6 +247,7 @@ fn len(bytes: &[u8]) -> u64 {
 fn render_manifest(
     config: &ArchiveConfig,
     job: ArchiveJob<'_>,
+    sections: &[Described<'_>],
     volumes: u32,
     planned: &[PlannedPart<'_>],
 ) -> Result<Vec<u8>, ArchiveError> {
@@ -251,7 +265,7 @@ fn render_manifest(
     manifest::render(
         job.job,
         job.as_of,
-        job.registry,
+        sections,
         volumes,
         |number| volume_file_name(&config.prefix, job.job, number),
         &placed,
@@ -310,6 +324,7 @@ async fn write_volume(
     let body: ByteStream = Box::pin(stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     }));
+    let producer_failed = AtomicBool::new(false);
     let produce = async {
         let mut sink = VolumeSink {
             tx,
@@ -321,6 +336,7 @@ async fn write_volume(
         match result {
             Ok(()) => sink.finish().await,
             Err(err) => {
+                producer_failed.store(true, Ordering::Release);
                 // Fails the write, so the blob store discards the partial volume.
                 let failed = io::Error::other("the archive could not be produced");
                 let _ = sink.tx.send(Err(failed)).await;
@@ -328,8 +344,21 @@ async fn write_volume(
             }
         }
     };
-    // A failed write drops the body, which ends `produce` at its next send.
-    let (produced, stored) = tokio::join!(produce, blobs.put_stream(&key, body));
+    let mut produce = std::pin::pin!(produce);
+    let mut store = std::pin::pin!(blobs.put_stream(&key, body));
+    // A write that fails on its own abandons the producer at once: it may be waiting on a part
+    // read that the closed channel never wakes. When the producer has failed first, the write's
+    // error is only the echo of it, so the producer's own error is awaited and kept.
+    let (produced, stored) = tokio::select! {
+        biased;
+        stored = &mut store => match stored {
+            Err(err) if !producer_failed.load(Ordering::Acquire) => {
+                return Err(ArchiveError::Blob(err));
+            }
+            stored => (produce.await, stored),
+        },
+        produced = &mut produce => (produced, store.await),
+    };
     let (sha256, bytes) = match (produced, stored) {
         (Err(ArchiveError::WriterStopped) | Ok(_), Err(err)) => {
             return Err(ArchiveError::Blob(err));
@@ -350,7 +379,7 @@ async fn write_volume(
     Ok(Written {
         id,
         volume,
-        blob_key: key.into(),
+        blob_key: key.as_str().to_owned(),
         wrapped_key,
         sha256,
         bytes,
@@ -493,8 +522,8 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use dsr_blob::FsBlobStore;
     use dsr_core::{
-        ErasePolicy, ExportPolicy, PartRecord, Partition, RowSink, Section, SectionErrorKind,
-        SectionInfo, SubjectRef,
+        BlobMeta, ErasePolicy, ExportPolicy, PartRecord, Partition, RowSink, Section,
+        SectionErrorKind, SectionInfo, SubjectRef,
     };
     use time::macros::datetime;
 
@@ -604,6 +633,18 @@ pub(crate) mod tests {
             registry: &SectionRegistry,
             parts: &[JobPart],
         ) -> Result<Vec<NewArtifact>, ArchiveError> {
+            self.assemble_with(cap, registry, parts, 3, &self.blobs)
+                .await
+        }
+
+        async fn assemble_with(
+            &self,
+            cap: u64,
+            registry: &SectionRegistry,
+            parts: &[JobPart],
+            max_downloads: u32,
+            blobs: &dyn BlobStore,
+        ) -> Result<Vec<NewArtifact>, ArchiveError> {
             let config = ArchiveConfig {
                 prefix: "host".to_owned(),
                 volume_max_bytes: cap,
@@ -617,10 +658,10 @@ pub(crate) mod tests {
             };
             let terms = Terms {
                 ttl: Duration::from_secs(3600),
-                max_downloads: 3,
+                max_downloads,
             };
             let keys = ring("k1", &[("k1", 1)]);
-            assemble(&config, job, terms, &self.blobs, &keys, &FixedClock).await
+            assemble(&config, job, terms, blobs, &keys, &FixedClock).await
         }
 
         async fn open(&self, artifact: &NewArtifact) -> Vec<u8> {
@@ -828,7 +869,7 @@ pub(crate) mod tests {
     async fn a_section_name_that_could_shape_a_path_is_refused() {
         let scratch = Scratch::new();
         let registry = registry([TestSection::new("profile")]);
-        for name in ["", "..", "../x", "a/b", "a\\b", "c:", "dash-ed", "Upper"] {
+        for name in ["", "..", "../x", "a/b", "a\\b", "c:", "Upper", "a.b", "con"] {
             let mut part = scratch.part("profile", 0, noise(1, 10)).await;
             name.clone_into(&mut part.section);
             let result = scratch.assemble(1_000_000, &registry, &[part]).await;
@@ -850,5 +891,179 @@ pub(crate) mod tests {
             })
         );
         assert!(ArchiveConfig::new("Ho/st", 400, 100).is_err());
+    }
+
+    /// Pins the registry and assembly agreeing on names: a section the registry accepts, with a
+    /// hyphen in its name, must assemble instead of failing every retry.
+    #[tokio::test]
+    async fn a_hyphenated_section_is_assembled() {
+        let scratch = Scratch::new();
+        let registry = registry([TestSection::new("order-history")]);
+        let part = scratch.part("order-history", 0, noise(1, 10)).await;
+        let artifacts = scratch
+            .assemble(1_000_000, &registry, &[part])
+            .await
+            .expect("assembled");
+        let archive = scratch.open(&artifacts[0]).await;
+        assert_eq!(
+            read_entry(&archive, "sections/order-history/part-00001.ndjson"),
+            noise(1, 10)
+        );
+    }
+
+    fn files_under(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() { files_under(&path) } else { 1 }
+                })
+                .sum()
+        })
+    }
+
+    /// Pins a download limit the artifact store cannot record: it must fail permanently before
+    /// any volume is written, not after the whole export is up and on every retry.
+    #[tokio::test]
+    async fn an_unrecordable_download_limit_fails_before_writing() {
+        let scratch = Scratch::new();
+        let registry = registry([TestSection::new("profile")]);
+        let part = scratch.part("profile", 0, noise(1, 10)).await;
+        let before = files_under(&scratch.dir);
+        for limit in [0, u32::try_from(i32::MAX).expect("fits") + 1, u32::MAX] {
+            let err = scratch
+                .assemble_with(
+                    1_000_000,
+                    &registry,
+                    std::slice::from_ref(&part),
+                    limit,
+                    &scratch.blobs,
+                )
+                .await
+                .expect_err("limit refused");
+            assert!(matches!(err, ArchiveError::DownloadLimit(l) if l == limit));
+            assert_eq!(SectionError::from(err).kind, SectionErrorKind::Permanent);
+            assert_eq!(files_under(&scratch.dir), before, "a volume was written");
+        }
+        let max = u32::try_from(i32::MAX).expect("fits");
+        let artifacts = scratch
+            .assemble_with(1_000_000, &registry, &[part], max, &scratch.blobs)
+            .await
+            .expect("largest limit");
+        assert_eq!(artifacts[0].max_downloads, max);
+    }
+
+    /// Counts how often the archive asks for the section's description and policy.
+    struct CountingSection {
+        policies: std::sync::atomic::AtomicUsize,
+        descriptions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Section for CountingSection {
+        fn name(&self) -> &'static str {
+            "profile"
+        }
+        fn describe(&self) -> SectionInfo {
+            let n = self.descriptions.fetch_add(1, Ordering::Relaxed);
+            SectionInfo::new("x".repeat(n * 10_000), "consent", "a year", "nobody")
+        }
+        fn export_policy(&self) -> ExportPolicy {
+            let n = self.policies.fetch_add(1, Ordering::Relaxed);
+            ExportPolicy::Excluded {
+                reason: "y".repeat(n * 10_000),
+            }
+        }
+        fn erase_policy(&self) -> ErasePolicy {
+            ErasePolicy::Cascade
+        }
+        async fn plan(
+            &self,
+            _subject: &SubjectRef,
+            _as_of: OffsetDateTime,
+        ) -> Result<Vec<Partition>, SectionError> {
+            Ok(Vec::new())
+        }
+        async fn extract(
+            &self,
+            _subject: &SubjectRef,
+            _partition: &Partition,
+            _sink: &mut dyn RowSink,
+        ) -> Result<(), SectionError> {
+            Ok(())
+        }
+    }
+
+    /// Pins the volume cap against a section that answers differently each time: the manifest
+    /// and README room is reserved before the final files are rendered, so both must come from
+    /// one answer, or a longer second answer pushes a volume past the cap.
+    #[tokio::test]
+    async fn each_section_is_described_once_per_assembly() {
+        let scratch = Scratch::new();
+        let section = Arc::new(CountingSection {
+            policies: std::sync::atomic::AtomicUsize::new(0),
+            descriptions: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let registry =
+            SectionRegistry::new(vec![Arc::clone(&section) as Arc<dyn Section>]).expect("registry");
+        let part = scratch.part("profile", 0, noise(1, 10)).await;
+        scratch
+            .assemble(1_000_000, &registry, &[part])
+            .await
+            .expect("assembled");
+        assert_eq!(section.policies.load(Ordering::Relaxed), 1);
+        assert_eq!(section.descriptions.load(Ordering::Relaxed), 1);
+    }
+
+    /// Reads that never answer, and writes that fail at once.
+    struct StalledReads<'a>(&'a FsBlobStore);
+
+    #[async_trait]
+    impl BlobStore for StalledReads<'_> {
+        async fn put_stream(
+            &self,
+            _key: &BlobKey,
+            _body: ByteStream,
+        ) -> Result<BlobMeta, BlobError> {
+            Err(BlobError::Io(io::Error::other("bucket gone")))
+        }
+        async fn get_stream(&self, _key: &BlobKey) -> Result<ByteStream, BlobError> {
+            Ok(Box::pin(stream::pending()))
+        }
+        async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+            self.0.head(key).await
+        }
+        async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+            self.0.delete(key).await
+        }
+        async fn list_before(
+            &self,
+            prefix: &BlobKey,
+            cutoff: OffsetDateTime,
+        ) -> Result<dsr_core::KeyStream, BlobError> {
+            self.0.list_before(prefix, cutoff).await
+        }
+        async fn delete_prefix(&self, prefix: &BlobKey) -> Result<u64, BlobError> {
+            self.0.delete_prefix(prefix).await
+        }
+    }
+
+    /// Pins a failed volume write while the producer waits on a part read: the closed channel
+    /// never wakes that read, so the assembly must abandon the producer and report the storage
+    /// error instead of holding its worker slot.
+    #[tokio::test]
+    async fn a_failed_volume_write_abandons_a_stalled_part_read() {
+        let scratch = Scratch::new();
+        let registry = registry([TestSection::new("profile")]);
+        let part = scratch.part("profile", 0, noise(1, 10)).await;
+        let stalled = StalledReads(&scratch.blobs);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            scratch.assemble_with(1_000_000, &registry, &[part], 3, &stalled),
+        )
+        .await
+        .expect("the assembly ended");
+        assert!(matches!(result, Err(ArchiveError::Blob(_))), "{result:?}");
     }
 }

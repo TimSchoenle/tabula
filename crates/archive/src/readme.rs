@@ -4,9 +4,11 @@
 
 use std::fmt::Write as _;
 
-use dsr_core::{ExportPolicy, JobId, SectionRegistry};
+use dsr_core::{ExportPolicy, JobId};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+
+use crate::manifest::Described;
 
 pub(crate) const README_NAME: &str = "README.html";
 
@@ -14,7 +16,7 @@ pub(crate) const README_NAME: &str = "README.html";
 pub(crate) fn render(
     job: JobId,
     as_of: OffsetDateTime,
-    registry: &SectionRegistry,
+    sections: &[Described<'_>],
     volumes: u32,
 ) -> String {
     let as_of = as_of.format(&Rfc3339).unwrap_or_default();
@@ -40,13 +42,13 @@ pub(crate) fn render(
          are UTF-8 text with one JSON object per line.</p>\n\
          <h2>Sections</h2>\n",
     );
-    for section in registry.iter() {
-        let info = section.describe();
+    for section in sections {
+        let info = &section.info;
         let _ = writeln!(
             out,
             "<h3>{}</h3>\n<p>{}</p>\n<dl>",
-            escape(section.name()),
-            contents(&section.export_policy()),
+            escape(section.name),
+            contents(&section.policy),
         );
         for (label, text) in [
             ("Purpose", &info.purpose),
@@ -109,7 +111,7 @@ mod tests {
         let html = render(
             JobId::new(),
             datetime!(2026-12-01 0:00 UTC),
-            &registry([section]),
+            &crate::manifest::describe(&registry([section])),
             1,
         );
         assert!(!html.contains("<script"), "{html}");

@@ -1,6 +1,6 @@
 //! `manifest.json`: what an export holds, and the digests to check it against.
 
-use dsr_core::{ExportPolicy, JobId, Section, SectionRegistry};
+use dsr_core::{ExportPolicy, JobId, SectionInfo, SectionRegistry};
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -45,6 +45,28 @@ struct SectionEntry<'a> {
     policy: ExportPolicy,
 }
 
+/// One section as the manifest and README show it.
+pub(crate) struct Described<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) info: SectionInfo,
+    pub(crate) policy: ExportPolicy,
+}
+
+/// Asks every section for its description and policy once. The volume plan reserves room for
+/// the manifest and README before the final ones are rendered, and a section may answer
+/// differently on a second call; rendering both from one snapshot keeps the final files within
+/// the reservation.
+pub(crate) fn describe(registry: &SectionRegistry) -> Vec<Described<'_>> {
+    registry
+        .iter()
+        .map(|section| Described {
+            name: section.name(),
+            info: section.describe(),
+            policy: section.export_policy(),
+        })
+        .collect()
+}
+
 /// A part with its place in the archive.
 #[derive(Clone, Copy)]
 pub(crate) struct Placed<'a> {
@@ -60,7 +82,7 @@ pub(crate) struct Placed<'a> {
 pub(crate) fn render(
     job: JobId,
     as_of: OffsetDateTime,
-    registry: &SectionRegistry,
+    sections: &[Described<'_>],
     volumes: u32,
     file_name: impl Fn(u32) -> String,
     parts: &[Placed<'_>],
@@ -81,11 +103,11 @@ pub(crate) fn render(
                 sha256: part.sha256,
             })
             .collect(),
-        sections: registry
+        sections: sections
             .iter()
-            .map(|section: &std::sync::Arc<dyn Section>| SectionEntry {
-                name: section.name(),
-                policy: section.export_policy(),
+            .map(|section| SectionEntry {
+                name: section.name,
+                policy: section.policy.clone(),
             })
             .collect(),
     };
