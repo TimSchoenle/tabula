@@ -41,7 +41,8 @@ const APPLIED: &[(i64, &str)] = &[
     (
         9,
         "63161417ae9282f5d24314aeec5fac4da6d12fa3c865eff4c192256a77381a13adee322618473a299d156e4046516cbe",
-    ),    (
+    ),
+    (
         10,
         "c28c83f4f97403fb2c48aa71bd612adde01e542cdda45f9aca41e21fb648a475631270ee7978afc46d3bf4629a15e5e3",
     ),
