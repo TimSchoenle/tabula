@@ -77,7 +77,7 @@ mod object {
 mod presign_s3 {
     use std::time::Duration;
 
-    use secrecy::SecretString;
+    use secrecy::{ExposeSecret as _, SecretString};
     use tabula_blob::{ObjectBlobStore, S3Settings};
     use tabula_core::{BlobKey, BlobStore as _, PresignOptions};
 
@@ -102,6 +102,7 @@ mod presign_s3 {
             )
             .await
             .expect("signed");
+        let url = url.expose_secret();
         assert!(
             url.starts_with(
                 "https://s3.example.test/exports/tenant-a/jobs/j/archive/l/volume-001.zip?"
@@ -121,7 +122,7 @@ mod presign_s3 {
 mod presign_azure {
     use std::time::Duration;
 
-    use secrecy::SecretString;
+    use secrecy::{ExposeSecret as _, SecretString};
     use tabula_blob::{AzureSettings, ObjectBlobStore};
     use tabula_core::{BlobKey, BlobStore as _, PresignOptions};
 
@@ -141,6 +142,7 @@ mod presign_azure {
             )
             .await
             .expect("signed");
+        let url = url.expose_secret();
         assert!(
             url.starts_with(
                 "https://account.blob.core.windows.net/exports/tenant-a/jobs/j/volume?"

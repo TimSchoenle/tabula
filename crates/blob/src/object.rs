@@ -17,7 +17,9 @@ use object_store::signer::Signer;
 use object_store::{
     GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload, WriteMultipart,
 };
-use tabula_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
+#[cfg(feature = "signer")]
+use secrecy::SecretString;
+use tabula_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream, slice_stream};
 #[cfg(feature = "signer")]
 use tabula_core::{PresignGet, PresignOptions};
 use time::OffsetDateTime;
@@ -41,12 +43,24 @@ const _: () = assert!((PART_CONCURRENCY + 1) * PART_BYTES <= 24 * 1024 * 1024);
 ///
 /// Build one with [`ObjectBlobStore::s3`], [`ObjectBlobStore::gcs`] or [`ObjectBlobStore::azure`]
 /// (behind the features of the same names), or wrap any client with [`ObjectBlobStore::new`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ObjectBlobStore {
     client: Arc<dyn ObjectStore>,
     #[cfg(feature = "signer")]
     signer: Option<Arc<dyn Signer>>,
     prefix: Option<BlobKey>,
+}
+
+/// The client and signer are left out: a client's own `Debug` can print its credentials (the
+/// Azure client prints the account key).
+impl std::fmt::Debug for ObjectBlobStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("ObjectBlobStore");
+        out.field("prefix", &self.prefix);
+        #[cfg(feature = "signer")]
+        out.field("presigns", &self.signer.is_some());
+        out.finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn backend(error: object_store::Error) -> BlobError {
@@ -62,7 +76,8 @@ fn not_found(key: &BlobKey, error: object_store::Error) -> BlobError {
 
 impl ObjectBlobStore {
     /// A store over `client`, with every key under `prefix` when one is given, so one bucket can
-    /// hold several stores. Without [`ObjectBlobStore::with_signer`] it cannot presign URLs.
+    /// hold several stores. Their prefixes must not nest (`a` and `a/b`): a store under `a` would
+    /// see, overwrite and sweep the other's blobs as its own, under keys starting `b/`. Without [`ObjectBlobStore::with_signer`] it cannot presign URLs.
     #[must_use]
     pub fn new(client: Arc<dyn ObjectStore>, prefix: Option<BlobKey>) -> Self {
         Self {
@@ -181,6 +196,16 @@ async fn put_parts(writer: &mut WriteMultipart, mut chunk: Bytes) -> Result<(), 
 /// the completion or the abort halfway and strand the uploaded parts, which hold subject data.
 async fn settle(writer: WriteMultipart, outcome: Result<(), BlobError>) -> Result<(), BlobError> {
     tokio::spawn(async move {
+        // `finish` submits the buffered tail as one more part before it waits, so a slot is
+        // freed first to keep the parts in flight within the budget.
+        let mut writer = writer;
+        let outcome = match outcome {
+            Ok(()) => writer
+                .wait_for_capacity(PART_CONCURRENCY - 1)
+                .await
+                .map_err(backend),
+            failed => failed,
+        };
         match outcome {
             Ok(()) => writer.finish().await.map(|_| ()).map_err(backend),
             Err(error) => {
@@ -267,13 +292,18 @@ impl BlobStore for ObjectBlobStore {
                 }
                 Err(other) => return Err(backend(other)),
             };
+            // Without an entity tag the bounds cannot be tied to a revision: read once and cut
+            // the range from that one revision instead.
+            let Some(e_tag) = meta.e_tag else {
+                return Ok(slice_stream(self.read(key, None).await?, start, end));
+            };
             let end = end.min(meta.size);
             if end <= start {
                 return Ok(Box::pin(stream::empty()));
             }
             let options = GetOptions {
                 range: Some(GetRange::Bounded(start..end)),
-                if_match: meta.e_tag,
+                if_match: Some(e_tag),
                 ..GetOptions::default()
             };
             match self.client.get_opts(&path, options).await {
@@ -314,7 +344,8 @@ impl BlobStore for ObjectBlobStore {
         let keys = self.client.list(Some(&path)).filter_map(move |meta| {
             let item = match meta {
                 Ok(meta) => {
-                    let written = i128::from(meta.last_modified.timestamp_nanos_opt().unwrap_or(0));
+                    let written = i128::from(meta.last_modified.timestamp()) * 1_000_000_000
+                        + i128::from(meta.last_modified.timestamp_subsec_nanos());
                     (written < cutoff)
                         .then(|| Self::key_of(own.as_ref(), &meta.location))
                         .flatten()
@@ -339,10 +370,11 @@ impl BlobStore for ObjectBlobStore {
         let path = self.path(prefix)?;
         // A listing under `a/b` is `a/b/…` only; a blob stored at `a/b` itself is the other half
         // of the key-path contract.
-        let exact = match self.client.head(&path).await {
-            Ok(_) => Some(path.clone()),
-            Err(object_store::Error::NotFound { .. }) => None,
-            Err(other) => return Err(backend(other)),
+        // A failed check is returned first, after the blobs under the prefix were still attempted.
+        let (exact, head_error) = match self.client.head(&path).await {
+            Ok(_) => (Some(path.clone()), None),
+            Err(object_store::Error::NotFound { .. }) => (None, None),
+            Err(other) => (None, Some(other)),
         };
         // A listing error is kept aside and ends the listing, instead of reaching the delete
         // stream, which would drop the keys already batched with it; those are still deleted,
@@ -380,7 +412,7 @@ impl BlobStore for ObjectBlobStore {
         }
         drop(results);
         let listing_error = listing_error.lock().ok().and_then(|mut slot| slot.take());
-        match first_error.or(listing_error) {
+        match head_error.or(first_error).or(listing_error) {
             Some(error) => Err(backend(error)),
             None => Ok(removed),
         }
@@ -394,7 +426,7 @@ impl PresignGet for ObjectBlobStore {
         &self,
         key: &BlobKey,
         options: PresignOptions,
-    ) -> Result<String, BlobError> {
+    ) -> Result<SecretString, BlobError> {
         let signer = self.signer.as_ref().ok_or_else(|| {
             BlobError::Unsupported("this object store was built without a URL signer".to_owned())
         })?;
@@ -411,7 +443,7 @@ impl PresignGet for ObjectBlobStore {
                 }
                 other => backend(other),
             })?;
-        Ok(url.into())
+        Ok(SecretString::from(String::from(url)))
     }
 }
 

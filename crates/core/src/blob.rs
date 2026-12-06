@@ -290,7 +290,8 @@ impl PresignOptions {
 #[async_trait]
 pub trait PresignGet: Send + Sync {
     /// A signed `GET` URL for the blob under `key`. Signing is local; whether the blob exists is
-    /// not checked.
+    /// not checked. The URL is a bearer credential for the blob, so it comes wrapped: expose it
+    /// only to hand it to the subject (a redirect), never to a log.
     ///
     /// # Errors
     /// [`BlobError::Unsupported`] when the store's credentials cannot sign (some credential
@@ -299,7 +300,7 @@ pub trait PresignGet: Send + Sync {
         &self,
         key: &BlobKey,
         options: PresignOptions,
-    ) -> Result<String, BlobError>;
+    ) -> Result<secrecy::SecretString, BlobError>;
 }
 
 #[cfg(test)]

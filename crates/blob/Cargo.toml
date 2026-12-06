@@ -29,7 +29,7 @@ secrecy = { workspace = true, optional = true }
 # `ObjectBlobStore` over any `object_store` client; on its own, only the in-memory one.
 object = ["dep:object_store", "object_store/tokio"]
 # Presigned URLs (`ObjectBlobStore::with_signer`); every cloud below turns it on.
-signer = ["object", "object_store/cloud-base"]
+signer = ["object", "object_store/cloud-base", "dep:secrecy"]
 # S3-compatible buckets, `ObjectBlobStore::s3`.
 s3 = ["signer", "object_store/aws", "dep:secrecy"]
 # Google Cloud Storage, `ObjectBlobStore::gcs`.

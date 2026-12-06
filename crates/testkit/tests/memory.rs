@@ -423,8 +423,8 @@ impl PurgeAudit for NoAudit {
 }
 
 /// Pins placement end to end: parts are written to and recorded in the store the policy picks
-/// for parts, the volume in the one it picks for deliverables, assembly reads each part from its
-/// own store and then removes them there, and the sweeper purges the volume from its store.
+/// for parts, the volume in the one it picks for deliverables, the parts are removed from their
+/// store once the volume is recorded, and the sweeper purges the volume from its store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parts_and_volumes_live_in_their_placed_stores() {
     let store = Arc::new(MemoryStore::default());

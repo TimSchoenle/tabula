@@ -56,6 +56,12 @@ mod placement {
             Arc::new(Single(id("a"))),
         );
         assert_eq!(twice.err(), Some(InvalidStores::Duplicate(id("a"))));
+        let shared = store();
+        let aliased = BlobStores::new(
+            [(id("a"), Arc::clone(&shared)), (id("b"), shared)],
+            Arc::new(Single(id("a"))),
+        );
+        assert_eq!(aliased.err(), Some(InvalidStores::Shared(id("a"), id("b"))));
     }
 
     #[test]

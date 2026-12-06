@@ -16,9 +16,10 @@ pub struct AzureSettings {
     pub container: String,
     /// The account's access key, which also signs presigned (SAS) URLs.
     pub access_key: SecretString,
-    /// Base URL of the service, for an emulator or a sovereign cloud. `None` uses
-    /// `https://<account>.blob.core.windows.net`. Plain `http://` is accepted only when spelled
-    /// out here.
+    /// Base URL of an account-addressed service, such as a sovereign cloud or a custom domain;
+    /// containers are addressed directly under it. `None` uses
+    /// `https://<account>.blob.core.windows.net`. Emulators that put the account in the path
+    /// (Azurite) are not supported. Plain `http://` is accepted only when spelled out here.
     pub endpoint: Option<String>,
     /// Key prefix every object is stored under, so one container can hold several stores.
     pub prefix: Option<BlobKey>,

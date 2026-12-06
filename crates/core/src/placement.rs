@@ -213,8 +213,8 @@ impl Placement for ByClass {
 
 /// Spreads jobs over several stores by weighted rendezvous hashing of the job id.
 ///
-/// Every blob of a job lands in the same store, a store's share of new jobs follows its weight,
-/// and adding or reweighting a store moves only the share of new jobs it gains or loses. Nothing
+/// While the weights stay the same, every blob of a job lands in the same store, a store's share
+/// of new jobs follows its weight, and adding or reweighting a store moves only the share of new jobs it gains or loses. Nothing
 /// is ever rebalanced: recorded blobs stay where they are. Weight 0 drains a store: it takes no
 /// new blobs, and its recorded ones are still read, swept and purged there.
 ///
@@ -299,6 +299,9 @@ pub enum InvalidStores {
     /// Two stores share an id.
     #[error("blob store id {0} is given twice")]
     Duplicate(StoreId),
+    /// One store object is given under two ids.
+    #[error("blob stores {0} and {1} are the same store")]
+    Shared(StoreId, StoreId),
 }
 
 /// The configured blob stores by id, and the policy that places new blobs among them.
@@ -326,16 +329,25 @@ impl BlobStores {
     /// Keep every store that still holds blobs configured, even once the policy stops choosing
     /// it: recorded blobs are read, swept and purged in their own store.
     ///
+    /// Stores must not overlap: two ids over the same bucket and prefix (or nested prefixes)
+    /// would each see the other's blobs as unrecorded, and the orphan pass of one would delete
+    /// the other's live blobs. The same store object given twice is refused; two clients built
+    /// for the same location cannot be told apart here and are the caller's to avoid.
+    ///
     /// # Errors
-    /// [`InvalidStores`] when `stores` is empty or names an id twice.
+    /// [`InvalidStores`] when `stores` is empty, names an id twice, or gives one store object
+    /// under two ids.
     pub fn new(
         stores: impl IntoIterator<Item = (StoreId, Arc<dyn BlobStore>)>,
         placement: Arc<dyn Placement>,
     ) -> Result<Self, InvalidStores> {
-        let mut map = BTreeMap::new();
+        let mut map: BTreeMap<StoreId, Arc<dyn BlobStore>> = BTreeMap::new();
         for (id, store) in stores {
             if map.contains_key(&id) {
                 return Err(InvalidStores::Duplicate(id));
+            }
+            if let Some((other, _)) = map.iter().find(|(_, s)| Arc::ptr_eq(s, &store)) {
+                return Err(InvalidStores::Shared(other.clone(), id));
             }
             map.insert(id, store);
         }

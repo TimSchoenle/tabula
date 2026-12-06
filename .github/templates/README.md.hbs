@@ -190,15 +190,20 @@ cost that separates them. Typical splits:
   re-exports the crate). It uses one put for small blobs and a multipart upload above 8 MiB,
   aborted on failure or cancellation, ranged gets bound to the object's revision, paginated
   listing and batched deletes. On S3, give the bucket an `AbortIncompleteMultipartUpload`
-  lifecycle rule as the backstop for an abort that itself failed. Each takes an optional key
-  prefix, so one bucket can hold several stores.
+  lifecycle rule as the backstop for an abort that itself failed. On Azure, an aborted upload
+  cannot delete the blocks it already sent: Azure discards uncommitted blocks after seven days,
+  so subject data from a failed large write can stay in the account that long. Each takes an
+  optional key prefix, so one bucket can hold several stores; prefixes in one bucket must not
+  nest (`a` and `a/b`), or one store sees and sweeps the other's blobs.
 - A store can offer capabilities beyond the contract. `BlobStore::presigner` returns the
-  `PresignGet` capability, a short-lived signed GET URL, when the store has one: the S3, GCS and
-  Azure stores do, given credentials that can sign. A URL cannot be made single-use, so mint one
-  per authorised download and keep its lifetime to minutes.
-- All pass the conformance suite (`tabula_testkit::blobs`), without Docker in
-  `crates/blob/tests/stores.rs` and against a RustFS container in `conformance.rs`. Run a new
-  backend through it.
+  `PresignGet` capability, a short-lived signed GET URL, when the store has one: the S3 and
+  Azure stores do, and the GCS store when given a service account key. The URL is a bearer
+  credential and comes as a `SecretString`. It cannot be made single-use, so mint one per
+  authorised download and keep its lifetime to minutes.
+- The conformance suite (`tabula_testkit::blobs`) runs on `MemoryBlobStore`, `FsBlobStore` and
+  `ObjectBlobStore` over `object_store`'s in-memory client in `crates/blob/tests/stores.rs`, and
+  on S3 against a RustFS container in `conformance.rs`. GCS and Azure have not been run through
+  it yet. Run a new backend through it.
 
 ### Blob stores and placement
 
@@ -213,7 +218,10 @@ its own, such as residency by a region of its own. The store is recorded with ev
 artifact (`store` columns, migration 0018) and on the download grant, and every read, sweep and
 purge goes to the recorded store, so changing the policy or adding a store never strands a blob.
 Keep a store configured while it still holds blobs; one that is gone fails those reads with
-`BlobError::UnknownStore`. A job's blob sweeps and the orphan pass visit every store. Rows from
+`BlobError::UnknownStore`. Stores must not overlap (the same bucket and prefix under two ids):
+each would treat the other's blobs as orphans. Workers of a release before stores were named
+read every part from their one store, so drain them before enabling a policy that places parts
+anywhere but `default`. A job's blob sweeps and the orphan pass visit every store. Rows from
 before stores were named are in the store `default`, which `BlobStores::single` uses.
 
 A `Finisher` gets the `BlobStores`: it reads each part from `blobs.get(&part.record.store)` and
