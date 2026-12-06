@@ -1,0 +1,289 @@
+//! Replays the committed corpus through the oracles, without libFuzzer.
+//!
+//! Two jobs. Regression: every seed under `seeds/`, and every input a campaign promoted into
+//! `corpus/`, runs through the matching oracle on a plain `cargo test`, so a reproducer keeps
+//! being checked long after whoever found it moved on.
+//!
+//! And validating the oracles themselves: an oracle that models the crate wrongly reports
+//! findings that are not bugs, and the way to find out is to run it over inputs built to hit its
+//! edges. [`generated`] does that from a fixed seed, so a failure reproduces from the test name
+//! and the iteration it prints.
+
+use std::path::{Path, PathBuf};
+
+use tabula_fuzz::oracle;
+
+type Oracle = fn(&str);
+
+fn dir(kind: &str, target: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(kind)
+        .join(target)
+}
+
+/// Runs every file in `dir` through `oracle`. A missing directory replays nothing: `corpus/`
+/// holds only a `.gitkeep` in a fresh clone.
+fn replay(dir: &Path, oracle: Oracle) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut replayed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.file_name().is_some_and(|n| n == ".gitkeep") {
+            continue;
+        }
+        // The targets take `&str`, so libFuzzer only ever hands them UTF-8; a file that is not
+        // is not their input.
+        let Ok(data) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let outcome = std::panic::catch_unwind(|| oracle(&data));
+        assert!(outcome.is_ok(), "{} failed", path.display());
+        replayed += 1;
+    }
+    replayed
+}
+
+fn replay_target(target: &str, oracle: Oracle) {
+    let seeds = replay(&dir("seeds", target), oracle);
+    assert!(
+        seeds > 0,
+        "no seeds for `{target}`: the corpus is what makes this test mean anything"
+    );
+    replay(&dir("corpus", target), oracle);
+}
+
+macro_rules! seeds {
+    ($($target:ident),* $(,)?) => {
+        mod seeds {
+            $(
+                #[test]
+                fn $target() {
+                    super::replay_target(stringify!($target), super::oracle::$target::check);
+                }
+            )*
+        }
+    };
+}
+
+seeds!(identifiers, sealed_part, slice_stream, ticket);
+
+/// A deterministic input generator standing in for a mutation engine. It has no coverage
+/// feedback, so it explores by combination rather than discovery; what it is good at is hitting
+/// every pairing of the tokens that sit on a rule boundary quickly, which is where an oracle that
+/// models the crate wrongly gives itself away.
+mod generated {
+    use super::{Oracle, oracle};
+
+    /// xorshift64*, so the sequence is fixed across platforms and runs.
+    pub(super) struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+
+        fn pick<'a, T>(&mut self, options: &'a [T]) -> &'a T {
+            &options[usize::try_from(self.below(options.len() as u64)).expect("fits")]
+        }
+    }
+
+    const DEFAULT_ITERATIONS: usize = 500;
+
+    /// `TABULA_FUZZ_ITERATIONS` raises the budget without a recompile; CI raises it.
+    fn iterations() -> usize {
+        std::env::var("TABULA_FUZZ_ITERATIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_ITERATIONS)
+    }
+
+    /// Runs `oracle` over generated inputs, naming the one that fails.
+    fn sweep(seed: u64, oracle: Oracle, generate: fn(&mut Rng) -> String, budget: usize) {
+        let mut rng = Rng(seed);
+        for iteration in 0..budget {
+            let input = generate(&mut rng);
+            let outcome = std::panic::catch_unwind(|| oracle(&input));
+            assert!(
+                outcome.is_ok(),
+                "seed {seed:#x}, iteration {iteration} failed on input:\n{input}"
+            );
+        }
+    }
+
+    fn lines(rng: &mut Rng, max: u64, line: fn(&mut Rng) -> String) -> String {
+        (0..=rng.below(max))
+            .map(|_| line(rng))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Pieces of names that sit on the rules' edges.
+    const NAME_PARTS: &[&str] = &[
+        "a",
+        "z",
+        "0",
+        "9",
+        "_",
+        "-",
+        ".",
+        "..",
+        "/",
+        "//",
+        "A",
+        " ",
+        "\\t",
+        "\\xc3\\xa9",
+        "con",
+        "nul",
+        "com1",
+        "lpt9",
+        "com0",
+        "coma",
+        "aux.txt",
+        "default",
+        "orders",
+        "extract",
+        "light",
+        "\\\\",
+        "\\x00",
+    ];
+
+    fn name(rng: &mut Rng) -> String {
+        let mut out = String::new();
+        for _ in 0..=rng.below(5) {
+            out.push_str(rng.pick(NAME_PARTS));
+        }
+        if rng.below(20) == 0 {
+            out.push_str(&"a".repeat(usize::try_from(60 + rng.below(10)).expect("fits")));
+        }
+        if rng.below(30) == 0 {
+            out.push_str(&"b".repeat(usize::try_from(120 + rng.below(140)).expect("fits")));
+        }
+        out
+    }
+
+    fn identifiers(rng: &mut Rng) -> String {
+        lines(rng, 6, |rng| {
+            let kind = *rng.pick(&["t", "s", "u", "w", "n", "c", "k", "j"]);
+            match kind {
+                "u" => format!("u:={}|{}", name(rng), name(rng)),
+                "j" => format!(
+                    "j:={}",
+                    rng.pick(&[
+                        r#"{"id":"x"}"#,
+                        r#"{"tenant":"t","id":"x"}"#,
+                        r#"{"tenant":"T","id":"x"}"#,
+                        r#"{"tenant":null,"id":"x"}"#,
+                        r#"{"id":" "}"#,
+                        r#"{"id":"x","extra":1}"#,
+                        r#"{"id":"a","id":"b"}"#,
+                        "{}",
+                        r#""x""#,
+                    ])
+                ),
+                _ => format!("{kind}:={}", name(rng)),
+            }
+        })
+    }
+
+    const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    fn ticket(rng: &mut Rng) -> String {
+        lines(rng, 4, |rng| match rng.below(4) {
+            0 => {
+                let len = *rng.pick(&[42u64, 43, 43, 43, 44]);
+                let mut text: String = (0..len).map(|_| char::from(*rng.pick(BASE64))).collect();
+                if rng.below(4) == 0 {
+                    text.replace_range(..1, rng.pick(&["=", "+", "/", " ", "\\xc3\\xa9"]));
+                }
+                format!("p:={text}")
+            }
+            1 => {
+                let len = *rng.pick(&[63u64, 64, 64, 65]);
+                let text: String = (0..len)
+                    .map(|_| char::from(*rng.pick(b"0123456789abcdefABCDEFg")))
+                    .collect();
+                format!("d:={text}")
+            }
+            2 => format!("k:={}", rng.pick(&[0, 1, 31, 32, 33, 64, 5000])),
+            _ => "g:".to_owned(),
+        })
+    }
+
+    fn slice_stream(rng: &mut Rng) -> String {
+        lines(rng, 6, |rng| match rng.below(6) {
+            0..=2 => format!(
+                "c:={}",
+                "x".repeat(usize::try_from(rng.below(9)).expect("fits"))
+            ),
+            3 => {
+                let edge = &["0", "1", "3", "4", "8", "16", "18446744073709551615", "x"];
+                format!("r:={},{}", rng.pick(edge), rng.pick(edge))
+            }
+            4 => "f:".to_owned(),
+            _ => "p:".to_owned(),
+        })
+    }
+
+    fn sealed_part(rng: &mut Rng) -> String {
+        lines(rng, 5, |rng| match rng.below(10) {
+            0 => format!("b:={}", rng.pick(&["", "a", "{\\\"k\\\":1}\\n"])),
+            1 => format!(
+                "n:={}",
+                rng.pick(&[0, 1, 65_535, 65_536, 65_537, 131_072, 200_000])
+            ),
+            2 => format!("i:={}", rng.pick(&["1", "7,65536", "65535", "100000"])),
+            3 => format!("o:={}", rng.pick(&["1", "16", "65552", "65553,3"])),
+            4 => format!("x:={}", rng.below(140_000)),
+            5 => format!(
+                "t:={}",
+                rng.pick(&[0, 4, 5, 12, 28, 65_564, 65_565, 131_000])
+            ),
+            6 => format!("a:={}", rng.pick(&["", "\\x00", "abc"])),
+            7 => "k:".to_owned(),
+            8 => "j:".to_owned(),
+            _ => "e:".to_owned(),
+        })
+    }
+
+    #[test]
+    fn identifiers_sweep() {
+        sweep(0x1d, oracle::identifiers::check, identifiers, iterations());
+    }
+
+    #[test]
+    fn ticket_sweep() {
+        sweep(0x71c, oracle::ticket::check, ticket, iterations());
+    }
+
+    #[test]
+    fn slice_stream_sweep() {
+        sweep(
+            0x5_1ce,
+            oracle::slice_stream::check,
+            slice_stream,
+            iterations(),
+        );
+    }
+
+    /// Sealing a few hundred kilobytes per input is slower than the other oracles, so this
+    /// sweep takes a tenth of the budget.
+    #[test]
+    fn sealed_part_sweep() {
+        sweep(
+            0x5ea1,
+            oracle::sealed_part::check,
+            sealed_part,
+            iterations().div_ceil(10),
+        );
+    }
+}

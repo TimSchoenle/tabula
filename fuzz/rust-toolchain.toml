@@ -1,0 +1,8 @@
+# Nightly, and only here: `cargo fuzz` builds with `-Z sanitizer=address`, which is nightly-only.
+#
+# This makes a plain `cargo build` or `cargo test` inside this directory work. It is not how
+# `cargo fuzz` picks its toolchain: that runs from the repository root, where this file does not
+# apply, hence the explicit `cargo +nightly fuzz …` in README.md.
+[toolchain]
+channel = "nightly"
+components = ["rust-src", "clippy"]
