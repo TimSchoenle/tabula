@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dsr_core::{BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, KeyStream};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
@@ -22,6 +22,8 @@ use time::OffsetDateTime;
 /// Bytes buffered before an upload turns multipart, and the size of each part after that. S3
 /// refuses parts under 5 MiB other than the last.
 const PART_BYTES: usize = 8 * 1024 * 1024;
+/// Ranged reads retried when the object is replaced between measuring and reading it.
+const RANGE_ATTEMPTS: usize = 3;
 /// Parts uploaded at once by one write.
 ///
 /// One write holds up to this many parts in flight plus one filling, so this bounds its memory
@@ -172,13 +174,16 @@ impl S3BlobStore {
             .get_opts(&path, options)
             .await
             .map_err(|e| not_found(key, e))?;
-        let body: ByteStream = Box::pin(
-            result
-                .into_stream()
-                .map_err(|e| std::io::Error::other(Box::new(e))),
-        );
-        Ok(body)
+        Ok(body_of(result))
     }
+}
+
+fn body_of(result: object_store::GetResult) -> ByteStream {
+    Box::pin(
+        result
+            .into_stream()
+            .map_err(|e| std::io::Error::other(Box::new(e))),
+    )
 }
 
 /// Aborts an unfinished multipart upload when dropped, so a write cancelled mid-stream leaves no
@@ -206,6 +211,21 @@ fn tracing_abort_failed(error: &object_store::Error) {
     eprintln!("dsr-blob: aborting a multipart upload failed: {error}");
 }
 
+/// Hands `chunk` to the upload at most a part at a time, waiting for capacity before each, so
+/// a large chunk cannot start more parts than the concurrency allows. Slicing `Bytes` copies
+/// nothing.
+async fn put_parts(writer: &mut WriteMultipart, mut chunk: Bytes) -> Result<(), BlobError> {
+    while !chunk.is_empty() {
+        let piece = chunk.split_to(chunk.len().min(PART_BYTES));
+        writer
+            .wait_for_capacity(PART_CONCURRENCY)
+            .await
+            .map_err(backend)?;
+        writer.put(piece);
+    }
+    Ok(())
+}
+
 /// Completes the upload if the write succeeded, aborts it otherwise.
 ///
 /// Detached and awaited: dropping the returned future (a lost lease, a timeout) must not cancel
@@ -231,21 +251,24 @@ async fn settle(writer: WriteMultipart, outcome: Result<(), BlobError>) -> Resul
 impl BlobStore for S3BlobStore {
     async fn put_stream(&self, key: &BlobKey, mut body: ByteStream) -> Result<BlobMeta, BlobError> {
         let path = self.path(key)?;
-        let mut first = BytesMut::new();
+        // Held as the chunks arrived, never copied: one chunk can be larger than a part.
+        let mut first: Vec<Bytes> = Vec::new();
+        let mut buffered = 0usize;
         let mut total = 0u64;
         // A blob that fits one part is a single `PutObject`, which is atomic and leaves nothing
         // behind when the stream fails first.
-        while first.len() < PART_BYTES {
+        while buffered < PART_BYTES {
             let Some(chunk) = body.next().await else {
                 self.client
-                    .put(&path, PutPayload::from(first.freeze()))
+                    .put(&path, first.into_iter().collect::<PutPayload>())
                     .await
                     .map_err(backend)?;
                 return Ok(BlobMeta::new(total));
             };
             let chunk = chunk?;
             total += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            first.extend_from_slice(&chunk);
+            buffered += chunk.len();
+            first.push(chunk);
         }
         let upload = self.client.put_multipart(&path).await.map_err(backend)?;
         let mut guard = UploadGuard(Some(WriteMultipart::new_with_chunk_size(
@@ -255,15 +278,13 @@ impl BlobStore for S3BlobStore {
             let writer = guard.0.as_mut().ok_or_else(|| {
                 BlobError::Io(std::io::Error::other("multipart upload already finished"))
             })?;
-            writer.put(first.freeze());
+            for chunk in first {
+                put_parts(writer, chunk).await?;
+            }
             while let Some(chunk) = body.next().await {
                 let chunk: Bytes = chunk?;
                 total += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-                writer
-                    .wait_for_capacity(PART_CONCURRENCY)
-                    .await
-                    .map_err(backend)?;
-                writer.put(chunk);
+                put_parts(writer, chunk).await?;
             }
             Ok(())
         }
@@ -285,18 +306,37 @@ impl BlobStore for S3BlobStore {
         start: u64,
         end: u64,
     ) -> Result<ByteStream, BlobError> {
+        let path = self.path(key)?;
         // Clamped against the size first: S3 answers a range past the end with 416, and the
-        // contract is a short or empty stream.
-        let size = self
-            .head(key)
-            .await?
-            .ok_or_else(|| BlobError::NotFound(key.as_str().to_owned()))?
-            .bytes;
-        let end = end.min(size);
-        if end <= start {
-            return Ok(Box::pin(stream::empty()));
+        // contract is a short or empty stream. The GET is bound to the revision the size came
+        // from, so a replacement in between cannot hand back a range clamped to the old size.
+        for _ in 0..RANGE_ATTEMPTS {
+            let meta = match self.client.head(&path).await {
+                Ok(meta) => meta,
+                Err(object_store::Error::NotFound { .. }) => {
+                    return Err(BlobError::NotFound(key.as_str().to_owned()));
+                }
+                Err(other) => return Err(backend(other)),
+            };
+            let end = end.min(meta.size);
+            if end <= start {
+                return Ok(Box::pin(stream::empty()));
+            }
+            let options = GetOptions {
+                range: Some(GetRange::Bounded(start..end)),
+                if_match: meta.e_tag,
+                ..GetOptions::default()
+            };
+            match self.client.get_opts(&path, options).await {
+                Ok(result) => return Ok(body_of(result)),
+                // Replaced between the two requests: measure the new revision.
+                Err(object_store::Error::Precondition { .. }) => {}
+                Err(other) => return Err(not_found(key, other)),
+            }
         }
-        self.read(key, Some(GetRange::Bounded(start..end))).await
+        Err(BlobError::Io(std::io::Error::other(
+            "the object kept changing during a ranged read",
+        )))
     }
 
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
@@ -348,10 +388,25 @@ impl BlobStore for S3BlobStore {
             Err(object_store::Error::NotFound { .. }) => None,
             Err(other) => return Err(backend(other)),
         };
+        // A listing error is kept aside and ends the listing, instead of reaching the delete
+        // stream, which would drop the keys already batched with it; those are still deleted,
+        // and the error is returned after them.
+        let listing_error = Arc::new(std::sync::Mutex::new(None));
+        let failed = Arc::clone(&listing_error);
         let listed = self
             .client
             .list(Some(&path))
-            .map_ok(|meta| meta.location)
+            .scan((), move |(), meta| {
+                futures::future::ready(match meta {
+                    Ok(meta) => Some(Ok(meta.location)),
+                    Err(error) => {
+                        if let Ok(mut slot) = failed.lock() {
+                            slot.get_or_insert(error);
+                        }
+                        None
+                    }
+                })
+            })
             .boxed();
         let targets = stream::iter(exact.map(Ok)).chain(listed).boxed();
         // Paginated by the listing and sent in `DeleteObjects` batches of up to a thousand.
@@ -367,7 +422,9 @@ impl BlobStore for S3BlobStore {
                 }
             }
         }
-        match first_error {
+        drop(results);
+        let listing_error = listing_error.lock().ok().and_then(|mut slot| slot.take());
+        match first_error.or(listing_error) {
             Some(error) => Err(backend(error)),
             None => Ok(removed),
         }
@@ -458,6 +515,61 @@ mod tests {
             gated.aborted.load(Ordering::SeqCst),
             "the abort was cancelled"
         );
+    }
+
+    /// An upload that counts the parts in flight at once.
+    #[derive(Debug, Default)]
+    struct Counted {
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        parts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct CountedUpload(Arc<Counted>);
+
+    #[async_trait]
+    impl MultipartUpload for CountedUpload {
+        fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+            let counted = Arc::clone(&self.0);
+            Box::pin(async move {
+                let now = counted.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                counted.peak.fetch_max(now, Ordering::SeqCst);
+                counted.parts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                counted.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            Ok(PutResult {
+                e_tag: None,
+                version: None,
+                extensions: object_store::Extensions::default(),
+            })
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Pins one chunk larger than several parts: it used to start all its parts at once, past
+    /// the concurrency the buffer budget assumes.
+    #[tokio::test]
+    async fn a_large_chunk_starts_no_more_parts_than_the_concurrency() {
+        let counted = Arc::new(Counted::default());
+        let mut writer = WriteMultipart::new_with_chunk_size(
+            Box::new(CountedUpload(Arc::clone(&counted))),
+            PART_BYTES,
+        );
+        let chunk = Bytes::from(vec![0u8; 3 * PART_BYTES + 5]);
+        put_parts(&mut writer, chunk).await.expect("put");
+        writer.finish().await.expect("finish");
+        assert_eq!(counted.parts.load(Ordering::SeqCst), 4);
+        let peak = counted.peak.load(Ordering::SeqCst);
+        assert!(peak <= PART_CONCURRENCY, "{peak} parts in flight");
     }
 
     fn key(value: &str) -> BlobKey {

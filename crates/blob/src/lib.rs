@@ -349,10 +349,15 @@ impl BlobStore for FsBlobStore {
         let root = self.root.clone();
         let cutoff = SystemTime::from(cutoff);
         let (tx, rx) = tokio::sync::mpsc::channel(LIST_DEPTH);
-        tokio::task::spawn_blocking(move || {
-            let mut emit = |item| tx.blocking_send(item).is_ok();
-            list_tree(&root, &base, cutoff, &mut emit);
-        });
+        // A thread of its own, not one from Tokio's blocking pool: the walk waits whenever its
+        // reader pauses, and a reader that pauses to delete what it was given needs that pool
+        // for the delete, which a small pool would leave it without.
+        std::thread::Builder::new()
+            .name("dsr-blob-list".to_owned())
+            .spawn(move || {
+                let mut emit = |item| tx.blocking_send(item).is_ok();
+                list_tree(&root, &base, cutoff, &mut emit);
+            })?;
         let keys: KeyStream = Box::pin(stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         }));
@@ -579,6 +584,7 @@ fn sync_dir(_dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use futures::stream;
 
@@ -795,12 +801,19 @@ mod tests {
             stream::iter(vec![Ok(Bytes::from_static(b"partial"))]).chain(stream::pending()),
         );
         let target = key("jobs/j1/part");
+        // Cancelled only once the body is asked for more after its first chunk, so the partial
+        // write is on disk however long the setup took.
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&asked);
+        let stalled: ByteStream = Box::pin(stalled.take(1).chain(stream::once(async move {
+            signal.notify_one();
+            std::future::pending::<io::Result<Bytes>>().await
+        })));
         let put = store.put_stream(&target, stalled);
-        let timed_out = tokio::time::timeout(Duration::from_millis(200), put).await;
-        assert!(
-            timed_out.is_err(),
-            "the stalled write must still be running"
-        );
+        tokio::select! {
+            result = put => panic!("the stalled write finished: {result:?}"),
+            () = asked.notified() => {}
+        }
         for _ in 0..30 {
             if temp_files(&scratch.0) == 0 {
                 break;
@@ -887,6 +900,80 @@ mod tests {
             .expect("put");
         assert_eq!(store.delete_prefix(&key("a/b")).await.expect("delete"), 1);
         assert_eq!(store.head(&key("a/b")).await.expect("head"), None);
+    }
+
+    /// Pins a symlinked temporary directory reached through a read-only handle: the sweep must
+    /// not follow it out of the root and delete what is there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_temporary_directory_is_never_swept() {
+        let scratch = Scratch::new();
+        let outside = Scratch::new();
+        fs::write(outside.0.join("host.tmp"), b"host data").expect("outside file");
+        std::os::unix::fs::symlink(&outside.0, scratch.0.join(TEMP_DIR)).expect("symlink");
+        let store = FsBlobStore::open_read_only(&scratch.0).expect("store");
+        assert!(store.sweep_temp(Duration::ZERO).is_err());
+        assert!(store.sweep_temporaries(Duration::ZERO).await.is_err());
+        assert!(outside.0.join("host.tmp").exists());
+        assert!(FsBlobStore::new(&scratch.0).is_err());
+    }
+
+    /// Pins the sweep the sweeper runs on every pass: it removes stale temporary files and
+    /// keeps fresh ones, and a read-only handle without a temporary directory has none.
+    #[tokio::test]
+    async fn the_periodic_sweep_removes_stale_temporary_files() {
+        let scratch = Scratch::new();
+        let store = FsBlobStore::new(&scratch.0).expect("store");
+        let temp = scratch.0.join(TEMP_DIR);
+        let stale = fs::File::create(temp.join("stale.tmp")).expect("stale");
+        stale
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .expect("age");
+        drop(stale);
+        fs::write(temp.join("fresh.tmp"), b"x").expect("fresh");
+        let removed = store
+            .sweep_temporaries(Duration::from_secs(60))
+            .await
+            .expect("sweep");
+        assert_eq!(removed, 1);
+        assert!(temp.join("fresh.tmp").exists());
+        let bare = Scratch::new();
+        let read_only = FsBlobStore::open_read_only(&bare.0).expect("store");
+        assert_eq!(
+            read_only.sweep_temporaries(Duration::ZERO).await.ok(),
+            Some(0)
+        );
+    }
+
+    /// Pins the listing that held Tokio's only blocking thread: a reader that pauses to delete
+    /// what it was given must not wait behind the walk it paused.
+    #[test]
+    fn a_paused_listing_leaves_the_blocking_pool_free() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let scratch = Scratch::new();
+            let store = FsBlobStore::new(&scratch.0).expect("store");
+            let cutoff = OffsetDateTime::now_utc() + time::Duration::hours(1);
+            for i in 0..(LIST_DEPTH * 2) {
+                store
+                    .put_stream(&key(&format!("jobs/j/{i}")), body(vec![b"1"]))
+                    .await
+                    .expect("put");
+            }
+            let mut keys = store.list_before(&key("jobs"), cutoff).await.expect("list");
+            let first = keys.next().await.expect("one key").expect("key");
+            // Let the walk fill the channel and block on it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let deleted = tokio::time::timeout(Duration::from_secs(5), store.delete(&first)).await;
+            assert!(matches!(deleted, Ok(Ok(()))), "{deleted:?}");
+            let rest = keys.count().await;
+            assert_eq!(rest, LIST_DEPTH * 2 - 1);
+        });
     }
 
     #[cfg(unix)]
