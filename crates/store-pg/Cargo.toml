@@ -1,0 +1,33 @@
+[package]
+name = "dsr-store-pg"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Postgres job store for the data-subject-request engine, in its own `dsr` schema."
+# Not published yet. Depends only on `dsr-core`; never on a crate of the host application.
+publish = false
+
+# Opt-in: the store tests need Docker (an ephemeral Postgres container).
+[features]
+integration = []
+
+[dependencies]
+async-trait = { workspace = true }
+dsr-core = { path = "../core" }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+# Postgres for the `integration` tests, started directly rather than through a host test
+# harness, which the boundary rule bans here. `reusable-containers` keeps one container across
+# test binaries.
+testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
+testcontainers = { version = "=0.27.3", features = ["reusable-containers"] }
+
+[lints]
+workspace = true

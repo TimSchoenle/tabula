@@ -1,0 +1,41 @@
+[package]
+name = "dsr-archive"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Encrypted ZIP64 volumes for the data-subject-request engine: writing, sealing and opening them."
+# Not published yet. Depends only on `dsr-core`; never on a crate of the host application.
+publish = false
+
+[dependencies]
+# `zeroize` wipes the AES key schedule and the GHASH key when a cipher is dropped.
+aes-gcm = { workspace = true, features = ["zeroize"] }
+# The STREAM nonce layout (`StreamBE32`) around `aes-gcm`, from the same RustCrypto project.
+aead-stream = { version = "0.6", features = ["alloc"] }
+base64 = { workspace = true }
+bytes = { workspace = true }
+dsr-core = { path = "../core" }
+# Raw DEFLATE and CRC-32. The ZIP framing around them is written here: see `zip.rs`.
+flate2 = { workspace = true }
+futures = { workspace = true }
+metrics = { workspace = true }
+rand = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+dsr-blob = { path = "../blob" }
+uuid = { workspace = true }
+# Reads archives back in tests only; an independent implementation of the format the writer emits.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+
+[lints]
+workspace = true

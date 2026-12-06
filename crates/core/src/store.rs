@@ -1,0 +1,428 @@
+//! The job store contract: the queue, the leases, and the job lifecycle.
+
+use std::any::Any;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use time::OffsetDateTime;
+
+use crate::artifact::NewArtifact;
+use crate::id::{JobId, LeaseId, SubjectRef, TaskId, WorkerId};
+use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
+use crate::profile::WorkerProfile;
+
+/// Failure of a store operation.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    /// No job has the given id.
+    #[error("job {0} not found")]
+    JobNotFound(JobId),
+    /// A stored value does not parse back into the engine's types.
+    #[error("stored value is not valid: {0}")]
+    Corrupt(String),
+    /// The backing database failed.
+    #[error("store backend failed: {0}")]
+    Backend(String),
+    /// The job may not be cancelled: an erasure has frozen its subject's account, and a cancel
+    /// would leave it frozen with nothing to finish it.
+    #[error("job {0} cannot be cancelled")]
+    NotCancellable(JobId),
+    /// The job cannot change now, but can shortly: a blob sweep is still deleting its parts.
+    /// Try again later.
+    #[error("job {0} is busy; try again later")]
+    Busy(JobId),
+}
+
+/// A job to create. Its `Plan` task is enqueued in the same transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewJob {
+    /// Identifier chosen by the host.
+    pub id: JobId,
+    /// Export or erasure.
+    pub kind: JobKind,
+    /// The data subject, if the job is about one.
+    pub subject: Option<SubjectRef>,
+    /// The host's request id. Opaque to the engine.
+    pub external_ref: String,
+    /// Lower runs first.
+    pub priority: i32,
+    /// Latest acceptable completion time, if any.
+    pub deadline: Option<OffsetDateTime>,
+    /// When the job was requested, passed to `Section::plan`. Not a snapshot time.
+    pub as_of: OffsetDateTime,
+    /// Host-defined options, opaque to the engine.
+    pub options: serde_json::Value,
+    /// Attempts a task gets before it and its job fail.
+    pub max_attempts: u32,
+    /// Class of the single-task phases (`Plan`, `Assemble`, `Verify`, `Deliver`).
+    pub singleton_class: TaskClass,
+}
+
+/// A task a worker enqueues for the next phase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewTask {
+    /// Identifier chosen by the caller.
+    pub id: TaskId,
+    /// The phase the task belongs to.
+    pub phase: TaskPhase,
+    /// The class a worker must claim to run it.
+    pub class: TaskClass,
+    /// The section the task works on, for section-scoped phases.
+    pub section: Option<String>,
+    /// The partition the task works on.
+    pub partition: Option<Partition>,
+    /// Position of the partition within its section; numbers the extract's part.
+    pub seq: u32,
+    /// Erase level, from 0. A task above 0 is held until every task of the levels below it is
+    /// done; extract tasks use 0.
+    pub level: u32,
+}
+
+/// A blob an extract task produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartRecord {
+    /// Where the blob is stored.
+    pub blob_key: String,
+    /// Lowercase hex sha256 of the blob's bytes.
+    pub sha256: String,
+    /// Number of rows written.
+    pub rows: u64,
+    /// Size of the blob in bytes.
+    pub bytes: u64,
+}
+
+/// A recorded part and its place in the job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobPart {
+    /// The section it holds rows of.
+    pub section: String,
+    /// Position within the section, from 0.
+    pub seq: u32,
+    /// The blob.
+    pub record: PartRecord,
+}
+
+/// What a worker reports when its task succeeds.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Completion {
+    /// The blob produced, if the task writes one.
+    pub part: Option<PartRecord>,
+    /// Tasks for the next phase, created by the runtime (for example one extract per partition).
+    pub next: Vec<NewTask>,
+    /// The volumes an assemble task wrote.
+    pub artifacts: Vec<NewArtifact>,
+}
+
+/// A task handed to a worker, with the job context it needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaimedTask {
+    /// The claimed task.
+    pub id: TaskId,
+    /// Fencing token for this claim. Every write for the task must present it.
+    pub lease: LeaseId,
+    /// The job the task belongs to.
+    pub job_id: JobId,
+    /// The job's kind.
+    pub kind: JobKind,
+    /// The task's phase.
+    pub phase: TaskPhase,
+    /// The task's class.
+    pub class: TaskClass,
+    /// The section, for section-scoped phases.
+    pub section: Option<String>,
+    /// The partition, for extract and erase tasks.
+    pub partition: Option<Partition>,
+    /// Position of the partition within its section.
+    pub seq: u32,
+    /// Attempts made so far, including this claim.
+    pub attempts: u32,
+    /// The job's data subject, if any.
+    pub subject: Option<SubjectRef>,
+    /// The job's as-of time.
+    pub as_of: OffsetDateTime,
+    /// The job's host-defined options.
+    pub options: serde_json::Value,
+}
+
+/// Result of extending a lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heartbeat {
+    /// The lease was extended; the worker keeps the task.
+    Extended,
+    /// The job was cancelled or failed; the worker must stop the task.
+    Cancelled,
+    /// The worker no longer holds the task; it must stop.
+    Lost,
+}
+
+/// Whether a failure may be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// Retried with backoff until the task's attempts run out.
+    Transient,
+    /// Fails the task and its job at once.
+    Permanent,
+}
+
+/// Counts of what one reap pass changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReapReport {
+    /// Expired leases returned to the queue.
+    pub requeued: u64,
+    /// Expired leases whose attempts ran out, failing the task and its job.
+    pub failed: u64,
+    /// Tasks cancelled because their job had already ended.
+    pub cancelled: u64,
+}
+
+/// Sweeps of a job's working blobs after it ends. The second removes what a writer that lost its
+/// lease created after the first; a stopped writer cannot outlast both.
+pub const BLOB_SWEEPS: u32 = 2;
+
+/// An ended job whose working blobs are due for a sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobSweep {
+    /// The job.
+    pub job: JobId,
+    /// Sweeps already recorded for it, below [`BLOB_SWEEPS`].
+    pub done: u32,
+}
+
+/// Result of settling a task (completing, failing, or releasing it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// The change was written.
+    Applied,
+    /// The worker's lease had expired and another worker owns the task. Nothing was written.
+    LeaseLost,
+}
+
+/// Snapshot of a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobRecord {
+    /// The job's id.
+    pub id: JobId,
+    /// Export or erasure.
+    pub kind: JobKind,
+    /// Current status.
+    pub status: JobStatus,
+    /// The error that failed the job, if it failed.
+    pub error: Option<String>,
+    /// Tasks ever enqueued for the job.
+    pub tasks_total: u64,
+    /// Tasks that finished successfully.
+    pub tasks_done: u64,
+}
+
+/// An open store transaction, handed to the host while an erasure is finalised.
+///
+/// The host's own writes commit with the store's. It reaches the backend's transaction through
+/// [`StoreTx::as_any`]; the store documents the concrete type.
+pub trait StoreTx: Send {
+    /// The backend's transaction, for a host that writes its own tables in it.
+    fn as_any(&mut self) -> &mut dyn Any;
+
+    /// The transaction by value, for the store that commits it.
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+/// Durable queue of tasks and jobs.
+///
+/// Every call takes `now`, and lease expiry compares it with the stored deadline. Callers must
+/// run within a bounded clock skew, far smaller than the lease, or a fast clock reclaims live
+/// leases. Production hosts should pass the database's time or keep skew well below the lease.
+///
+/// The lease token, not the expiry, fences writes: an expired lease that no reap or claim has
+/// taken over yet still heartbeats and settles, because no other worker can hold the task.
+///
+/// # Errors
+/// Every method returns [`StoreError::Backend`] when the backing store fails and
+/// [`StoreError::Corrupt`] when a stored value does not parse; a lost lease is a result
+/// ([`Settle::LeaseLost`], [`Heartbeat::Lost`]), not an error.
+#[async_trait]
+pub trait JobStore: Send + Sync {
+    /// Creates a job and enqueues its `Plan` task.
+    async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError>;
+
+    /// Claims one task that `profile` can run, or returns `None` when none is available.
+    /// A task whose lease expired is claimable once [`JobStore::reap`] has requeued it; that
+    /// claim counts as a new attempt.
+    async fn claim(
+        &self,
+        worker: &WorkerId,
+        profile: &WorkerProfile,
+        now: OffsetDateTime,
+    ) -> Result<Option<ClaimedTask>, StoreError>;
+
+    /// Extends the lease on a task the worker holds. The lease token must match the current
+    /// claim; otherwise the result is [`Heartbeat::Lost`] and nothing changes.
+    async fn heartbeat(
+        &self,
+        task: TaskId,
+        lease_id: LeaseId,
+        lease: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Heartbeat, StoreError>;
+
+    /// Marks a task done, records its part and artifacts, and enqueues the next phase when this
+    /// one has finished. Completing an export's `Assemble` ends the job: its artifacts, the
+    /// `Succeeded` status and the `Deliver` task commit together, and the delivery that follows
+    /// cannot change the status any more. A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when `done.next` holds a task for the wrong phase, when the task
+    /// is a `Finalize` (it completes only through `complete_finalize`, in the host's
+    /// transaction, so the host's writes and the completion commit together), or when a
+    /// follow-up `Extract` or `Erase` task has no section.
+    async fn complete(
+        &self,
+        task: TaskId,
+        lease_id: LeaseId,
+        done: Completion,
+        now: OffsetDateTime,
+    ) -> Result<Settle, StoreError>;
+
+    /// Records a failed attempt. A [`FailureKind::Transient`] failure is retried with backoff
+    /// until the attempts run out; a [`FailureKind::Permanent`] one, or the last attempt, fails
+    /// the task and its job at once. On a job that already ended the task is cancelled instead,
+    /// except the `Deliver` task of a `Succeeded` export that was not withdrawn (its artifacts
+    /// purged on request, see `end_subject_exports`): it is retried like any other task, and
+    /// when it fails for good it fails alone, leaving the job `Succeeded` (the volumes exist and
+    /// can be downloaded). A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
+    async fn fail(
+        &self,
+        task: TaskId,
+        lease_id: LeaseId,
+        kind: FailureKind,
+        message: &str,
+        now: OffsetDateTime,
+    ) -> Result<Settle, StoreError>;
+
+    /// Returns a claimed task to the queue immediately, without counting the attempt. Used on
+    /// shutdown. On a job that already ended the task is cancelled instead, except the `Deliver`
+    /// task of a `Succeeded`, not withdrawn export, which is requeued. A stale lease token yields
+    /// [`Settle::LeaseLost`] and writes nothing.
+    async fn release(
+        &self,
+        task: TaskId,
+        lease_id: LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<Settle, StoreError>;
+
+    /// Repairs leases whose holder stopped heartbeating: expired leases are requeued, failed when
+    /// their attempts ran out, and cancelled when their job has ended, except the `Deliver` task
+    /// of a `Succeeded`, not withdrawn export, which is requeued or failed like the task of a
+    /// running job.
+    /// Hosts call this on a timer.
+    async fn reap(&self, now: OffsetDateTime) -> Result<ReapReport, StoreError>;
+
+    /// Cancels a job: queued tasks are cancelled, and leased tasks stop at their next heartbeat.
+    /// Cancelling a job that already ended changes nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::JobNotFound`] when no job has that id; [`StoreError::NotCancellable`] for
+    /// an erasure, which is created in the transaction that freezes its subject and so is
+    /// never cancellable.
+    async fn cancel_job(&self, job: JobId, now: OffsetDateTime) -> Result<(), StoreError>;
+
+    /// Cancels `subject`'s export jobs that have not ended, cancels the failed ones so they are
+    /// never resumed or retried, makes the artifacts of every one of them unreadable
+    /// (`purged_at` set, keys dropped) and withdraws their deliveries: a queued one is cancelled,
+    /// a leased one is stopped at its next heartbeat and never retried or requeued. Returns
+    /// every export job of the subject, ended or not, so the caller can delete their blobs. A
+    /// notification a leased delivery is already sending cannot be recalled.
+    async fn end_subject_exports(
+        &self,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<JobId>, StoreError>;
+
+    /// Opens a transaction for finalising an erasure.
+    async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError>;
+
+    /// Clears the subject reference of every job of `subject`, inside `tx`. Returns the jobs
+    /// changed.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when `tx` is not this store's transaction.
+    async fn forget_subject(
+        &self,
+        tx: &mut dyn StoreTx,
+        subject: &SubjectRef,
+    ) -> Result<u64, StoreError>;
+
+    /// Marks a `Finalize` task done and its job succeeded, inside `tx`. A stale lease token
+    /// yields [`Settle::LeaseLost`] and writes nothing.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when `tx` is not this store's transaction or the task is not a
+    /// `Finalize` task.
+    async fn complete_finalize(
+        &self,
+        tx: &mut dyn StoreTx,
+        task: TaskId,
+        lease_id: LeaseId,
+        now: OffsetDateTime,
+    ) -> Result<Settle, StoreError>;
+
+    /// Commits a transaction from [`JobStore::begin`]. Refused, and rolled back, unless
+    /// [`JobStore::complete_finalize`] applied in it: the host's writes must not commit without
+    /// the job's success, or the reverse.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] when no finalize was applied in `tx`.
+    async fn commit(&self, tx: Box<dyn StoreTx>) -> Result<(), StoreError>;
+
+    /// Reads a job, or `None` if it does not exist.
+    async fn job(&self, job: JobId) -> Result<Option<JobRecord>, StoreError>;
+
+    /// Lists the parts a job's extract tasks recorded, ordered by section and position.
+    async fn parts(&self, job: JobId) -> Result<Vec<JobPart>, StoreError>;
+
+    /// Lists up to `limit` ended jobs due for a blob sweep: sweep `n` (from 1 to
+    /// [`BLOB_SWEEPS`]) is due `n * delay` after the job finished. A job deferred by
+    /// [`JobStore::defer_blob_sweep`] is skipped until its retry time.
+    async fn blob_sweeps_due(
+        &self,
+        delay: Duration,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<BlobSweep>, StoreError>;
+
+    /// Reserves `sweep` before its blobs are deleted, under the same lock that guards resuming
+    /// and retrying the job. `false` when the job is no longer due, because it was resumed,
+    /// retried or swept by another worker since it was listed; the caller then deletes nothing.
+    /// Once reserved, the job never resumes from its parts, even if the delete fails and is
+    /// retried.
+    ///
+    /// The reservation also holds the job for `hold`, until [`Self::record_blob_sweep`] or
+    /// [`Self::defer_blob_sweep`] ends it: no other worker reserves the same sweep, and a retry
+    /// that would write new parts under the same prefix waits. The caller must finish or abandon
+    /// its delete within `hold`.
+    async fn begin_blob_sweep(
+        &self,
+        sweep: BlobSweep,
+        hold: Duration,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+
+    /// Records that `sweep` ran. A sweep another worker already recorded changes nothing.
+    async fn record_blob_sweep(
+        &self,
+        sweep: BlobSweep,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+
+    /// Skips `sweep` for `delay` after `now`, following a failed delete, so the other due jobs
+    /// are not held behind it. A sweep another worker already recorded changes nothing.
+    async fn defer_blob_sweep(
+        &self,
+        sweep: BlobSweep,
+        delay: Duration,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+
+    /// Waits until new work may be available, or until `timeout`. A hint only: callers still
+    /// poll.
+    async fn wait_for_work(&self, timeout: Duration);
+}
