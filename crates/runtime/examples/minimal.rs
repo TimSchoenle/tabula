@@ -4,8 +4,12 @@
 //! Needs a Postgres the example may create a `tabula` schema in:
 //!
 //! ```text
-//! TABULA_DATABASE_URL=postgres://user:pass@localhost/scratch cargo run -p tabula-runtime --example minimal
+//! TABULA_DATABASE_URL=postgres://user:pass@localhost/scratch \
+//! TABULA_KEK="$(openssl rand -base64 32)" \
+//!   cargo run -p tabula-runtime --example minimal
 //! ```
+//!
+//! `TABULA_KEK` wraps the per-job key that seals each extracted part at rest.
 //!
 //! A real host replaces three things: its sections (one per data area, reading its own tables),
 //! the finisher (which turns parts into what the subject receives; `tabula-archive` seals them into
@@ -17,6 +21,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
+use secrecy::SecretString;
+use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
 use tabula_core::{
     BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
@@ -92,8 +98,9 @@ impl Section for Notes {
 }
 
 /// Prints the parts instead of sealing them into volumes.
-#[derive(Default)]
 struct PrintingFinisher {
+    /// Opens the job's part key; the same ring the worker seals with.
+    keys: Arc<AesKeyRing>,
     parts: Mutex<usize>,
     /// Signalled once delivery ran: a succeeded export has only queued it.
     delivered: tokio::sync::Notify,
@@ -107,13 +114,26 @@ impl Finisher for PrintingFinisher {
         parts: &[JobPart],
         blobs: &dyn BlobStore,
     ) -> Result<Vec<NewArtifact>, SectionError> {
+        // `None` only for a job planned before parts were sealed.
+        let part_key = task
+            .part_key
+            .as_ref()
+            .map(|wrapped| PartKey::unwrap(self.keys.as_ref(), task.job_id, wrapped))
+            .transpose()
+            .map_err(|e| SectionError::transient(e.to_string()))?;
         for part in parts {
             let key = BlobKey::new(part.record.blob_key.clone())
                 .map_err(|e| SectionError::permanent(e.to_string()))?;
-            let mut body = blobs
+            let stored = blobs
                 .get_stream(&key)
                 .await
                 .map_err(|e| SectionError::transient(e.to_string()))?;
+            let mut body = match &part_key {
+                Some(part_key) => part_key
+                    .open(key.as_str(), stored)
+                    .map_err(|e| SectionError::permanent(e.to_string()))?,
+                None => stored,
+            };
             let mut text = Vec::new();
             while let Some(chunk) = body.next().await {
                 text.extend_from_slice(&chunk.map_err(|e| SectionError::transient(e.to_string()))?);
@@ -148,6 +168,11 @@ fn class(name: &str) -> Result<TaskClass, Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("TABULA_DATABASE_URL")
         .map_err(|_| "set TABULA_DATABASE_URL to a Postgres the example may write to")?;
+    let kek =
+        SecretString::from(std::env::var("TABULA_KEK").map_err(
+            |_| "set TABULA_KEK to a base64 AES-256 key, e.g. `openssl rand -base64 32`",
+        )?);
+    let keys = Arc::new(AesKeyRing::from_base64("minimal", [("minimal", &kek)])?);
     let pool = sqlx::PgPool::connect(&url).await?;
     // The engine's own schema and history table; a host runs this from its migration step.
     tabula_store_pg::migrate(&pool).await?;
@@ -189,7 +214,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_task_cost: 1_000_000,
         lease: Duration::from_secs(30),
     };
-    let finisher = Arc::new(PrintingFinisher::default());
+    let finisher = Arc::new(PrintingFinisher {
+        keys: Arc::clone(&keys),
+        parts: Mutex::default(),
+        delivered: tokio::sync::Notify::new(),
+    });
     let worker = Worker::new(
         Arc::clone(&store),
         Arc::clone(&blobs),
@@ -198,7 +227,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(SystemClock),
         RuntimeConfig::new(class("light")?, class("heavy")?, 10_000),
     )
-    .with_finisher(Arc::clone(&finisher) as Arc<dyn Finisher>);
+    .with_finisher(Arc::clone(&finisher) as Arc<dyn Finisher>)
+    .with_part_keys(keys);
     let shutdown = CancellationToken::new();
     let running = tokio::spawn(worker.run(shutdown.clone()));
 

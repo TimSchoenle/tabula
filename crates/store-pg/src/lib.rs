@@ -31,7 +31,7 @@ use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobPart, JobRecord, JobStatus, JobStore, LeaseId, NewJob, NewTask, PartRecord, Partition,
     ReapReport, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId,
-    WorkerProfile, next_phase,
+    WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -825,6 +825,8 @@ struct ClaimRow {
     subject_ref: Option<String>,
     as_of: OffsetDateTime,
     options: serde_json::Value,
+    part_key_id: Option<String>,
+    part_key: Option<Vec<u8>>,
 }
 
 impl ClaimRow {
@@ -851,6 +853,11 @@ impl ClaimRow {
                 .map_err(corrupt)?,
             as_of: self.as_of,
             options: self.options,
+            part_key: match (self.part_key_id, self.part_key) {
+                (Some(key_id), Some(bytes)) => Some(WrappedKey { key_id, bytes }),
+                (None, None) => None,
+                _ => return Err(corrupt("a job's part key is half recorded")),
+            },
         })
     }
 }
@@ -1393,6 +1400,70 @@ impl PgJobStore {
     }
 }
 
+/// Refuses a completion its task's phase cannot record.
+fn check_completion(kind: JobKind, phase: TaskPhase, done: &Completion) -> Result<(), StoreError> {
+    // A finalize commits the host's writes with its task, so it settles only through
+    // `complete_finalize`; settling it here would succeed the job without them.
+    if phase == TaskPhase::Finalize {
+        return Err(corrupt(
+            "a finalize task completes through complete_finalize",
+        ));
+    }
+    // Singletons are enqueued by `advance`; a caller may only fan out into the next phase.
+    if let Some(bad) = done
+        .next
+        .iter()
+        .find(|t| next_phase(kind, phase) != Some(t.phase) || t.phase.is_singleton())
+    {
+        return Err(corrupt(format!(
+            "a {} task cannot enqueue a {} task",
+            phase.as_str(),
+            bad.phase.as_str()
+        )));
+    }
+    // A fan-out task is unique per section and seq; without a section the index cannot
+    // tell two apart, and its part would not parse back.
+    if let Some(bad) = done.next.iter().find(|t| t.section.is_none()) {
+        return Err(corrupt(format!(
+            "a {} task must name a section",
+            bad.phase.as_str()
+        )));
+    }
+    if done.part_key.is_some() && (phase != TaskPhase::Plan || kind != JobKind::Export) {
+        return Err(corrupt(format!(
+            "a {} task cannot record a part key",
+            phase.as_str()
+        )));
+    }
+    if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
+        return Err(corrupt(format!(
+            "a {} task cannot record artifacts",
+            phase.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Records the export's part key. The first plan to complete fixes it: a re-plan after a retry
+/// keeps it, so parts already written under it still open.
+async fn record_part_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: Uuid,
+    key: &WrappedKey,
+) -> Result<(), StoreError> {
+    sqlx::query!(
+        "UPDATE tabula.jobs SET part_key_id = $2, part_key = $3
+         WHERE id = $1 AND part_key IS NULL",
+        job,
+        key.key_id,
+        key.bytes,
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
 #[async_trait]
 impl JobStore for PgJobStore {
     async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError> {
@@ -1446,7 +1517,7 @@ bump AS (
     WHERE j.id = pick.job_id AND j.in_flight < $6
       AND (j.status IN ('queued', 'running')
            OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
-    RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options
+    RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options, j.part_key_id, j.part_key
 )
 UPDATE tabula.tasks t
 SET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,
@@ -1456,7 +1527,7 @@ WHERE t.id = pick.id AND bump.id = pick.job_id
 RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.kind AS "kind!",
           t.phase AS "phase!", t.class AS "class!", t.section, t.partition, t.seq AS "seq!",
           t.attempts AS "attempts!", bump.subject_ref, bump.as_of AS "as_of!",
-          bump.options AS "options!"
+          bump.options AS "options!", bump.part_key_id, bump.part_key
 "#,
             worker.as_str(),
             expires(now, profile.lease)?,
@@ -1545,40 +1616,11 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         }
         let phase = TaskPhase::parse(&locked.phase).ok_or_else(|| corrupt(&locked.phase))?;
         let kind = JobKind::parse(&locked.kind).ok_or_else(|| corrupt(&locked.kind))?;
-        // A finalize commits the host's writes with its task, so it settles only through
-        // `complete_finalize`; settling it here would succeed the job without them.
-        if phase == TaskPhase::Finalize {
-            return Err(corrupt(
-                "a finalize task completes through complete_finalize",
-            ));
-        }
-        // Singletons are enqueued by `advance`; a caller may only fan out into the next phase.
-        if let Some(bad) = done
-            .next
-            .iter()
-            .find(|t| next_phase(kind, phase) != Some(t.phase) || t.phase.is_singleton())
-        {
-            return Err(corrupt(format!(
-                "a {} task cannot enqueue a {} task",
-                phase.as_str(),
-                bad.phase.as_str()
-            )));
-        }
-        // A fan-out task is unique per section and seq; without a section the index cannot
-        // tell two apart, and its part would not parse back.
-        if let Some(bad) = done.next.iter().find(|t| t.section.is_none()) {
-            return Err(corrupt(format!(
-                "a {} task must name a section",
-                bad.phase.as_str()
-            )));
-        }
-        if phase != TaskPhase::Assemble && !done.artifacts.is_empty() {
-            return Err(corrupt(format!(
-                "a {} task cannot record artifacts",
-                phase.as_str()
-            )));
-        }
+        check_completion(kind, phase, &done)?;
         artifacts::insert_artifacts(&mut tx, locked.job.id, &done.artifacts, now).await?;
+        if let Some(key) = &done.part_key {
+            record_part_key(&mut tx, locked.job.id, key).await?;
+        }
         if let Some(part) = &done.part {
             sqlx::query!(
                 "INSERT INTO tabula.parts (task_id, job_id, blob_key, sha256, rows, bytes)

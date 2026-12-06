@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tabula_core::{
     BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy,
-    FailureKind, Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask,
+    FailureKind, Heartbeat, JobKind, JobPart, JobStore, KeyProvider, LeaseId, NewArtifact, NewTask,
     ProfileError, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle,
     StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
     artifact_prefix,
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::extract::{extract_part, part_key, sections_prefix};
 use crate::metrics::{LEASE_LOST, TASK_DURATION, TASK_FAILURES, TASKS_CLAIMED};
+use tabula_archive::PartKey;
 
 /// Most ended jobs one pass sweeps; the rest wait for the next pass.
 const SWEEP_BATCH: u32 = 32;
@@ -199,6 +200,7 @@ struct Inner {
     config: RuntimeConfig,
     finisher: Arc<dyn Finisher>,
     finalizer: Arc<dyn Finalizer>,
+    part_keys: Option<Arc<dyn KeyProvider>>,
 }
 
 /// How a task ended, before it is settled with the store.
@@ -247,6 +249,7 @@ impl Worker {
                 config,
                 finisher: Arc::new(MissingFinisher),
                 finalizer: Arc::new(MissingFinalizer),
+                part_keys: None,
             },
         }
     }
@@ -255,6 +258,16 @@ impl Worker {
     #[must_use]
     pub fn with_finisher(mut self, finisher: Arc<dyn Finisher>) -> Self {
         self.inner.finisher = finisher;
+        self
+    }
+
+    /// Sets the key provider that wraps each export's part key. The extract parts are sealed at
+    /// rest under one data key per job, generated when the export is planned; without a provider,
+    /// planning an export fails permanently rather than writing personal data in plaintext.
+    /// Assembly unwraps the same key, so the finisher needs a provider that opens it.
+    #[must_use]
+    pub fn with_part_keys(mut self, keys: Arc<dyn KeyProvider>) -> Self {
+        self.inner.part_keys = Some(keys);
         self
     }
 
@@ -800,12 +813,14 @@ impl Inner {
             TaskPhase::Extract => {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
+                let sealing = self.unwrap_part_key(task)?;
                 let part = extract_part(
                     section.as_ref(),
                     subject,
                     partition,
                     self.blobs.as_ref(),
                     key,
+                    sealing.as_ref(),
                 )
                 .await?;
                 Ok(Completion {
@@ -923,10 +938,39 @@ impl Inner {
                 });
             }
         }
+        // A re-plan after a retry keeps the key the parts already written are sealed with.
+        let part_key = if task.part_key.is_none() {
+            let (_, wrapped) = PartKey::generate(self.part_keys()?.as_ref(), task.job_id)
+                .map_err(|e| SectionError::transient(format!("part key: {e}")))?;
+            Some(wrapped)
+        } else {
+            None
+        };
         Ok(Completion {
             next,
+            part_key,
             ..Completion::default()
         })
+    }
+
+    fn part_keys(&self) -> Result<&Arc<dyn KeyProvider>, SectionError> {
+        self.part_keys.as_ref().ok_or_else(|| {
+            SectionError::permanent("no key provider is configured to seal the export's parts")
+        })
+    }
+
+    /// The key this export's parts are sealed with; `None` for a job planned before parts were
+    /// sealed, whose parts stay plaintext.
+    fn unwrap_part_key(&self, task: &ClaimedTask) -> Result<Option<PartKey>, SectionError> {
+        task.part_key
+            .as_ref()
+            .map(|wrapped| {
+                // Transient: a key ring missing the key that wrapped it is a configuration
+                // error the operator can fix before the attempts run out.
+                PartKey::unwrap(self.part_keys()?.as_ref(), task.job_id, wrapped)
+                    .map_err(|e| SectionError::transient(format!("part key: {e}")))
+            })
+            .transpose()
     }
 
     /// Ends the subject's exports, then returns one erase task per section with an eraser,

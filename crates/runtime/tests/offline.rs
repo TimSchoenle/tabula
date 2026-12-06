@@ -492,6 +492,7 @@ fn extract_task(seq: u32) -> ClaimedTask {
         subject: Some(SubjectRef::new("subject-1").expect("subject")),
         as_of: OffsetDateTime::now_utc(),
         options: serde_json::json!({}),
+        part_key: None,
     }
 }
 

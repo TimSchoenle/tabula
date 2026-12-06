@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures::StreamExt as _;
+use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
+use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
 use tabula_core::{
     BlobKey, BlobStore, ClaimedTask, ErasePolicy, ExportPolicy, JobId, JobKind, JobPart, JobStatus,
@@ -91,9 +94,16 @@ impl Section for MemSection {
     }
 }
 
+/// A ring over one test key; the key is not a placeholder, so the ring accepts it.
+fn key_ring() -> Arc<AesKeyRing> {
+    let key: Vec<u8> = (0..32).collect();
+    let key = SecretString::from(base64::engine::general_purpose::STANDARD.encode(key));
+    Arc::new(AesKeyRing::from_base64("test", [("test", &key)]).expect("ring"))
+}
+
 /// Keeps what the parts hold when the assembly runs, and writes no volume.
-#[derive(Default)]
 struct ReadingFinisher {
+    keys: Arc<AesKeyRing>,
     parts: Mutex<Vec<(JobPart, Vec<u8>)>>,
     /// The jobs whose delivery ran, each with a signal: success only queues the delivery.
     delivered: Mutex<Vec<JobId>>,
@@ -104,14 +114,17 @@ struct ReadingFinisher {
 impl Finisher for ReadingFinisher {
     async fn assemble(
         &self,
-        _task: &ClaimedTask,
+        task: &ClaimedTask,
         parts: &[JobPart],
         blobs: &dyn BlobStore,
     ) -> Result<Vec<NewArtifact>, SectionError> {
+        let wrapped = task.part_key.as_ref().expect("the plan sealed the parts");
+        let part_key = PartKey::unwrap(self.keys.as_ref(), task.job_id, wrapped).expect("unwrap");
         let mut read = Vec::new();
         for part in parts {
             let key = BlobKey::new(part.record.blob_key.clone()).expect("key");
-            let mut stream = blobs.get_stream(&key).await.expect("blob exists");
+            let stored = blobs.get_stream(&key).await.expect("blob exists");
+            let mut stream = part_key.open(key.as_str(), stored).expect("open");
             let mut stored = Vec::new();
             while let Some(chunk) = stream.next().await {
                 stored.extend_from_slice(&chunk.expect("chunk"));
@@ -130,6 +143,15 @@ impl Finisher for ReadingFinisher {
 }
 
 impl ReadingFinisher {
+    fn new(keys: Arc<AesKeyRing>) -> Self {
+        Self {
+            keys,
+            parts: Mutex::default(),
+            delivered: Mutex::default(),
+            delivery: tokio::sync::Notify::new(),
+        }
+    }
+
     /// Waits until `job`'s delivery has run.
     async fn delivered(&self, job: JobId) {
         loop {
@@ -221,6 +243,16 @@ fn part_of(key: &str) -> String {
     base.to_owned()
 }
 
+fn registry() -> SectionRegistry {
+    SectionRegistry::new(
+        sections()
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn Section>)
+            .collect(),
+    )
+    .expect("distinct names")
+}
+
 #[tokio::test]
 async fn two_differently_sized_workers_complete_an_export() {
     let pool = support::fresh_pool().await;
@@ -233,20 +265,14 @@ async fn two_differently_sized_workers_complete_an_export() {
     ));
     let root = std::env::temp_dir().join(format!("tabula-runtime-test-{}", uuid::Uuid::new_v4()));
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root).expect("blob root"));
-    let registry = SectionRegistry::new(
-        sections()
-            .into_iter()
-            .map(|s| Arc::new(s) as Arc<dyn Section>)
-            .collect(),
-    )
-    .expect("distinct names");
+    let registry = registry();
     let config = RuntimeConfig {
         poll_max: Duration::from_millis(250),
         ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
     };
 
     let job = create_export(store.as_ref()).await;
-    let finisher = Arc::new(ReadingFinisher::default());
+    let finisher = Arc::new(ReadingFinisher::new(key_ring()));
 
     let shutdown = CancellationToken::new();
     let mut runners = Vec::new();
@@ -259,7 +285,8 @@ async fn two_differently_sized_workers_complete_an_export() {
             Arc::new(SystemClock),
             config.clone(),
         )
-        .with_finisher(Arc::clone(&finisher) as Arc<dyn Finisher>);
+        .with_finisher(Arc::clone(&finisher) as Arc<dyn Finisher>)
+        .with_part_keys(finisher.keys.clone());
         runners.push(tokio::spawn(worker.run(shutdown.clone())));
     }
 

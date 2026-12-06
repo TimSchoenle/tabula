@@ -9,7 +9,7 @@ use futures::{StreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{
     ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, Clock, JobId, JobPart, KeyProvider,
-    LeaseId, NewArtifact, SectionError, SectionRegistry, artifact_prefix,
+    LeaseId, NewArtifact, SectionError, SectionRegistry, WrappedKey, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use crate::keys::generate_data_key;
 use crate::manifest::{self, Described, MANIFEST_NAME, Placed};
 use crate::metrics::{ARTIFACT_BYTES, ASSEMBLE_DURATION};
+use crate::part::PartKey;
 use crate::plan::{self, PlannedPart};
 use crate::readme::{self, README_NAME};
 use crate::seal::{Sealer, context, sealed_len};
@@ -186,6 +187,9 @@ pub struct ArchiveJob<'a> {
     pub registry: &'a SectionRegistry,
     /// The job's parts, by section and position.
     pub parts: &'a [JobPart],
+    /// The wrapped key the parts are sealed with ([`tabula_core::ClaimedTask::part_key`]);
+    /// `None` for a job planned before parts were sealed, whose parts are plaintext.
+    pub part_key: Option<&'a WrappedKey>,
 }
 
 /// How long and how often the volumes can be downloaded.
@@ -219,6 +223,11 @@ pub async fn assemble(
         return Err(ArchiveError::DownloadLimit(terms.max_downloads));
     }
     let started = Instant::now();
+    let part_key = job
+        .part_key
+        .map(|wrapped| PartKey::unwrap(keys, job.job, wrapped))
+        .transpose()
+        .map_err(|_| ArchiveError::Key)?;
     let mut planned = plan::place(job.parts)?;
     let sections = manifest::describe(job.registry);
     let volumes = split_to_fit(config, job, &sections, &mut planned)?;
@@ -231,8 +240,17 @@ pub async fn assemble(
             readme: &readme,
             parts: planned.iter().filter(|p| p.volume == volume).collect(),
         };
-        written
-            .push(write_volume(job, config.zip_options(), volume, &contents, blobs, keys).await?);
+        written.push(
+            write_volume(
+                job,
+                config.zip_options(),
+                volume,
+                &contents,
+                (blobs, part_key.as_ref()),
+                keys,
+            )
+            .await?,
+        );
     }
     // Dated from the end, so a long assembly does not eat into the time to download it.
     let expires_at = time::Duration::try_from(terms.ttl)
@@ -336,7 +354,7 @@ async fn write_volume(
     options: ZipOptions,
     volume: u32,
     contents: &Contents<'_>,
-    blobs: &dyn BlobStore,
+    (blobs, part_key): (&dyn BlobStore, Option<&PartKey>),
     keys: &dyn KeyProvider,
 ) -> Result<Written, ArchiveError> {
     let id = ArtifactId::new();
@@ -360,7 +378,8 @@ async fn write_volume(
             sha256: Sha256::new(),
             bytes: 0,
         };
-        let result = write_contents(job.as_of, options, contents, blobs, &mut sink).await;
+        let result =
+            write_contents(job.as_of, options, contents, (blobs, part_key), &mut sink).await;
         match result {
             Ok(()) => sink.finish().await,
             Err(err) => {
@@ -464,7 +483,7 @@ async fn write_contents(
     as_of: OffsetDateTime,
     options: ZipOptions,
     contents: &Contents<'_>,
-    blobs: &dyn BlobStore,
+    source: (&dyn BlobStore, Option<&PartKey>),
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let mut archive = Archive::new(ZipWriter::new(as_of, options));
@@ -477,7 +496,7 @@ async fn write_contents(
         archive.end(sink).await?;
     }
     for planned in &contents.parts {
-        write_part(planned, blobs, &mut archive, sink).await?;
+        write_part(planned, source, &mut archive, sink).await?;
     }
     archive.finish(sink).await
 }
@@ -574,21 +593,31 @@ fn lost() -> io::Error {
 /// vouches for these bytes.
 async fn write_part(
     planned: &PlannedPart<'_>,
-    blobs: &dyn BlobStore,
+    (blobs, part_key): (&dyn BlobStore, Option<&PartKey>),
     archive: &mut Archive,
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let record = &planned.part.record;
     let key = blob_key(record.blob_key.clone())?;
-    let mut body = blobs.get_stream(&key).await.map_err(|err| match err {
+    let stored = blobs.get_stream(&key).await.map_err(|err| match err {
         BlobError::NotFound(_) => ArchiveError::MissingPart,
         err => ArchiveError::Blob(err),
     })?;
+    let mut body = match part_key {
+        Some(part_key) => part_key
+            .open(&record.blob_key, stored)
+            .map_err(|_| ArchiveError::Key)?,
+        None => stored,
+    };
     let mut sha256 = Sha256::new();
     let mut read = 0u64;
     archive.begin(&planned.path, record.bytes)?;
     while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
+        // A part that fails to authenticate is not the one recorded.
+        let chunk = chunk.map_err(|err| match err.kind() {
+            io::ErrorKind::InvalidData => ArchiveError::PartMismatch,
+            _ => ArchiveError::Write(err),
+        })?;
         read = read.saturating_add(len(&chunk));
         if read > record.bytes {
             return Err(ArchiveError::PartMismatch);
@@ -718,14 +747,32 @@ pub(crate) mod tests {
     struct Scratch {
         dir: PathBuf,
         blobs: FsBlobStore,
+        /// The job's part key; `None` writes plaintext parts, as a job planned before parts
+        /// were sealed has.
+        part_key: Option<(PartKey, WrappedKey)>,
     }
+
+    const JOB: u128 = 7;
 
     impl Scratch {
         fn new() -> Self {
+            let keys = ring("k1", &[("k1", 1)]);
+            let part_key = PartKey::generate(&keys, JobId::from_uuid(uuid::Uuid::from_u128(JOB)))
+                .expect("part key");
+            let mut scratch = Self::plaintext();
+            scratch.part_key = Some(part_key);
+            scratch
+        }
+
+        fn plaintext() -> Self {
             let name = format!("tabula-archive-test-{}", uuid::Uuid::new_v4());
             let dir = std::env::temp_dir().join(name);
             let blobs = FsBlobStore::new(&dir).expect("blob store");
-            Self { dir, blobs }
+            Self {
+                dir,
+                blobs,
+                part_key: None,
+            }
         }
 
         async fn part(&self, section: &str, seq: u32, data: Vec<u8>) -> JobPart {
@@ -736,7 +783,10 @@ pub(crate) mod tests {
                 bytes: len(&data),
                 blob_key: key.clone(),
             };
-            let body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(data))]));
+            let mut body: ByteStream = Box::pin(stream::iter([Ok(Bytes::from(data))]));
+            if let Some((part_key, _)) = &self.part_key {
+                body = part_key.seal(&key, body).expect("seal");
+            }
             let key = BlobKey::new(key).expect("key");
             self.blobs.put_stream(&key, body).await.expect("put part");
             JobPart {
@@ -770,11 +820,12 @@ pub(crate) mod tests {
                 compression_level: DEFAULT_LEVEL,
             };
             let job = ArchiveJob {
-                job: JobId::from_uuid(uuid::Uuid::from_u128(7)),
+                job: JobId::from_uuid(uuid::Uuid::from_u128(JOB)),
                 lease: LeaseId::new(),
                 as_of: AS_OF,
                 registry,
                 parts,
+                part_key: self.part_key.as_ref().map(|(_, wrapped)| wrapped),
             };
             let terms = Terms {
                 ttl: Duration::from_secs(3600),
@@ -1029,6 +1080,60 @@ pub(crate) mod tests {
             read_entry(&archive, "sections/order-history/part-00001.ndjson"),
             noise(1, 10)
         );
+    }
+
+    /// A job planned before parts were sealed has plaintext parts and no part key; it still
+    /// assembles.
+    #[tokio::test]
+    async fn plaintext_parts_of_an_older_job_assemble() {
+        let scratch = Scratch::plaintext();
+        let registry = registry([TestSection::new("profile")]);
+        let part = scratch.part("profile", 0, noise(2, 1_000)).await;
+        let artifacts = scratch
+            .assemble(1_000_000, &registry, &[part])
+            .await
+            .expect("assembled");
+        let archive = scratch.open(&artifacts[0]).await;
+        assert_eq!(
+            read_entry(&archive, "sections/profile/part-00001.ndjson"),
+            noise(2, 1_000)
+        );
+    }
+
+    /// Parts are stored sealed: their bytes on disk are not the rows.
+    #[tokio::test]
+    async fn parts_are_not_stored_in_plaintext() {
+        let scratch = Scratch::new();
+        let rows = b"{\"email\":\"subject@example.org\"}\n".repeat(100);
+        let part = scratch.part("profile", 0, rows.clone()).await;
+        let stored = std::fs::read(scratch.dir.join(&part.record.blob_key)).expect("stored part");
+        assert_eq!(len(&stored), crate::sealed_part_len(len(&rows)));
+        assert!(!stored.windows(9).any(|w| w == b"subject@e"));
+    }
+
+    /// Pins a part sealed under another job's key: it must not assemble.
+    #[tokio::test]
+    async fn a_part_under_another_jobs_key_fails() {
+        let scratch = Scratch::new();
+        let registry = registry([TestSection::new("profile")]);
+        let part = scratch.part("profile", 0, noise(3, 100)).await;
+        let keys = ring("k1", &[("k1", 1)]);
+        let (_, other) = PartKey::generate(&keys, JobId::new()).expect("other key");
+        let job = ArchiveJob {
+            job: JobId::from_uuid(uuid::Uuid::from_u128(JOB)),
+            lease: LeaseId::new(),
+            as_of: AS_OF,
+            registry: &registry,
+            parts: std::slice::from_ref(&part),
+            part_key: Some(&other),
+        };
+        let config = ArchiveConfig::new("host", 1_000_000, 1_000).expect("config");
+        let terms = Terms {
+            ttl: Duration::from_secs(3600),
+            max_downloads: 3,
+        };
+        let result = assemble(&config, job, terms, &scratch.blobs, &keys, &FixedClock).await;
+        assert!(matches!(result, Err(ArchiveError::Key)), "{result:?}");
     }
 
     fn files_under(dir: &std::path::Path) -> usize {

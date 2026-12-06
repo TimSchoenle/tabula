@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 
 use crate::artifact::NewArtifact;
 use crate::id::{JobId, LeaseId, SubjectRef, TaskId, WorkerId};
+use crate::keys::WrappedKey;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
 use crate::profile::WorkerProfile;
 
@@ -111,6 +112,9 @@ pub struct Completion {
     pub next: Vec<NewTask>,
     /// The volumes an assemble task wrote.
     pub artifacts: Vec<NewArtifact>,
+    /// The wrapped data key the job's parts are sealed with. Set only by the plan task of an
+    /// export; the store keeps it on the job and hands it out with every later claim.
+    pub part_key: Option<WrappedKey>,
 }
 
 /// A task handed to a worker, with the job context it needs.
@@ -142,6 +146,9 @@ pub struct ClaimedTask {
     pub as_of: OffsetDateTime,
     /// The job's host-defined options.
     pub options: serde_json::Value,
+    /// The wrapped data key the job's parts are sealed with, once its plan has completed.
+    /// `None` before that, for an erasure, and for an export planned before parts were sealed.
+    pub part_key: Option<WrappedKey>,
 }
 
 /// Result of extending a lease.
@@ -273,7 +280,9 @@ pub trait JobStore: Send + Sync {
     /// [`StoreError::Corrupt`] when `done.next` holds a task for the wrong phase, when the task
     /// is a `Finalize` (it completes only through `complete_finalize`, in the host's
     /// transaction, so the host's writes and the completion commit together), or when a
-    /// follow-up `Extract` or `Erase` task has no section.
+    /// follow-up `Extract` or `Erase` task has no section, or when a task other than an
+    /// export's plan records a part key. A part key on a job that already holds one is ignored:
+    /// the first plan to complete fixes it.
     async fn complete(
         &self,
         task: TaskId,

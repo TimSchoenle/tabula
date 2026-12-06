@@ -53,7 +53,7 @@ stable, and the crates are not published: depend on a git tag.
 | `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
 | `Finisher` | runtime | `assemble` turns a job's parts into deliverables, usually through `tabula_archive::assemble`, which writes sealed volumes. `deliver` tells the subject (the "delivery" step). |
 | `Finalizer` | runtime | An erasure's last phase: the host's final writes (delete the account, write a ledger entry), in the store's transaction, together with `JobStore::complete_finalize`. |
-| `KeyProvider` | core | Wraps and unwraps the per-volume data key under the host's key-encryption keys. `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation. |
+| `KeyProvider` | core | Wraps and unwraps the data keys under the host's key-encryption keys: one per volume, and one per export job that seals its extracted parts at rest (`Worker::with_part_keys`). `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation. |
 | `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
 | `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
 

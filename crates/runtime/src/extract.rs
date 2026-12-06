@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream;
 use sha2::{Digest as _, Sha256};
+use tabula_archive::{PartKey, sealed_part_len};
 use tabula_core::{
     BlobKey, BlobStore, ByteStream, JobId, LeaseId, PartRecord, Partition, RowSink, Section,
     SectionError, SectionErrorKind, SubjectRef,
@@ -90,18 +91,26 @@ impl RowSink for NdjsonSink {
     }
 }
 
-/// Extracts one partition into `key` and returns the part to record.
+/// Extracts one partition into `key` and returns the part to record. The rows are sealed under
+/// `part_key` on their way to the blob store; without one (a job planned before parts were
+/// sealed) they are written in plaintext. The record describes the rows, not the stored bytes.
 pub(crate) async fn extract_part(
     section: &dyn Section,
     subject: &SubjectRef,
     partition: &Partition,
     blobs: &dyn BlobStore,
     key: BlobKey,
+    part_key: Option<&PartKey>,
 ) -> Result<PartRecord, SectionError> {
     let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
-    let body: ByteStream = Box::pin(stream::unfold(rx, |mut rx| async move {
+    let mut body: ByteStream = Box::pin(stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     }));
+    if let Some(part_key) = part_key {
+        body = part_key
+            .seal(key.as_str(), body)
+            .map_err(|e| SectionError::permanent(format!("part key: {e}")))?;
+    }
     let mut sink = NdjsonSink {
         tx,
         buf: Vec::with_capacity(CHUNK_BYTES),
@@ -165,7 +174,12 @@ pub(crate) async fn extract_part(
         (result, _) => result?,
     };
     let meta = written.map_err(|e| SectionError::transient(format!("blob write: {e}")))?;
-    if meta.bytes != bytes {
+    let stored = if part_key.is_some() {
+        sealed_part_len(bytes)
+    } else {
+        bytes
+    };
+    if meta.bytes != stored {
         return Err(SectionError::transient(
             "blob size does not match the rows written",
         ));
@@ -284,6 +298,7 @@ mod tests {
             &partition,
             &LateFailingBlobs,
             key,
+            None,
         )
         .await
         .expect_err("the extract fails");
