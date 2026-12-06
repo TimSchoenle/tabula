@@ -659,7 +659,12 @@ async fn a_sweep_of_a_job_that_runs_again_is_not_recorded() {
         .expect("resume");
     // The worker reserves the sweep before deleting anything, and the resumed job refuses it,
     // so its parts stay for the assembly.
-    assert_eq!(store.begin_blob_sweep(due[0], at(61)).await, Ok(false));
+    assert_eq!(
+        store
+            .begin_blob_sweep(due[0], Duration::from_secs(600), at(61))
+            .await,
+        Ok(false)
+    );
     store
         .record_blob_sweep(due[0], at(61))
         .await
@@ -678,7 +683,12 @@ async fn a_job_whose_sweep_began_is_not_resumed() {
     let (_, store) = setup().await;
     let job = archive_pending(&store, "a").await;
     let due = store.blob_sweeps_due(TTL, at(60), 10).await.expect("due");
-    assert_eq!(store.begin_blob_sweep(due[0], at(60)).await, Ok(true));
+    assert_eq!(
+        store
+            .begin_blob_sweep(due[0], Duration::from_secs(600), at(60))
+            .await,
+        Ok(true)
+    );
     let report = store.resume_failed_assembly(PENDING, GONE, at(61)).await;
     assert_eq!(
         report,
@@ -727,6 +737,66 @@ async fn purging_an_export_cancels_its_queued_delivery() {
             .expect("deliver");
     assert_eq!(deliver, "cancelled");
     assert!(try_claim(&store).await.is_none());
+}
+
+/// Pins a withdrawn export whose delivery was already leased: its heartbeat stops it, and a
+/// transient failure, a release or an expired lease cancels it instead of putting it back in
+/// the queue for another notification.
+#[tokio::test]
+async fn a_leased_delivery_of_a_withdrawn_export_is_never_requeued() {
+    for settle in ["fail", "release", "reap"] {
+        let (pool, store) = setup().await;
+        let job = exported(&store).await;
+        let deliver = try_claim(&store).await.expect("delivery is queued");
+        assert_eq!((deliver.job_id, deliver.phase), (job, TaskPhase::Deliver));
+        store
+            .cancel_or_purge(job, PENDING, t0())
+            .await
+            .expect("purge");
+        assert_eq!(
+            store
+                .heartbeat(deliver.id, deliver.lease, Duration::from_secs(30), t0())
+                .await
+                .expect("heartbeat"),
+            Heartbeat::Cancelled,
+            "{settle}"
+        );
+        match settle {
+            "fail" => {
+                store
+                    .fail(
+                        deliver.id,
+                        deliver.lease,
+                        FailureKind::Transient,
+                        "smtp",
+                        t0(),
+                    )
+                    .await
+                    .expect("fail");
+            }
+            "release" => {
+                store
+                    .release(deliver.id, deliver.lease, t0())
+                    .await
+                    .expect("release");
+            }
+            _ => {
+                store.reap(at(31)).await.expect("reap");
+            }
+        }
+        let status: String = sqlx::query_scalar("SELECT status FROM dsr.tasks WHERE id = $1")
+            .bind(deliver.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("status");
+        assert_eq!(status, "cancelled", "{settle}");
+        assert!(try_claim(&store).await.is_none(), "{settle}");
+        assert_eq!(
+            store.job(job).await.expect("read").expect("job").status,
+            JobStatus::Succeeded,
+            "{settle}"
+        );
+    }
 }
 
 /// Pins concurrent redemptions committing out of order: the later download time is kept, so

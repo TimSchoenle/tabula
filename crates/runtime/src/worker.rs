@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dsr_core::{
-    BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy, FailureKind,
-    Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask, ProfileError, Section,
-    SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx,
-    SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
+    BlobError, BlobKey, BlobStore, ClaimedTask, Clock, Completion, ErasePolicy, ExportPolicy,
+    FailureKind, Heartbeat, JobKind, JobPart, JobStore, LeaseId, NewArtifact, NewTask,
+    ProfileError, Section, SectionEraser, SectionError, SectionErrorKind, SectionRegistry, Settle,
+    StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+    artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -138,6 +139,10 @@ pub struct RuntimeConfig {
     /// Wait after a job ends before each of its blob sweeps (see [`JobStore::blob_sweeps_due`]).
     /// Must exceed the lease plus `settle_timeout`, so a writer that lost its lease has stopped.
     pub blob_sweep_delay: Duration,
+    /// Longest one job's blob sweep may delete for; a slower one is abandoned and deferred. The
+    /// job is held twice as long (see [`JobStore::begin_blob_sweep`]), so a retry never starts
+    /// while a delete may still run.
+    pub blob_sweep_timeout: Duration,
 }
 
 impl RuntimeConfig {
@@ -154,6 +159,7 @@ impl RuntimeConfig {
             settle_timeout: Duration::from_secs(10),
             reap_interval: Duration::from_secs(15),
             blob_sweep_delay: Duration::from_mins(15),
+            blob_sweep_timeout: Duration::from_mins(10),
         }
     }
 
@@ -473,7 +479,12 @@ impl Inner {
         };
         for sweep in due {
             // Reserved first: a job resumed or retried since it was listed keeps its parts.
-            match self.store.begin_blob_sweep(sweep, self.clock.now()).await {
+            let hold = self.config.blob_sweep_timeout.saturating_mul(2);
+            match self
+                .store
+                .begin_blob_sweep(sweep, hold, self.clock.now())
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
@@ -482,7 +493,17 @@ impl Inner {
                 }
             }
             let deleted = match sections_prefix(sweep.job) {
-                Ok(prefix) => self.blobs.delete_prefix(&prefix).await,
+                // Bounded, so the delete ends well inside the hold `begin_blob_sweep` took.
+                Ok(prefix) => tokio::time::timeout(
+                    self.config.blob_sweep_timeout,
+                    self.blobs.delete_prefix(&prefix),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(BlobError::Io(std::io::Error::other(
+                        "the blob sweep timed out",
+                    )))
+                }),
                 Err(err) => {
                     tracing::error!(job = %sweep.job, error = %err, "dsr job has no blob prefix");
                     continue;

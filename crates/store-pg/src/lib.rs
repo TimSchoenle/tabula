@@ -8,7 +8,8 @@
 //! way when adding an operation, or a claim and a cancel deadlock.
 //!
 //! An export's job ends when its artifacts are recorded; its `Deliver` task still runs after that.
-//! Every check of "is this task's job over" therefore exempts a deliver task of a succeeded job.
+//! Every check of "is this task's job over" therefore exempts a deliver task of a succeeded job,
+//! unless the export was withdrawn (`delivery_withdrawn`), which ends the delivery too.
 //!
 //! Every write that needs ownership compares the claim's `lease_id`, never the worker id: one
 //! worker process runs several slots, and a slot must not settle a task another slot reclaimed.
@@ -86,7 +87,11 @@ fn database_of(pool: &PgPool) -> Arc<str> {
         || format!("{}:{}", options.get_host(), options.get_port()),
         |socket| format!("{}:{}", socket.display(), options.get_port()),
     );
-    format!("{location}/{}", options.get_database().unwrap_or_default()).into()
+    // Postgres connects to the database named like the user when none is given.
+    let database = options
+        .get_database()
+        .unwrap_or_else(|| options.get_username());
+    format!("{location}/{database}").into()
 }
 
 impl PgJobStore {
@@ -307,6 +312,8 @@ struct Locked {
     job: JobCtx,
     kind: String,
     job_status: String,
+    /// The export's artifacts were purged on request; its delivery must not run any more.
+    delivery_withdrawn: bool,
     singleton_class: String,
     phase: String,
     status: String,
@@ -321,11 +328,12 @@ impl Locked {
         self.status == "leased" && self.lease_id == Some(lease.as_uuid())
     }
 
-    /// Whether the task may still run. An export's delivery outlives its job.
+    /// Whether the task may still run. An export's delivery outlives its job, until the export
+    /// is withdrawn.
     fn runnable(&self) -> bool {
         match self.job_status.as_str() {
             "queued" | "running" => true,
-            "succeeded" => self.phase == TaskPhase::Deliver.as_str(),
+            "succeeded" => self.phase == TaskPhase::Deliver.as_str() && !self.delivery_withdrawn,
             _ => false,
         }
     }
@@ -354,7 +362,8 @@ async fn lock_task(
     };
     let job = if wait == Wait::Skip {
         sqlx::query!(
-            "SELECT kind, status, singleton_class, max_attempts, priority, deadline
+            "SELECT kind, status, singleton_class, max_attempts, priority, deadline,
+                    delivery_withdrawn
              FROM dsr.jobs WHERE id = $1 FOR UPDATE SKIP LOCKED",
             job_id,
         )
@@ -369,11 +378,13 @@ async fn lock_task(
                 r.max_attempts,
                 r.priority,
                 r.deadline,
+                r.delivery_withdrawn,
             )
         })
     } else {
         sqlx::query!(
-            "SELECT kind, status, singleton_class, max_attempts, priority, deadline
+            "SELECT kind, status, singleton_class, max_attempts, priority, deadline,
+                    delivery_withdrawn
              FROM dsr.jobs WHERE id = $1 FOR UPDATE",
             job_id,
         )
@@ -388,10 +399,19 @@ async fn lock_task(
                 r.max_attempts,
                 r.priority,
                 r.deadline,
+                r.delivery_withdrawn,
             )
         })
     };
-    let Some((kind, job_status, singleton_class, job_max_attempts, priority, deadline)) = job
+    let Some((
+        kind,
+        job_status,
+        singleton_class,
+        job_max_attempts,
+        priority,
+        deadline,
+        delivery_withdrawn,
+    )) = job
     else {
         return Ok(None);
     };
@@ -409,6 +429,7 @@ async fn lock_task(
         },
         kind,
         job_status,
+        delivery_withdrawn,
         singleton_class,
         phase,
         status,
@@ -1074,14 +1095,16 @@ impl PgJobStore {
     }
 
     /// Re-runs a failed job: its failed and cancelled tasks are queued again with fresh attempts,
-    /// keeping their erase levels. `false` when the job is not failed.
+    /// keeping their erase levels. An export whose blob sweep has begun is planned again
+    /// instead, since its parts may be gone. `false` when the job is not failed.
     ///
     /// # Errors
-    /// [`StoreError::Backend`].
+    /// [`StoreError::Busy`] while a blob sweep of the job may still be deleting: the new parts
+    /// would go under the prefix it deletes. [`StoreError::Backend`].
     pub async fn retry_job(&self, job: JobId, now: OffsetDateTime) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let failed = sqlx::query!(
-            "SELECT kind, singleton_class, blob_sweep_begun FROM dsr.jobs
+            "SELECT kind, singleton_class, blob_sweep_begun, blob_sweep_until FROM dsr.jobs
              WHERE id = $1 AND status = 'failed' FOR UPDATE",
             job.as_uuid(),
         )
@@ -1091,7 +1114,11 @@ impl PgJobStore {
         let Some(failed) = failed else {
             return Ok(false);
         };
-        if failed.kind == JobKind::Export.as_str() && failed.blob_sweep_begun {
+        let export = failed.kind == JobKind::Export.as_str();
+        if export && failed.blob_sweep_until.is_some_and(|until| until > now) {
+            return Err(StoreError::Busy(job));
+        }
+        if export && failed.blob_sweep_begun {
             // Its parts may be gone, so the export starts over from planning.
             self.replan(&mut tx, job, &failed.singleton_class, now)
                 .await?;
@@ -1404,7 +1431,7 @@ WITH pick AS (
           SELECT 1 FROM dsr.jobs j
           WHERE j.id = c.job_id AND j.in_flight < $6
             AND (j.status IN ('queued', 'running')
-                 OR (j.status = 'succeeded' AND c.phase = 'deliver'))
+                 OR (j.status = 'succeeded' AND c.phase = 'deliver' AND NOT j.delivery_withdrawn))
       )
     ORDER BY c.priority, c.deadline NULLS LAST, c.id
     LIMIT 1
@@ -1418,7 +1445,7 @@ bump AS (
     FROM pick
     WHERE j.id = pick.job_id AND j.in_flight < $6
       AND (j.status IN ('queued', 'running')
-           OR (j.status = 'succeeded' AND pick.phase = 'deliver'))
+           OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
     RETURNING j.id, j.kind, j.subject_ref, j.as_of, j.options
 )
 UPDATE dsr.tasks t
@@ -1458,7 +1485,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
              WHERE t.id = $1 AND t.lease_id = $2 AND t.status = 'leased'
                AND j.id = t.job_id
                AND (j.status IN ('queued', 'running')
-                    OR (j.status = 'succeeded' AND t.phase = 'deliver'))",
+                    OR (j.status = 'succeeded' AND t.phase = 'deliver' AND NOT j.delivery_withdrawn))",
             task.as_uuid(),
             lease_id.as_uuid(),
             expires(now, lease)?,
@@ -1686,7 +1713,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
              WHERE id IN (
                  SELECT t.id FROM dsr.tasks t JOIN dsr.jobs j ON j.id = t.job_id
                  WHERE t.status = 'queued' AND j.status NOT IN ('queued', 'running')
-                   AND NOT (j.status = 'succeeded' AND t.phase = 'deliver')
+                   AND NOT (j.status = 'succeeded' AND t.phase = 'deliver' AND NOT j.delivery_withdrawn)
                  FOR UPDATE OF t SKIP LOCKED
                  FOR SHARE OF j SKIP LOCKED
              )",
@@ -1849,16 +1876,21 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     async fn begin_blob_sweep(
         &self,
         sweep: BlobSweep,
+        hold: Duration,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
-        // The row lock serialises this with `resume_failed_assembly` and `retry_job`, which
-        // clear `finished_at` only while no sweep has begun.
+        // The row lock serialises this with `resume_failed_assembly`, which needs no sweep to
+        // have begun, and `retry_job`, which waits out `blob_sweep_until`. A sweep another
+        // worker holds is not reserved twice: its record would end the hold while this delete
+        // still ran.
         let begun = sqlx::query!(
-            "UPDATE dsr.jobs SET blob_sweep_begun = true, updated_at = $3
-             WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL",
+            "UPDATE dsr.jobs SET blob_sweep_begun = true, blob_sweep_until = $4, updated_at = $3
+             WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL
+               AND (blob_sweep_until IS NULL OR blob_sweep_until <= $3)",
             sweep.job.as_uuid(),
             i32::try_from(sweep.done).unwrap_or(i32::MAX),
             now,
+            expires(now, hold)?,
         )
         .execute(&self.pool)
         .await
@@ -1875,7 +1907,8 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         // Compared, not incremented blindly: two workers that ran the same sweep record it once.
         sqlx::query!(
             "UPDATE dsr.jobs
-             SET blob_sweeps = blob_sweeps + 1, blob_sweep_retry_at = NULL, updated_at = $3
+             SET blob_sweeps = blob_sweeps + 1, blob_sweep_retry_at = NULL,
+                 blob_sweep_until = NULL, updated_at = $3
              WHERE id = $1 AND blob_sweeps = $2 AND finished_at IS NOT NULL",
             sweep.job.as_uuid(),
             i32::try_from(sweep.done).unwrap_or(i32::MAX),
@@ -1895,7 +1928,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<(), StoreError> {
         let retry_at = expires(now, delay)?;
         sqlx::query!(
-            "UPDATE dsr.jobs SET blob_sweep_retry_at = $3
+            "UPDATE dsr.jobs SET blob_sweep_retry_at = $3, blob_sweep_until = NULL
              WHERE id = $1 AND blob_sweeps = $2",
             sweep.job.as_uuid(),
             i32::try_from(sweep.done).unwrap_or(i32::MAX),
@@ -2074,4 +2107,27 @@ async fn insert_new_task(
         level: task.level,
     };
     insert_task(tx, &locked.job, row, now).await
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::postgres::PgConnectOptions;
+
+    use super::*;
+
+    /// Pins two pools on one server, one naming no database: Postgres then connects to the
+    /// database named like the user, so the identity must say so, or a transaction from one
+    /// database could commit through a store on another.
+    #[tokio::test]
+    async fn an_omitted_database_is_the_users() {
+        let base = PgConnectOptions::new_without_pgpass()
+            .host("db.internal")
+            .port(5432)
+            .username("app");
+        let implicit = PgPool::connect_lazy_with(base.clone());
+        let explicit = PgPool::connect_lazy_with(base.clone().database("app"));
+        let other = PgPool::connect_lazy_with(base.database("reports"));
+        assert_eq!(database_of(&implicit), database_of(&explicit));
+        assert_ne!(database_of(&implicit), database_of(&other));
+    }
 }

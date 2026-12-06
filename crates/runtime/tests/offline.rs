@@ -62,6 +62,9 @@ struct FakeStore {
     commits: AtomicUsize,
     /// How long a commit holds its thread after it applied, as a slow acknowledgement would.
     commit_hold: Duration,
+    /// When set, heartbeats extend the lease until this count is above zero, and only then
+    /// answer with `beat`: a section must have started before its lease is lost or cancelled.
+    beat_after: Option<Arc<AtomicUsize>>,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -96,7 +99,19 @@ impl FakeStore {
             deferred: Mutex::new(Vec::new()),
             commits: AtomicUsize::new(0),
             commit_hold: Duration::ZERO,
+            beat_after: None,
         })
+    }
+
+    /// Answers heartbeats with `beat` only once `started` is above zero.
+    fn beat_once_started(
+        tasks: Vec<ClaimedTask>,
+        beat: Beat,
+        started: Arc<AtomicUsize>,
+    ) -> Arc<Self> {
+        let mut store = Arc::into_inner(Self::new(tasks, beat)).expect("sole owner");
+        store.beat_after = Some(started);
+        Arc::new(store)
     }
 
     fn slow_claims(tasks: Vec<ClaimedTask>, claim_delay: Duration) -> Arc<Self> {
@@ -161,6 +176,13 @@ impl JobStore for FakeStore {
         _now: OffsetDateTime,
     ) -> Result<Heartbeat, StoreError> {
         self.beats.fetch_add(1, Ordering::SeqCst);
+        if self
+            .beat_after
+            .as_ref()
+            .is_some_and(|started| started.load(Ordering::SeqCst) == 0)
+        {
+            return Ok(Heartbeat::Extended);
+        }
         match self.beat {
             Beat::Extend => {
                 // Like the real store, a lease that already ran out is not renewed.
@@ -249,6 +271,7 @@ impl JobStore for FakeStore {
     async fn begin_blob_sweep(
         &self,
         _sweep: BlobSweep,
+        _hold: Duration,
         _now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         Ok(true)
@@ -348,7 +371,7 @@ struct TestSection {
     active: AtomicUsize,
     peak: AtomicUsize,
     /// Extract calls started, never decremented: evidence that a stopped section ran at all.
-    started: AtomicUsize,
+    started: Arc<AtomicUsize>,
     /// When the last extract call ended, finished or dropped.
     stopped_at: Mutex<Option<Instant>>,
 }
@@ -364,7 +387,7 @@ impl TestSection {
             erase_policy,
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
-            started: AtomicUsize::new(0),
+            started: Arc::new(AtomicUsize::new(0)),
             stopped_at: Mutex::new(None),
         })
     }
@@ -638,20 +661,26 @@ async fn a_permanent_section_error_is_not_retried() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_lease_aborts_the_task_without_settling() {
     let section = TestSection::new(Behaviour::Pending);
+    // The heartbeat answers `Lost` only once the section is running, so the test sees a
+    // running section stopped, not one that never started.
     let h = start(
-        FakeStore::new(vec![extract_task(0)], Beat::Lost),
+        FakeStore::beat_once_started(
+            vec![extract_task(0)],
+            Beat::Lost,
+            Arc::clone(&section.started),
+        ),
         Arc::clone(&section),
         1,
         Duration::from_millis(100),
     );
-    h.until("heartbeat", |s| s.beats.load(Ordering::SeqCst) >= 1)
-        .await;
+    // Set only when an extract call that started has ended; the section never returns by
+    // itself, so it was stopped.
     h.until("the section to stop", |_| {
-        section.active.load(Ordering::SeqCst) == 0
+        section.stopped_at.lock().expect("lock").is_some()
     })
     .await;
-    // It ran and was stopped, not merely never started: the section never returns by itself.
     assert_eq!(section.started.load(Ordering::SeqCst), 1);
+    assert_eq!(section.active.load(Ordering::SeqCst), 0);
     let store = h.stop().await;
     assert!(store.calls().is_empty(), "calls: {:?}", store.calls());
 }
@@ -659,20 +688,26 @@ async fn a_lost_lease_aborts_the_task_without_settling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_job_aborts_the_task_without_settling() {
     let section = TestSection::new(Behaviour::Pending);
+    // The heartbeat answers `Cancelled` only once the section is running, so the test sees a
+    // running section stopped, not one that never started.
     let h = start(
-        FakeStore::new(vec![extract_task(0)], Beat::Cancelled),
+        FakeStore::beat_once_started(
+            vec![extract_task(0)],
+            Beat::Cancelled,
+            Arc::clone(&section.started),
+        ),
         Arc::clone(&section),
         1,
         Duration::from_millis(100),
     );
-    h.until("heartbeat", |s| s.beats.load(Ordering::SeqCst) >= 1)
-        .await;
+    // Set only when an extract call that started has ended; the section never returns by
+    // itself, so it was stopped.
     h.until("the section to stop", |_| {
-        section.active.load(Ordering::SeqCst) == 0
+        section.stopped_at.lock().expect("lock").is_some()
     })
     .await;
-    // It ran and was stopped, not merely never started: the section never returns by itself.
     assert_eq!(section.started.load(Ordering::SeqCst), 1);
+    assert_eq!(section.active.load(Ordering::SeqCst), 0);
     let store = h.stop().await;
     assert!(store.calls().is_empty(), "calls: {:?}", store.calls());
 }

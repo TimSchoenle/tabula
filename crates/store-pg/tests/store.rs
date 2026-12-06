@@ -1145,9 +1145,8 @@ async fn creating_a_job_wakes_a_waiting_worker() {
     let sleeper = {
         let store = Arc::clone(&store);
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
             store.wait_for_work(Duration::from_secs(20)).await;
-            started.elapsed()
+            std::time::Instant::now()
         })
     };
     // The job must commit after the waiter subscribed, or its notification goes to no one.
@@ -1155,8 +1154,11 @@ async fn creating_a_job_wakes_a_waiting_worker() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let listening: i64 = sqlx::query_scalar(
+                // `idle`: the LISTEN has finished, and in autocommit it is committed, which is
+                // when it takes effect. While it runs it shows as `active`.
                 "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND query ILIKE 'LISTEN%'",
+                 WHERE datname = current_database() AND query ILIKE 'LISTEN%'
+                   AND state = 'idle'",
             )
             .fetch_one(&pool)
             .await
@@ -1169,12 +1171,23 @@ async fn creating_a_job_wakes_a_waiting_worker() {
     })
     .await
     .expect("the waiter subscribes");
+    let before = std::time::Instant::now();
     store
         .create_job(new_job(JobKind::Export, 3), t0())
         .await
         .expect("create job");
-    let waited = sleeper.await.expect("waiter");
-    assert!(waited < Duration::from_secs(10), "woke after {waited:?}");
+    // Measured from the commit, so a slow setup cannot fail the test.
+    let created = std::time::Instant::now();
+    let woke = sleeper.await.expect("waiter");
+    assert!(
+        woke > before,
+        "the waiter returned before the job was created"
+    );
+    let waited = woke.saturating_duration_since(created);
+    assert!(
+        waited < Duration::from_secs(10),
+        "woke {waited:?} after the commit"
+    );
 }
 
 #[tokio::test]
@@ -1583,10 +1596,14 @@ async fn a_retry_after_the_blob_sweep_plans_the_export_again() {
     );
     assert!(
         store
-            .begin_blob_sweep(sweep, t0() + delay)
+            .begin_blob_sweep(sweep, Duration::from_secs(600), t0() + delay)
             .await
             .expect("begin")
     );
+    store
+        .record_blob_sweep(sweep, t0() + delay)
+        .await
+        .expect("record");
 
     assert!(store.retry_job(job, t0() + delay).await.expect("retry"));
     assert_eq!(phase_count(&pool, job, "extract").await, 0);
@@ -1608,10 +1625,49 @@ async fn a_retry_after_the_blob_sweep_plans_the_export_again() {
     // A sweep listed before the retry no longer applies.
     assert!(
         !store
-            .begin_blob_sweep(sweep, t0() + delay)
+            .begin_blob_sweep(sweep, Duration::from_secs(600), t0() + delay)
             .await
             .expect("begin")
     );
+}
+
+/// Pins a retry during a sweep's delete: the re-planned export writes its parts under the
+/// prefix being deleted, so the retry waits until the sweep is recorded or its hold runs out,
+/// and no second worker reserves the same sweep meanwhile.
+#[tokio::test]
+async fn a_retry_waits_for_a_sweep_still_deleting() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = failed_at_assembly(&store, "boom").await;
+    let delay = Duration::from_secs(60);
+    let hold = Duration::from_secs(600);
+    let sweep = BlobSweep { job, done: 0 };
+    let begun = t0() + delay;
+    assert!(
+        store
+            .begin_blob_sweep(sweep, hold, begun)
+            .await
+            .expect("begin")
+    );
+
+    let during = begun + Duration::from_secs(1);
+    assert_eq!(
+        store.retry_job(job, during).await,
+        Err(StoreError::Busy(job))
+    );
+    assert!(
+        !store
+            .begin_blob_sweep(sweep, hold, during)
+            .await
+            .expect("begin"),
+        "a held sweep was reserved twice"
+    );
+    assert_eq!(phase_count(&pool, job, "assemble").await, 1);
+
+    // A sweeper that died leaves the hold to run out.
+    let after = begun + hold + Duration::from_secs(1);
+    assert!(store.retry_job(job, after).await.expect("retry"));
+    assert_eq!(phase_count(&pool, job, "assemble").await, 0);
 }
 
 /// Pins the sweep listed before a retry: once the retry clears the job's end, the sweep is
@@ -1633,7 +1689,7 @@ async fn a_sweep_listed_before_a_retry_deletes_nothing() {
     assert!(store.retry_job(job, t0() + delay).await.expect("retry"));
     assert!(
         !store
-            .begin_blob_sweep(sweep, t0() + delay)
+            .begin_blob_sweep(sweep, Duration::from_secs(600), t0() + delay)
             .await
             .expect("begin"),
         "a retried job was reserved for deletion"

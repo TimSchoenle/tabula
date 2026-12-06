@@ -320,7 +320,8 @@ impl PgJobStore {
         Ok(())
     }
 
-    /// Purges a job's artifacts now and returns how many were, and cancels its queued delivery.
+    /// Purges a job's artifacts now and returns how many were, and withdraws its delivery: a
+    /// queued one is cancelled, a leased one is never retried or requeued.
     /// Dropping the wrapped keys makes the blobs unreadable at once; the sweeper deletes the
     /// blobs themselves.
     ///
@@ -354,11 +355,22 @@ impl PgJobStore {
         .await
         .map_err(backend)?
         .rows_affected();
-        // The subject must not be told about an export that can no longer be opened. A
-        // delivery already leased is past stopping.
+        // The subject must not be told about an export that can no longer be opened. A queued
+        // delivery is cancelled; a leased one loses its lease at its next heartbeat and is never
+        // retried or requeued, though a notification it is already sending cannot be recalled.
+        // The job row comes last: nothing that holds a job row may wait for a queued task.
         sqlx::query!(
             "UPDATE dsr.tasks SET status = 'cancelled', updated_at = $2
              WHERE job_id = $1 AND phase = 'deliver' AND status = 'queued'",
+            job.as_uuid(),
+            now,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query!(
+            "UPDATE dsr.jobs SET delivery_withdrawn = true, updated_at = $2
+             WHERE id = $1 AND kind = 'export' AND NOT delivery_withdrawn",
             job.as_uuid(),
             now,
         )

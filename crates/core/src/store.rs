@@ -27,6 +27,10 @@ pub enum StoreError {
     /// would leave it frozen with nothing to finish it.
     #[error("job {0} cannot be cancelled")]
     NotCancellable(JobId),
+    /// The job cannot change now, but can shortly: a blob sweep is still deleting its parts.
+    /// Try again later.
+    #[error("job {0} is busy; try again later")]
+    Busy(JobId),
 }
 
 /// A job to create. Its `Plan` task is enqueued in the same transaction.
@@ -266,7 +270,10 @@ pub trait JobStore: Send + Sync {
     /// cannot change the status any more. A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
     ///
     /// # Errors
-    /// [`StoreError::Corrupt`] when `done.next` holds a task for the wrong phase.
+    /// [`StoreError::Corrupt`] when `done.next` holds a task for the wrong phase, when the task
+    /// is a `Finalize` (it completes only through `complete_finalize`, in the host's
+    /// transaction, so the host's writes and the completion commit together), or when a
+    /// follow-up `Extract` or `Erase` task has no section.
     async fn complete(
         &self,
         task: TaskId,
@@ -278,7 +285,8 @@ pub trait JobStore: Send + Sync {
     /// Records a failed attempt. A [`FailureKind::Transient`] failure is retried with backoff
     /// until the attempts run out; a [`FailureKind::Permanent`] one, or the last attempt, fails
     /// the task and its job at once. On a job that already ended the task is cancelled instead,
-    /// except the `Deliver` task of a `Succeeded` export: it is retried like any other task, and
+    /// except the `Deliver` task of a `Succeeded` export that was not withdrawn (its artifacts
+    /// purged on request, see `end_subject_exports`): it is retried like any other task, and
     /// when it fails for good it fails alone, leaving the job `Succeeded` (the volumes exist and
     /// can be downloaded). A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
     async fn fail(
@@ -292,7 +300,7 @@ pub trait JobStore: Send + Sync {
 
     /// Returns a claimed task to the queue immediately, without counting the attempt. Used on
     /// shutdown. On a job that already ended the task is cancelled instead, except the `Deliver`
-    /// task of a `Succeeded` export, which is requeued. A stale lease token yields
+    /// task of a `Succeeded`, not withdrawn export, which is requeued. A stale lease token yields
     /// [`Settle::LeaseLost`] and writes nothing.
     async fn release(
         &self,
@@ -303,7 +311,8 @@ pub trait JobStore: Send + Sync {
 
     /// Repairs leases whose holder stopped heartbeating: expired leases are requeued, failed when
     /// their attempts ran out, and cancelled when their job has ended, except the `Deliver` task
-    /// of a `Succeeded` export, which is requeued or failed like the task of a running job.
+    /// of a `Succeeded`, not withdrawn export, which is requeued or failed like the task of a
+    /// running job.
     /// Hosts call this on a timer.
     async fn reap(&self, now: OffsetDateTime) -> Result<ReapReport, StoreError>;
 
@@ -318,9 +327,10 @@ pub trait JobStore: Send + Sync {
 
     /// Cancels `subject`'s export jobs that have not ended, cancels the failed ones so they are
     /// never resumed or retried, makes the artifacts of every one of them unreadable
-    /// (`purged_at` set, keys dropped) and cancels their queued deliveries. Returns every export
-    /// job of the subject, ended or not, so the caller can delete their blobs. A delivery
-    /// already leased may still run.
+    /// (`purged_at` set, keys dropped) and withdraws their deliveries: a queued one is cancelled,
+    /// a leased one is stopped at its next heartbeat and never retried or requeued. Returns
+    /// every export job of the subject, ended or not, so the caller can delete their blobs. A
+    /// notification a leased delivery is already sending cannot be recalled.
     async fn end_subject_exports(
         &self,
         subject: &SubjectRef,
@@ -384,9 +394,15 @@ pub trait JobStore: Send + Sync {
     /// retried or swept by another worker since it was listed; the caller then deletes nothing.
     /// Once reserved, the job never resumes from its parts, even if the delete fails and is
     /// retried.
+    ///
+    /// The reservation also holds the job for `hold`, until [`Self::record_blob_sweep`] or
+    /// [`Self::defer_blob_sweep`] ends it: no other worker reserves the same sweep, and a retry
+    /// that would write new parts under the same prefix waits. The caller must finish or abandon
+    /// its delete within `hold`.
     async fn begin_blob_sweep(
         &self,
         sweep: BlobSweep,
+        hold: Duration,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
 
