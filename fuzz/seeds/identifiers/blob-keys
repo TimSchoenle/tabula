@@ -1,0 +1,11 @@
+k:=jobs/0/sections/section-orders/part-00000.ndjson
+k:=jobs/../etc
+k:=/abs
+k:=a//b
+k:=.hidden
+k:=a/b.
+k:=a/con.txt
+k:=a/con1
+k:=a\\b
+k:=a..b
+k:=A

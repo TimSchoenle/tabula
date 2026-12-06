@@ -1,0 +1,48 @@
+# Tokens that sit on a rule boundary in the oracles' grammars, shared by every target. libFuzzer
+# splices these in whole instead of discovering them a byte at a time.
+
+# Directive kinds
+"\x0at:="
+"\x0as:="
+"\x0au:="
+"\x0aj:="
+"\x0aw:="
+"\x0an:="
+"\x0ac:="
+"\x0ak:="
+"\x0ap:="
+"\x0ad:="
+"\x0ag:"
+"\x0ar:="
+"\x0af:"
+"\x0ab:="
+"\x0ai:="
+"\x0ao:="
+"\x0ax:="
+"\x0aa:="
+"\x0ae:"
+
+# Name edges
+"default"
+"con"
+"nul"
+"com1"
+"lpt9"
+".."
+"//"
+"\\x00"
+"\\xc3\\xa9"
+"|"
+
+# Sizes around a 64 KiB chunk and its sealed form
+"65535"
+"65536"
+"65537"
+"65552"
+"65564"
+"18446744073709551615"
+
+# JSON
+"{\"tenant\":"
+"\"id\":"
+"null"

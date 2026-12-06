@@ -1,0 +1,8 @@
+s:=user-42
+s:= 
+s:=\t
+s:=\xc3\xa9
+u:=acme|user-1
+u:=ACME|user-1
+u:=acme| 
+u:=|x
