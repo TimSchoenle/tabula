@@ -35,7 +35,7 @@ stable, and the crates are not published: depend on a git tag.
 | Crate | Owns | I/O |
 |---|---|---|
 | `tabula-core` | types, the job and task state machine, the traits below, key validation | none |
-| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
+| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
 | `tabula-blob` | `BlobStore`: filesystem; with feature `s3`, any S3-compatible bucket | disk / HTTP |
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
@@ -57,8 +57,17 @@ stable, and the crates are not published: depend on a git tag.
 | `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
 | `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
 
-A host uses, but does not implement, `JobStore`, `ArtifactStore` and `RestrictionStore`
-(`tabula_store_pg::PgJobStore` implements all three), and `BlobStore` (`tabula_blob`).
+A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore` and
+`RestrictionStore` (`tabula_store_pg::PgJobStore` implements all four), and `BlobStore`
+(`tabula_blob`).
+
+### Download tickets
+
+A ticket is a short-lived, single-use bearer value for one download of one volume.
+`TicketHasher::mint` generates one and stores only its digest; `TicketHasher::redeem` consumes it.
+The digest is SHA-256 by default. `TicketScheme::hmac` keys it with a server-side secret, and a
+hasher built as `TicketHasher::new(current, Some(previous))` keeps redeeming tickets minted
+under the previous scheme, so keep the previous one for at least the longest ticket lifetime.
 
 ### Restrictions
 

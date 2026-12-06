@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tabula_blob::FsBlobStore;
 use tabula_core::{
-    BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, ErasePolicy, ExportPolicy, FailureKind,
-    Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStore, LeaseId, NewJob, Partition,
-    ReapReport, RowSink, Section, SectionEraser, SectionError, SectionInfo, SectionRegistry,
-    Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+    BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, CreateOutcome, ErasePolicy,
+    ExportPolicy, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStore, LeaseId,
+    NewJob, Partition, ReapReport, RowSink, Section, SectionEraser, SectionError, SectionInfo,
+    SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase,
+    WorkerId, WorkerProfile,
 };
 use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
@@ -150,6 +151,22 @@ impl FakeStore {
 impl JobStore for FakeStore {
     async fn create_job(&self, _job: NewJob, _now: OffsetDateTime) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    async fn create_job_unless_active(
+        &self,
+        _job: NewJob,
+        _now: OffsetDateTime,
+    ) -> Result<CreateOutcome, StoreError> {
+        Ok(CreateOutcome::Created)
+    }
+
+    async fn active_job(
+        &self,
+        _kind: JobKind,
+        _subject: &SubjectRef,
+    ) -> Result<Option<JobId>, StoreError> {
+        Ok(None)
     }
 
     async fn claim(

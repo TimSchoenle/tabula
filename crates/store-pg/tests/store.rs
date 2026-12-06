@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use tabula_core::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
-    JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError, SubjectRef,
-    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, WrappedKey,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat, JobId,
+    JobKind, JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError,
+    SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, WrappedKey,
 };
-use tabula_store_pg::{CreateOutcome, PgJobStore, PgStoreConfig};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
 const LEASE: Duration = Duration::from_secs(30);
@@ -1396,6 +1396,17 @@ async fn only_one_active_job_per_subject_and_kind_is_created() {
         }
     }
     assert_eq!(created, 1);
+    let first = SubjectRef::new("subject-1").expect("valid subject");
+    let active = store
+        .active_job(JobKind::Export, &first)
+        .await
+        .expect("active");
+    assert!(active.is_some());
+    assert_eq!(
+        store.active_job(JobKind::Erase, &first).await,
+        Ok(None),
+        "another kind has no active job yet"
+    );
 
     // Another kind, or another subject, is not blocked.
     let erase = new_job(JobKind::Erase, 3);
@@ -1442,6 +1453,10 @@ async fn only_one_active_job_per_subject_and_kind_is_created() {
         .expect("list");
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].record.id, next_id, "newest first");
+    assert_eq!(
+        store.active_job(JobKind::Export, &subject).await,
+        Ok(Some(next_id))
+    );
     assert_eq!(jobs[1].record.status, JobStatus::Cancelled);
 
     let summary = store

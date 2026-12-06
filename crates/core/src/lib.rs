@@ -15,6 +15,7 @@ pub mod restriction;
 pub mod section;
 pub mod state;
 pub mod store;
+pub mod ticket;
 
 pub use artifact::{
     ArtifactStore, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, artifact_prefix,
@@ -38,6 +39,11 @@ pub use section::{
 };
 pub use state::{TransitionError, job_transition, next_phase, task_transition};
 pub use store::{
-    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, FailureKind, Heartbeat, JobPart, JobRecord,
-    JobStore, NewJob, NewTask, PartRecord, ReapReport, Settle, StoreError, StoreTx,
+    BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat,
+    JobPart, JobRecord, JobStore, NewJob, NewTask, PartRecord, ReapReport, Settle, StoreError,
+    StoreTx,
+};
+pub use ticket::{
+    DownloadGrant, InvalidTicket, InvalidTicketDigest, MintOutcome, Minted, ShortTicketKey, Ticket,
+    TicketDigest, TicketHasher, TicketScheme, TicketStore, VolumeRef,
 };
