@@ -92,9 +92,9 @@ cost that separates them. Typical splits:
 
 ## Developing
 
-The checked queries in `tabula-store-pg` and its tests compile against `crates/store-pg/.sqlx/`, so a build
-needs no database. After changing a query or a migration, apply the migrations to a scratch
-database and regenerate:
+The checked queries in `tabula-store-pg` and its tests compile against `crates/store-pg/.sqlx/`,
+so a build needs no database, a consumer's included. After changing a query or a migration, apply
+the migrations to a scratch database and regenerate:
 
 ```sh
 cd crates/store-pg && DATABASE_URL=postgres://… cargo sqlx prepare -- --all-targets --all-features
