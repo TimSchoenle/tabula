@@ -364,14 +364,17 @@ mod tests {
     #[test]
     fn malformed_tickets_are_refused() {
         let good = Ticket::generate();
-        for bad in [
+        let cases = [
             String::new(),
             good.expose()[1..].to_owned(),
             format!("{}A", good.expose()),
             format!("{}=", &good.expose()[1..]),
             "!".repeat(TICKET_LEN),
-        ] {
-            assert_eq!(Ticket::parse(&bad).err(), Some(InvalidTicket), "{bad:?}");
+        ];
+        // Cases are named by index: they are derived from a live ticket, which stays out of
+        // test output.
+        for (case, bad) in cases.iter().enumerate() {
+            assert_eq!(Ticket::parse(bad).err(), Some(InvalidTicket), "case {case}");
         }
     }
 
