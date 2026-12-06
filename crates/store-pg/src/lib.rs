@@ -301,12 +301,12 @@ impl PgJobStore {
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task, Wait::Skip).await? else {
-            return Ok(false);
+            return abandon(tx, false).await;
         };
         let expired =
             locked.status == "leased" && locked.lease_expires_at.is_some_and(|at| at < now);
         if !expired {
-            return Ok(false);
+            return abandon(tx, false).await;
         }
         if !locked.runnable() {
             cancel_leased(&mut tx, task, &locked, now).await?;
@@ -329,6 +329,14 @@ impl PgJobStore {
         tx.commit().await.map_err(backend)?;
         Ok(true)
     }
+}
+
+/// Rolls back a transaction that has nothing to commit, and returns `value`. Dropping it instead
+/// leaves the rollback to sqlx, which runs it only when the connection is next used: until then
+/// the transaction's row locks stay, and a `SKIP LOCKED` claim passes those rows over.
+async fn abandon<T>(tx: Transaction<'_, Postgres>, value: T) -> Result<T, StoreError> {
+    tx.rollback().await.map_err(backend)?;
+    Ok(value)
 }
 
 #[expect(
@@ -1163,10 +1171,11 @@ impl PgJobStore {
         .await
         .map_err(backend)?;
         let Some(failed) = failed else {
-            return Ok(false);
+            return abandon(tx, false).await;
         };
         let export = failed.kind == JobKind::Export.as_str();
         if export && failed.blob_sweep_until.is_some_and(|until| until > now) {
+            tx.rollback().await.map_err(backend)?;
             return Err(StoreError::Busy(job));
         }
         if export && failed.blob_sweep_begun {
@@ -1675,10 +1684,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         };
         if !locked.owned_by(lease_id) {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         }
         // A job cancelled while its volumes were written must not end up with artifacts: the
         // worker is told the lease is gone, so it deletes them.
@@ -1764,10 +1773,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         };
         if !locked.owned_by(lease_id) {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         }
         if !locked.runnable() {
             // Requeueing would strand the task: the claim never takes tasks of an ended job.
@@ -1802,10 +1811,10 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
     ) -> Result<Settle, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         };
         if !locked.owned_by(lease_id) {
-            return Ok(Settle::LeaseLost);
+            return abandon(tx, Settle::LeaseLost).await;
         }
         if locked.runnable() {
             requeue(&mut tx, task.as_uuid(), &locked, None, now, now).await?;
