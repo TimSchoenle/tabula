@@ -17,9 +17,11 @@ TLS and proxies never pass through this crate.
   them with an error, and `PageSource::map` drops fields before they reach the export.
 - `time_windows`: splits `[from, as_of)` into partitions, so a failed partition is cheap to redo.
 - `ApiEraser` for `ErasePolicy::Processor`, in three shapes: a synchronous delete, a delete by
-  query, and an asynchronous erasure job that defers the verify task (without spending attempts)
-  until the job is done or the job's deadline passes. Requests carry an idempotency key made of
-  the job and the section, so a replay reuses the processor's job.
+  query, and an asynchronous erasure job that defers the erase task (without spending attempts)
+  until the job is done or the job's deadline passes, so dependent erasers wait for it. Requests
+  carry an idempotency key made of the job and the section, so a replay reuses the processor's
+  job; the job shape refuses to run without one unless the processor deduplicates starts itself
+  (`EraseShape::replay_safe_start`).
 - `metrics`: `tabula_api_requests_total`, `tabula_api_request_duration_seconds`,
   `tabula_api_rate_limit_wait_seconds`.
 

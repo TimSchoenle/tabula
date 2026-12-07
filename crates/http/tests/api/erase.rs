@@ -152,15 +152,22 @@ async fn starts_a_job_once_and_defers_until_it_is_done() {
         ),
     );
     let fixture = Fixture::new();
-    for attempt in [1, 2] {
-        assert_eq!(
-            eraser
-                .erase(&fixture.erase(attempt), &fixture.partition)
-                .await
-                .expect("started"),
-            0
-        );
-    }
+    // The first attempt starts the job and finds it pending: the task is deferred, so erasers
+    // that run after this section wait.
+    let pending = eraser
+        .erase(&fixture.erase(1), &fixture.partition)
+        .await
+        .expect_err("still running");
+    assert_eq!(pending.kind, SectionErrorKind::NotReady);
+    assert_eq!(pending.retry_after, Some(Duration::from_mins(10)));
+    // The deferred task starts again under the same key and finds the job done.
+    assert_eq!(
+        eraser
+            .erase(&fixture.erase(1), &fixture.partition)
+            .await
+            .expect("done"),
+        0
+    );
     let keys: Vec<_> = transport
         .requests()
         .iter()
@@ -173,14 +180,71 @@ async fn starts_a_job_once_and_defers_until_it_is_done() {
         keys[0].to_str().expect("ascii"),
         format!("tabula-{}-billing", fixture.job)
     );
-
-    let pending = eraser
-        .verify_erased(&fixture.erase(1))
-        .await
-        .expect_err("still running");
-    assert_eq!(pending.kind, SectionErrorKind::NotReady);
-    assert_eq!(pending.retry_after, Some(Duration::from_mins(10)));
     assert!(eraser.verify_erased(&fixture.erase(1)).await.expect("done"));
+}
+
+fn job_shape() -> EraseShape {
+    EraseShape::job(
+        |client, _cx| client.request(Method::POST, "erasures?customer=cus_1", "/erasures"),
+        |client, _cx| client.request(Method::GET, "erasures?customer=cus_1", "/erasures"),
+        |_response| Ok(JobState::Done),
+        Duration::from_mins(10),
+    )
+}
+
+#[tokio::test]
+async fn refuses_to_start_a_job_that_a_replay_could_start_twice() {
+    let transport = MockTransport::new(|_| Ok(mock::json(200, &json!({}))));
+    let fixture = Fixture::new();
+    let unkeyed = || settings().with_idempotency_header(None);
+
+    let eraser = ApiEraser::new(api_client(unkeyed(), &transport), job_shape());
+    let refused = eraser
+        .erase(&fixture.erase(1), &fixture.partition)
+        .await
+        .expect_err("no replay protection");
+    assert_eq!(refused.kind, SectionErrorKind::Permanent);
+    assert!(transport.requests().is_empty(), "nothing was sent");
+
+    let eraser = ApiEraser::new(
+        api_client(unkeyed(), &transport),
+        job_shape().replay_safe_start(),
+    );
+    assert_eq!(
+        eraser
+            .erase(&fixture.erase(1), &fixture.partition)
+            .await
+            .expect("the processor deduplicates"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn retries_a_page_whose_records_are_all_already_gone() {
+    let transport = MockTransport::new(|request| {
+        Ok(if request.method() == Method::GET {
+            mock::json(200, &json!({ "data": [{ "id": "stale" }] }))
+        } else {
+            mock::status(404)
+        })
+    });
+    let eraser = ApiEraser::new(
+        api_client(settings(), &transport),
+        EraseShape::by_query(
+            |client, _cx| client.request(Method::GET, "contacts?owner=cus_1", "/contacts"),
+            "/data",
+            "/id",
+            |client, _cx, id| {
+                client.request(Method::DELETE, &format!("contacts/{id}"), "/contacts/{id}")
+            },
+        ),
+    );
+    let fixture = Fixture::new();
+    let lagging = eraser
+        .erase(&fixture.erase(1), &fixture.partition)
+        .await
+        .expect_err("a lagging list is not the end");
+    assert_eq!(lagging.kind, SectionErrorKind::Transient);
 }
 
 #[tokio::test]

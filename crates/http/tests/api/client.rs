@@ -250,3 +250,76 @@ async fn paces_requests_with_the_rate_limiter() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn takes_a_rate_limit_token_for_every_redirect_hop() {
+    let (transport, calls) = counting(vec![
+        redirect("/v1/elsewhere"),
+        mock::status(200),
+        redirect("/v1/elsewhere"),
+        mock::status(200),
+    ]);
+    let rate = RateSettings::new(
+        NonZeroU32::new(20).expect("non-zero"),
+        NonZeroU32::new(1).expect("non-zero"),
+    );
+    let client = api_client(
+        settings().with_rate(Some(rate)).with_follow_redirects(true),
+        &transport,
+    );
+    let started = Instant::now();
+    for _ in 0..2 {
+        let request = client
+            .request(Method::GET, "items", "/items")
+            .expect("request");
+        client.send(request).await.expect("followed");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    // Four wire requests: one at once, then three at 50 ms intervals.
+    assert!(
+        started.elapsed() >= Duration::from_millis(140),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn debug_output_leaves_out_subject_data() {
+    let transport = MockTransport::new(|_| Ok(mock::status(200)));
+    let client = api_client(settings(), &transport);
+    let request = client
+        .request(
+            Method::POST,
+            "customers/alice@example.test",
+            "/customers/{id}",
+        )
+        .expect("request")
+        .query(&[("email", "alice@example.test")])
+        .header(
+            header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer secret-token"),
+        )
+        .json(&json!({ "email": "alice@example.test" }));
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("alice"), "{shown}");
+    assert!(!shown.contains("secret-token"), "{shown}");
+    assert!(shown.contains("/customers/{id}"), "{shown}");
+
+    let error = TransportError::with_source(
+        tabula_http::TransportErrorKind::Connect,
+        std::io::Error::other("connect to https://api.example/v1/customers/alice@example.test"),
+    );
+    assert!(!format!("{error:?}").contains("alice"));
+
+    let page = tabula_http::Page {
+        items: vec![json!({ "email": "alice@example.test" })],
+        next: Some("alice@example.test".to_owned()),
+    };
+    assert!(!format!("{page:?}").contains("alice"));
+
+    let source = tabula_http::sources::CursorField::new(
+        "customers/alice@example.test/charges",
+        "/customers/{id}/charges",
+    );
+    assert!(!format!("{source:?}").contains("alice"));
+}

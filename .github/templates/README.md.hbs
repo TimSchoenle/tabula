@@ -256,8 +256,8 @@ through its API with `tabula-http`. The host wraps its own HTTP client as a `Tra
 calls `Paginator::run` inside `Section::extract`. Every URL the API returns is pinned to the base
 URL's origin, and errors name the method and path template only. A section whose processor
 erases the data declares `ErasePolicy::Processor { name }`, registers an `ApiEraser` (a
-synchronous delete, a delete by query, or an asynchronous erasure job that defers verification
-until the processor reports it done), and the export README names the processor. See
+synchronous delete, a delete by query, or an asynchronous erasure job whose erase task is
+deferred until the processor reports it done), and the export README names the processor. See
 [crates/http/README.md](crates/http/README.md).
 
 ### Configuration

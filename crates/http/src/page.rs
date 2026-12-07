@@ -1,6 +1,7 @@
 //! Walking a paginated API to its end.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::hash::Hash;
 
 use tabula_core::{ExtractContext, RowSink, SectionError};
@@ -8,12 +9,24 @@ use tabula_core::{ExtractContext, RowSink, SectionError};
 use crate::client::{ApiClient, ApiRequest, ApiResponse};
 
 /// One page of items, and the cursor of the next page; `None` ends the walk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` shows only the item count and whether a next page exists: items are the
+/// processor's records before [`PageSource::map`] trims them, and cursors may hold subject data.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Page<C> {
     /// The page's items, in order.
     pub items: Vec<serde_json::Value>,
     /// Where the next page starts.
     pub next: Option<C>,
+}
+
+impl<C> fmt::Debug for Page<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Page")
+            .field("items", &self.items.len())
+            .field("has_next", &self.next.is_some())
+            .finish()
+    }
 }
 
 /// How one paginated endpoint is asked and read. [`crate::sources`] has the common shapes.

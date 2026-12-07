@@ -47,8 +47,8 @@ pub enum TransportErrorKind {
 ///
 /// The client never puts the source error into a [`SectionError`](tabula_core::SectionError)
 /// message, since a host error may quote the URL and with it subject data; it is kept for the
-/// host's own logs.
-#[derive(Debug)]
+/// host's own logs, through [`Error::source`]; `Debug` shows only the kind and whether a
+/// source is present.
 pub struct TransportError {
     kind: TransportErrorKind,
     source: Option<Box<dyn Error + Send + Sync>>,
@@ -76,6 +76,15 @@ impl TransportError {
     #[must_use]
     pub const fn kind(&self) -> TransportErrorKind {
         self.kind
+    }
+}
+
+impl fmt::Debug for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportError")
+            .field("kind", &self.kind)
+            .field("has_source", &self.source.is_some())
+            .finish()
     }
 }
 

@@ -90,11 +90,13 @@ pub async fn is_gone(
 ///
 /// Lists a page of the subject's records, deletes each by the id at `id` (a JSON pointer into
 /// each item), and returns how many it deleted. The runtime calls the eraser until it returns 0,
-/// so an empty list ends the erasure.
+/// so 0 means the list came back empty: nothing is left to delete.
 ///
 /// # Errors
-/// The client's error, a permanent one for an item without a string or number id, or the first
-/// failed delete's error.
+/// The client's error, a permanent one for an item without a string or number id, the first
+/// failed delete's error, or a transient one when the page listed records but every delete
+/// answered 404 or 410. That listing lags the deletes; reporting 0 would end the erasure with
+/// records further on still in place, so the task is retried instead, within its attempts.
 pub async fn delete_page<F>(
     client: &ApiClient,
     list: ApiRequest,
@@ -106,8 +108,10 @@ where
     F: Fn(&str) -> Result<ApiRequest, SectionError>,
 {
     let response = client.send(list).await?;
+    let listed = items_at(&response, items)?;
+    let count = listed.len();
     let mut deleted = 0;
-    for item in items_at(&response, items)? {
+    for item in listed {
         let key = match item.pointer(id) {
             Some(serde_json::Value::String(key)) => key.clone(),
             Some(serde_json::Value::Number(key)) => key.to_string(),
@@ -119,6 +123,12 @@ where
             }
         };
         deleted += delete(client, delete_one(&key)?).await?;
+    }
+    if deleted == 0 && count > 0 {
+        return Err(SectionError::transient(format!(
+            "{}: listed {count} records, all already gone; the listing lags the deletes",
+            response.endpoint()
+        )));
     }
     Ok(deleted)
 }
@@ -216,6 +226,7 @@ enum Kind {
         poll: RequestFn,
         state: JobStateFn,
         interval: Duration,
+        replay_safe: bool,
     },
 }
 
@@ -256,8 +267,9 @@ impl EraseShape {
     /// A batch delete by query. `erase` lists a page with `list`, deletes each item by its id at
     /// `id` with `delete`, and reports the count, so the runtime asks again until a page lists
     /// nothing or every delete answers 404 or 410; `verify_erased` sends `list` again, whose
-    /// list at `items` must be empty. A processor whose list lags its deletes is asked again
-    /// until it catches up, within the section's timeout.
+    /// list at `items` must be empty. A page whose deletes all answer 404 or 410 fails the
+    /// attempt as transient (see [`delete_page`]), so a processor whose list lags its deletes
+    /// is asked again within the task's attempts.
     pub fn by_query<L, D>(
         list: L,
         items: impl Into<String>,
@@ -284,11 +296,19 @@ impl EraseShape {
         }
     }
 
-    /// An asynchronous erasure job. `erase` starts it with `start` under the idempotency key
-    /// and reports 0; `verify_erased` sends `poll` and reads it with `state`, deferring the task
-    /// while the job runs (by the response's `Retry-After`, else `interval`) until the job's
-    /// deadline. Nothing is stored locally, so `poll` must find the job from the subject or the
-    /// key alone.
+    /// An asynchronous erasure job.
+    ///
+    /// `erase` starts it with `start` under the idempotency key, then sends `poll` and reads it
+    /// with `state`. While the job runs, the erase task is deferred (by the response's
+    /// `Retry-After`, else `interval`, spending no attempt) and starts again later, so erasers
+    /// that declare this section in [`SectionEraser::after`] wait for the processor to finish.
+    /// Each deferral sends `start` again under the same key, so the processor must keep the key
+    /// for at least as long as its jobs run. `verify_erased` polls once more. Nothing is stored
+    /// locally, so `poll` must find the job from the subject or the key alone.
+    ///
+    /// A replayed start must not begin a second job, so `erase` refuses to run without a
+    /// configured [`ApiSettings::idempotency_header`](crate::ApiSettings::idempotency_header),
+    /// unless [`EraseShape::replay_safe_start`] says the processor deduplicates starts itself.
     pub fn job<S, P, R>(start: S, poll: P, state: R, interval: Duration) -> Self
     where
         S: Fn(&ApiClient, &EraseContext<'_>) -> Result<ApiRequest, SectionError>
@@ -307,8 +327,20 @@ impl EraseShape {
                 poll: Box::new(poll),
                 state: Box::new(state),
                 interval,
+                replay_safe: false,
             },
         }
+    }
+
+    /// Declares that the job shape's `start` request is safe to replay without an idempotency
+    /// header, because the processor deduplicates it another way (a deterministic key in the
+    /// body, one job per subject). Other shapes ignore it.
+    #[must_use]
+    pub const fn replay_safe_start(mut self) -> Self {
+        if let Kind::Job { replay_safe, .. } = &mut self.kind {
+            *replay_safe = true;
+        }
+        self
     }
 }
 
@@ -374,8 +406,23 @@ impl SectionEraser for ApiEraser {
                 })
                 .await
             }
-            Kind::Job { start, .. } => {
+            Kind::Job {
+                start,
+                poll,
+                state,
+                interval,
+                replay_safe,
+            } => {
+                if client.idempotency_header().is_none() && !replay_safe {
+                    return Err(SectionError::permanent(format!(
+                        "{}: an erasure job needs an idempotency header, or a start the \
+                         processor deduplicates (EraseShape::replay_safe_start)",
+                        client.section()
+                    )));
+                }
                 start_job(client, cx, start(client, cx)?).await?;
+                // Pending defers this task, so dependent erasers start only once the job is done.
+                poll_job(client, poll(client, cx)?, state, *interval).await?;
                 Ok(0)
             }
         }

@@ -4,6 +4,7 @@
 //! logged) and a path template that names it in logs and errors.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::num::NonZeroU32;
 
 use http::{HeaderMap, Method, header};
@@ -32,7 +33,7 @@ pub fn items_at(
 }
 
 /// `?offset=N&limit=L`: pages of `limit` items; a shorter page is the last.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OffsetLimit {
     path: String,
     template: Cow<'static, str>,
@@ -122,7 +123,7 @@ impl PageSource for OffsetLimit {
 
 /// An opaque token in the body (`{"data": [...], "next_cursor": "abc"}`), sent back as a query
 /// parameter. A missing, `null` or empty token ends the walk.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CursorField {
     path: String,
     template: Cow<'static, str>,
@@ -214,7 +215,7 @@ impl PageSource for CursorField {
 
 /// RFC 8288 `Link: <url>; rel="next"`. The next URL must stay on the client's origin; the
 /// client refuses it otherwise.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LinkHeader {
     path: String,
     template: Cow<'static, str>,
@@ -276,6 +277,21 @@ impl PageSource for LinkHeader {
         Ok(Page { items, next })
     }
 }
+
+// The resolved paths may hold subject data; Debug shows the template only.
+macro_rules! debug_template {
+    ($($source:ident),*) => {$(
+        impl fmt::Debug for $source {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($source))
+                    .field("template", &self.template)
+                    .finish_non_exhaustive()
+            }
+        }
+    )*};
+}
+
+debug_template!(OffsetLimit, CursorField, LinkHeader);
 
 /// A `Link` header that cannot be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -341,25 +357,78 @@ fn split_links(text: &str) -> Result<Vec<Link<'_>>, MalformedLink> {
     Ok(links)
 }
 
-/// Whether the parameters carry `rel` with the relation type `next`.
+/// Whether the parameters carry `rel` with the relation type `next` and no `anchor`.
+///
+/// Parameters are split on `;` only outside quoted strings. RFC 8288 section 3.2 has an
+/// application that does not apply `anchor` ignore the whole link, so an anchored link is never
+/// followed. Only the first `rel` counts (section 3.3).
 fn is_next(params: &str) -> Result<bool, MalformedLink> {
-    for param in params.split(';').map(str::trim).filter(|p| !p.is_empty()) {
-        let Some((name, value)) = param.split_once('=') else {
-            continue;
+    let mut next = None;
+    for param in split_params(params)? {
+        let (name, value) = match param.split_once('=') {
+            Some((name, value)) => (name.trim(), value.trim()),
+            None => (param.trim(), ""),
         };
-        if !name.trim().eq_ignore_ascii_case("rel") {
-            continue;
+        if name.eq_ignore_ascii_case("anchor") {
+            return Ok(false);
         }
-        let value = value.trim();
-        let value = match value.strip_prefix('"') {
-            Some(inner) => inner.strip_suffix('"').ok_or(MalformedLink)?,
-            None => value,
-        };
-        return Ok(value
-            .split_ascii_whitespace()
-            .any(|relation| relation.eq_ignore_ascii_case("next")));
+        if next.is_none() && name.eq_ignore_ascii_case("rel") {
+            let value = unquote(value)?;
+            next = Some(
+                value
+                    .split_ascii_whitespace()
+                    .any(|relation| relation.eq_ignore_ascii_case("next")),
+            );
+        }
     }
-    Ok(false)
+    Ok(next.unwrap_or(false))
+}
+
+/// Splits link parameters on `;` outside quoted strings, dropping empty ones.
+fn split_params(params: &str) -> Result<Vec<&str>, MalformedLink> {
+    let mut parts = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (index, c) in params.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == ';' && !quoted {
+            parts.push(&params[start..index]);
+            start = index + 1;
+        }
+    }
+    if quoted {
+        return Err(MalformedLink);
+    }
+    parts.push(&params[start..]);
+    Ok(parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect())
+}
+
+/// A parameter value without its quotes, with quoted-pair escapes resolved.
+fn unquote(value: &str) -> Result<Cow<'_, str>, MalformedLink> {
+    let Some(inner) = value.strip_prefix('"') else {
+        return Ok(Cow::Borrowed(value));
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next().ok_or(MalformedLink)?),
+            '"' if chars.as_str().is_empty() => return Ok(Cow::Owned(out)),
+            '"' => return Err(MalformedLink),
+            other => out.push(other),
+        }
+    }
+    Err(MalformedLink)
 }
 
 #[cfg(test)]
@@ -394,6 +463,19 @@ mod tests {
         );
         assert_eq!(link(r#"<?page=1>; rel="prev""#), Ok(None));
         assert_eq!(
+            link(r#"</v1/items?page=2>; title="page; rel=prev"; rel="next""#),
+            Ok(Some("https://api.example/v1/items?page=2".to_owned()))
+        );
+        assert_eq!(
+            link(r#"<?page=2>; rel="n\ext""#),
+            Ok(Some("https://api.example/v1/items?page=2".to_owned()))
+        );
+        assert_eq!(
+            link(r#"</v1/other?page=2>; rel=next; anchor="/v1/other""#),
+            Ok(None)
+        );
+        assert_eq!(link("<?page=2>; rel=prev; rel=next"), Ok(None));
+        assert_eq!(
             link(r#"<?page=2>; REL="NEXT""#).map(|u| u.is_some()),
             Ok(true)
         );
@@ -406,6 +488,7 @@ mod tests {
             "<unclosed; rel=next",
             r#"<?p=2>; rel="next"#,
             r#"<?p=2>; title="open, rel=next"#,
+            r#"<?p=2>; rel="next"x"#,
         ] {
             assert_eq!(link(malformed), Err(MalformedLink), "{malformed:?}");
         }

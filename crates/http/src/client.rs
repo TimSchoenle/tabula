@@ -25,13 +25,25 @@ const MAX_REDIRECTS: u32 = 5;
 ///
 /// The URL may hold subject data (an id in the path, an email address in the query); only the
 /// `template` is ever logged or put in an error message.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ApiRequest {
     method: Method,
     url: Url,
     template: Cow<'static, str>,
     headers: HeaderMap,
     body: Bytes,
+}
+
+impl fmt::Debug for ApiRequest {
+    // Neither the URL, the header values nor the body: all may hold subject data or credentials.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiRequest")
+            .field("method", &self.method)
+            .field("template", &self.template)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApiRequest {
@@ -391,8 +403,10 @@ impl ApiClient {
     }
 
     /// One try, following redirects when allowed.
+    ///
+    /// Every hop takes a rate-limit token, and all hops share one
+    /// [`ApiSettings::timeout`](crate::ApiSettings::timeout) budget.
     async fn once(&self, request: &ApiRequest) -> Result<ApiResponse, SectionError> {
-        self.wait_for_rate().await;
         let label = Endpoint {
             section: &self.inner.section,
             method: &request.method,
@@ -402,10 +416,13 @@ impl ApiClient {
         let mut url = request.url.clone();
         let mut method = request.method.clone();
         let mut hops = 0;
+        let mut deadline = None;
         loop {
+            self.wait_for_rate().await;
             let started = Instant::now();
-            let outcome = tokio::time::timeout(
-                self.inner.settings.timeout,
+            let deadline = *deadline.get_or_insert(started + self.inner.settings.timeout);
+            let outcome = tokio::time::timeout_at(
+                deadline.into(),
                 self.exchange(&method, &url, request, &label),
             )
             .await;
