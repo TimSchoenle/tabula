@@ -1,4 +1,5 @@
-//! A streaming ZIP64 writer: DEFLATE entries with data descriptors, so it never seeks back.
+//! A streaming ZIP64 writer: DEFLATE entries with data descriptors, so it never seeks back, and
+//! optionally encrypted with AE-2 (see `aes_zip.rs`).
 //!
 //! Only the framing is written here; compression and CRC-32 come from `flate2`.
 
@@ -6,8 +7,13 @@ use std::io::{self, Write as _};
 
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
+use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
 use time::OffsetDateTime;
 
+use crate::aes_zip::{self, EntryCipher, METHOD_AES, VERSION_AES};
+
+/// General-purpose flag: the entry is encrypted.
+const FLAG_ENCRYPTED: u16 = 1;
 /// General-purpose flags: sizes and CRC follow the data in a descriptor.
 const FLAG_DESCRIPTOR: u16 = 1 << 3;
 const METHOD_DEFLATE: u16 = 8;
@@ -21,9 +27,11 @@ const ZIP64_EXTRA: u16 = 0x0001;
 const U16_MAX: u64 = 0xFFFF;
 const U32_MAX: u64 = 0xFFFF_FFFF;
 
-/// Most bytes one entry adds to an archive besides its data: both headers, with their ZIP64
-/// fields, and the descriptor. The name is stored twice and comes on top.
-const ENTRY_OVERHEAD: u64 = 30 + 20 + 24 + 46 + 28;
+/// Most bytes one entry adds to an archive besides its data: both headers, with their ZIP64 and
+/// AE-2 fields, the AE-2 salt, verifier and MAC, and the descriptor. The name is stored twice and
+/// comes on top.
+const ENTRY_OVERHEAD: u64 =
+    30 + 20 + 24 + 46 + 28 + 2 * aes_zip::EXTRA_LEN as u64 + aes_zip::DATA_OVERHEAD;
 /// The end records, ZIP64 ones included.
 pub(crate) const END_OVERHEAD: u64 = 56 + 20 + 22;
 
@@ -63,6 +71,7 @@ pub(crate) const DEFAULT_LEVEL: u32 = 6;
 
 struct Entry {
     name: String,
+    encrypted: bool,
     offset: u64,
     crc: u32,
     compressed: u64,
@@ -78,6 +87,7 @@ struct Open {
     compressed: u64,
     crc: Crc,
     deflate: DeflateEncoder<Vec<u8>>,
+    cipher: Option<EntryCipher>,
 }
 
 /// Writes one archive, appending each call's bytes to the caller's buffer.
@@ -88,6 +98,8 @@ pub(crate) struct ZipWriter {
     offset: u64,
     entries: Vec<Entry>,
     open: Option<Open>,
+    /// The AE-2 password every entry is encrypted with, as the bytes of its text.
+    password: Option<SecretSlice<u8>>,
 }
 
 impl ZipWriter {
@@ -101,7 +113,16 @@ impl ZipWriter {
             offset: 0,
             entries: Vec::new(),
             open: None,
+            password: None,
         }
+    }
+
+    /// Encrypts every entry with AE-2 under `password`.
+    pub(crate) fn with_password(mut self, password: &SecretString) -> Self {
+        self.password = Some(SecretSlice::from(
+            password.expose_secret().as_bytes().to_vec(),
+        ));
+        self
     }
 
     /// Starts an entry of `size` uncompressed bytes.
@@ -111,12 +132,14 @@ impl ZipWriter {
         }
         let name_len = u16::try_from(name.len())
             .map_err(|_| io::Error::other("the zip entry name is too long"))?;
-        let zip64 = self.options.force_zip64 || deflate_bound(size) >= U32_MAX;
+        let encrypted = self.password.is_some();
+        let stored = deflate_bound(size).saturating_add(aes_zip::DATA_OVERHEAD);
+        let zip64 = self.options.force_zip64 || stored >= U32_MAX;
         let before = out.len();
         put32(out, 0x0403_4b50);
-        put16(out, version(zip64));
-        put16(out, FLAG_DESCRIPTOR);
-        put16(out, METHOD_DEFLATE);
+        put16(out, version(zip64, encrypted));
+        put16(out, flags(encrypted));
+        put16(out, method(encrypted));
         put16(out, self.dos_time);
         put16(out, self.dos_date);
         put32(out, 0);
@@ -125,7 +148,9 @@ impl ZipWriter {
         put32(out, size_field);
         put32(out, size_field);
         put16(out, name_len);
-        put16(out, if zip64 { 20 } else { 0 });
+        let zip64_len = if zip64 { 20 } else { 0 };
+        let aes_len = if encrypted { aes_zip::EXTRA_LEN } else { 0 };
+        put16(out, zip64_len + aes_len);
         out.extend_from_slice(name.as_bytes());
         if zip64 {
             put16(out, ZIP64_EXTRA);
@@ -133,14 +158,24 @@ impl ZipWriter {
             put64(out, 0);
             put64(out, 0);
         }
+        if encrypted {
+            aes_zip::put_extra(out, METHOD_DEFLATE);
+        }
+        // The salt and password verifier open the entry's data.
+        let data_start = out.len();
+        let cipher = self
+            .password
+            .as_ref()
+            .map(|password| EntryCipher::begin(password.expose_secret(), out));
         self.open = Some(Open {
             name: name.to_owned(),
             offset: self.offset,
             zip64,
             size: 0,
-            compressed: 0,
+            compressed: appended(out, data_start),
             crc: Crc::new(),
             deflate: DeflateEncoder::new(Vec::new(), Compression::new(self.options.level)),
+            cipher,
         });
         self.offset += appended(out, before);
         Ok(())
@@ -153,6 +188,9 @@ impl ZipWriter {
         open.size += u64::try_from(data.len()).unwrap_or(u64::MAX);
         open.deflate.write_all(data)?;
         let produced = open.deflate.get_mut();
+        if let Some(cipher) = &mut open.cipher {
+            cipher.apply(produced);
+        }
         let len = u64::try_from(produced.len()).unwrap_or(u64::MAX);
         out.append(produced);
         open.compressed += len;
@@ -164,11 +202,18 @@ impl ZipWriter {
     pub(crate) fn end(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         let open = self.open.take().ok_or_else(no_entry)?;
         let before = out.len();
-        let tail = open.deflate.finish()?;
+        let mut tail = open.deflate.finish()?;
+        let encrypted = open.cipher.is_some();
+        if let Some(mut cipher) = open.cipher {
+            cipher.apply(&mut tail);
+            cipher.finish(&mut tail);
+        }
         let compressed = open.compressed + u64::try_from(tail.len()).unwrap_or(u64::MAX);
         out.extend_from_slice(&tail);
+        // AE-2 records no CRC: the MAC authenticates the data instead.
+        let crc = if encrypted { 0 } else { open.crc.sum() };
         put32(out, 0x0807_4b50);
-        put32(out, open.crc.sum());
+        put32(out, crc);
         if open.zip64 {
             put64(out, compressed);
             put64(out, open.size);
@@ -185,8 +230,9 @@ impl ZipWriter {
         self.offset += appended(out, before);
         self.entries.push(Entry {
             name: open.name,
+            encrypted,
             offset: open.offset,
-            crc: open.crc.sum(),
+            crc,
             compressed,
             size: open.size,
             zip64: open.zip64,
@@ -252,12 +298,12 @@ impl ZipWriter {
         } else {
             offset.unwrap_or(u32::MAX)
         };
-        let version = version(!extra.is_empty());
+        let version = version(!extra.is_empty(), entry.encrypted);
         put32(out, 0x0201_4b50);
         put16(out, MADE_BY_UNIX | version);
         put16(out, version);
-        put16(out, FLAG_DESCRIPTOR);
-        put16(out, METHOD_DEFLATE);
+        put16(out, flags(entry.encrypted));
+        put16(out, method(entry.encrypted));
         put16(out, self.dos_time);
         put16(out, self.dos_date);
         put32(out, entry.crc);
@@ -268,7 +314,13 @@ impl ZipWriter {
         put16(out, name_len);
         let extra_len = u16::try_from(extra.len())
             .map_err(|_| io::Error::other("the zip extra field is too long"))?;
-        put16(out, if extra.is_empty() { 0 } else { extra_len + 4 });
+        let zip64_len = if extra.is_empty() { 0 } else { extra_len + 4 };
+        let aes_len = if entry.encrypted {
+            aes_zip::EXTRA_LEN
+        } else {
+            0
+        };
+        put16(out, zip64_len + aes_len);
         put16(out, 0);
         put16(out, 0);
         put16(out, 0);
@@ -280,6 +332,9 @@ impl ZipWriter {
             put16(out, extra_len);
             out.extend_from_slice(&extra);
         }
+        if entry.encrypted {
+            aes_zip::put_extra(out, METHOD_DEFLATE);
+        }
         Ok(())
     }
 }
@@ -288,11 +343,29 @@ fn no_entry() -> io::Error {
     io::Error::other("no zip entry is open")
 }
 
-const fn version(zip64: bool) -> u16 {
-    if zip64 {
+const fn version(zip64: bool, encrypted: bool) -> u16 {
+    if encrypted {
+        VERSION_AES
+    } else if zip64 {
         VERSION_ZIP64
     } else {
         VERSION_DEFLATE
+    }
+}
+
+const fn flags(encrypted: bool) -> u16 {
+    if encrypted {
+        FLAG_DESCRIPTOR | FLAG_ENCRYPTED
+    } else {
+        FLAG_DESCRIPTOR
+    }
+}
+
+const fn method(encrypted: bool) -> u16 {
+    if encrypted {
+        METHOD_AES
+    } else {
+        METHOD_DEFLATE
     }
 }
 
@@ -445,6 +518,66 @@ mod tests {
         let archive = build(ZipOptions::default(), &entries);
         let reader = ::zip::ZipArchive::new(Cursor::new(&archive)).expect("archive");
         assert_eq!(reader.len(), entries.len());
+    }
+
+    /// AE-2 entries, with and without the ZIP64 fields beside their AES extra field, read back
+    /// under their password with an independent reader, stay within their bound, and record no
+    /// CRC.
+    #[test]
+    fn aes_entries_read_back_with_the_password_only() {
+        let entries = vec![
+            ("empty".to_owned(), Vec::new()),
+            ("text".to_owned(), b"row\n".repeat(5000)),
+            ("noise".to_owned(), noise(70_000)),
+        ];
+        // Generated, like a volume's: a literal password here reads as a hard-coded secret.
+        let password = crate::aes_zip::password_text(&crate::aes_zip::generate_password());
+        let wrong_password: String = password.expose_secret().chars().rev().collect();
+        for force_zip64 in [false, true] {
+            let options = ZipOptions {
+                force_zip64,
+                ..ZipOptions::default()
+            };
+            let mut zip = ZipWriter::new(AT, options).with_password(&password);
+            let mut out = Vec::new();
+            for (name, data) in &entries {
+                zip.begin(name, u64::try_from(data.len()).expect("size"), &mut out)
+                    .expect("begin");
+                for chunk in data.chunks(1000) {
+                    zip.write(chunk, &mut out).expect("write");
+                }
+                zip.end(&mut out).expect("end");
+            }
+            zip.finish(&mut out).expect("finish");
+            let bound: u64 = entries
+                .iter()
+                .map(|(n, d)| entry_bound(n, u64::try_from(d.len()).expect("len")))
+                .sum();
+            assert!(u64::try_from(out.len()).expect("len") <= bound + END_OVERHEAD);
+            let mut reader = ::zip::ZipArchive::new(Cursor::new(&out)).expect("archive");
+            for (name, data) in &entries {
+                let mut entry = reader
+                    .by_name_decrypt(name, password.expose_secret().as_bytes())
+                    .expect("entry");
+                assert_eq!(entry.crc32(), 0, "AE-2 records no CRC");
+                let mut read = Vec::new();
+                entry
+                    .read_to_end(&mut read)
+                    .expect("decrypts and authenticates");
+                assert_eq!(&read, data, "{name}");
+            }
+            let wrong = reader
+                .by_name_decrypt("text", wrong_password.as_bytes())
+                .map(|mut e| {
+                    let mut read = Vec::new();
+                    e.read_to_end(&mut read).map(|_| read)
+                });
+            assert!(
+                !matches!(wrong, Ok(Ok(ref read)) if read == &entries[1].1),
+                "a wrong password must not open an entry"
+            );
+            assert!(reader.by_name("text").is_err(), "no entry reads without it");
+        }
     }
 
     #[test]

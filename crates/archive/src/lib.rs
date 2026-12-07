@@ -6,7 +6,9 @@
 //! [`open_volume_range`] authenticate as they decrypt. [`PartKey`] seals the extract parts at
 //! rest under one data key per job. See `README.md`.
 
+mod aes_zip;
 mod assemble;
+mod deliver;
 mod key_dir;
 mod keys;
 mod manifest;
@@ -21,13 +23,19 @@ mod settings;
 pub mod testing;
 mod zip;
 
+pub use aes_zip::{PasswordError, zip_password};
 pub use assemble::{
     ArchiveConfig, ArchiveError, ArchiveJob, InvalidArchiveConfig, InvalidTerms, MAX_TTL, Terms,
     assemble, volume_file_name,
+};
+pub use deliver::{
+    DEFAULT_REDIRECT_TTL, Delivery, DeliveryChannel, Download, InvalidDelivery, MAX_REDIRECT_TTL,
 };
 pub use key_dir::{CURRENT_FILE, KeyRingDir, LoadKeyRingError, Reload, ReloadingKeyRing};
 pub use keys::{AesKeyRing, InvalidKeyRing};
 pub use part::{PartKey, sealed_part_len};
 pub use seal::{OpenError, SealedVolume, open_volume, open_volume_range};
 #[cfg(feature = "serde")]
-pub use settings::{ArchiveSettings, KeyRingSettings, KeyRingSettingsError};
+pub use settings::{
+    ArchiveSettings, ChannelKind, DeliverySettings, KeyRingSettings, KeyRingSettingsError,
+};

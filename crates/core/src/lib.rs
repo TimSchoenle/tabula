@@ -25,11 +25,12 @@ pub mod store;
 pub mod ticket;
 
 pub use artifact::{
-    ArtifactStore, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, artifact_prefix,
+    ArtifactStore, DeliveryFormat, NewArtifact, OrphanLock, PurgeClaim, PurgeReason,
+    artifact_prefix,
 };
 pub use blob::{
-    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream, PresignGet,
-    PresignOptions, slice_stream,
+    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, InvalidDownloadName,
+    KeyStream, PresignGet, PresignOptions, slice_stream,
 };
 pub use clock::Clock;
 pub use deadline::{
@@ -71,6 +72,6 @@ pub use store::{
     StoreTx,
 };
 pub use ticket::{
-    DownloadGrant, InvalidTicket, InvalidTicketDigest, MintOutcome, Minted, ShortTicketKey, Ticket,
-    TicketDigest, TicketHasher, TicketScheme, TicketStore, VolumeRef,
+    Deliverable, DownloadGrant, InvalidTicket, InvalidTicketDigest, MintOutcome, Minted,
+    ShortTicketKey, Ticket, TicketDigest, TicketHasher, TicketScheme, TicketStore, VolumeRef,
 };

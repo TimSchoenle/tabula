@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    ArtifactId, ArtifactStore, DownloadGrant, JobId, JobStatus, MintOutcome, NewArtifact,
-    OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId, SubjectRef, TaskPhase, TaskStatus,
-    TenantId, TicketDigest, TicketStore, WrappedKey,
+    ArtifactId, ArtifactStore, Deliverable, DeliveryFormat, DownloadGrant, JobId, JobStatus,
+    MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId, SubjectRef,
+    TaskPhase, TaskStatus, TenantId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -21,6 +21,7 @@ pub(super) struct Artifact {
     volume: u32,
     store: StoreId,
     blob_key: String,
+    format: DeliveryFormat,
     wrapped_key: Option<WrappedKey>,
     sha256: String,
     bytes: u64,
@@ -82,6 +83,7 @@ impl State {
                     volume: artifact.volume,
                     store: artifact.store.clone(),
                     blob_key: artifact.blob_key.clone(),
+                    format: artifact.format,
                     wrapped_key: Some(artifact.wrapped_key.clone()),
                     sha256: artifact.sha256.clone(),
                     bytes: artifact.bytes,
@@ -215,9 +217,37 @@ impl TicketStore for MemoryStore {
             subject,
             store: artifact.store.clone(),
             blob_key: artifact.blob_key.clone(),
+            format: artifact.format,
             wrapped_key,
             sha256: artifact.sha256.clone(),
             bytes: artifact.bytes,
+        }))
+    }
+
+    async fn deliverable(
+        &self,
+        volume: VolumeRef<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<Deliverable>, StoreError> {
+        let state = self.lock()?;
+        let owner = state
+            .jobs
+            .get(&volume.job)
+            .is_some_and(|j| j.is(volume.subject));
+        let Some((id, artifact)) = state.artifacts.iter().find(|(_, a)| {
+            owner && a.job == volume.job && a.volume == volume.volume && a.available(now)
+        }) else {
+            return Ok(None);
+        };
+        let wrapped_key = artifact
+            .wrapped_key
+            .clone()
+            .ok_or_else(|| corrupt("an available artifact has no key"))?;
+        Ok(Some(Deliverable {
+            artifact: *id,
+            volume: artifact.volume,
+            format: artifact.format,
+            wrapped_key,
         }))
     }
 

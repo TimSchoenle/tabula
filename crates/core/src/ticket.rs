@@ -17,6 +17,7 @@ use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 
+use crate::artifact::DeliveryFormat;
 use crate::id::{ArtifactId, JobId, SubjectRef};
 use crate::keys::WrappedKey;
 use crate::placement::StoreId;
@@ -297,14 +298,30 @@ pub struct DownloadGrant {
     pub subject: SubjectRef,
     /// The store holding the sealed volume.
     pub store: StoreId,
-    /// Where the sealed volume is stored.
+    /// Where the volume is stored.
     pub blob_key: String,
-    /// The key that opens it, wrapped.
+    /// How the volume is packaged, which decides how it is served.
+    pub format: DeliveryFormat,
+    /// The key that opens it, wrapped (see [`NewArtifact::wrapped_key`](crate::NewArtifact)).
     pub wrapped_key: WrappedKey,
-    /// Lowercase hex sha256 of the plaintext archive.
+    /// Lowercase hex sha256 of the archive the subject receives.
     pub sha256: String,
-    /// Size of the plaintext archive in bytes.
+    /// Size of the archive the subject receives, in bytes.
     pub bytes: u64,
+}
+
+/// A volume that can still be downloaded, with what a host needs to tell the subject how to open
+/// it: the password of a [`DeliveryFormat::AesZip`] volume is unwrapped from `wrapped_key`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deliverable {
+    /// The artifact.
+    pub artifact: ArtifactId,
+    /// Its volume number.
+    pub volume: u32,
+    /// How it is packaged.
+    pub format: DeliveryFormat,
+    /// Its wrapped key.
+    pub wrapped_key: WrappedKey,
 }
 
 /// Where download tickets are kept, by digest. [`TicketHasher`] is the usual way to call it.
@@ -337,6 +354,15 @@ pub trait TicketStore: Send + Sync {
         digest: &TicketDigest,
         now: OffsetDateTime,
     ) -> Result<Option<DownloadGrant>, StoreError>;
+
+    /// The volume `volume` names, while it can still be downloaded: belonging to the subject, not
+    /// purged, not expired and with downloads left. `None` otherwise, as
+    /// [`mint_ticket`](Self::mint_ticket) would refuse it. Counts no download.
+    async fn deliverable(
+        &self,
+        volume: VolumeRef<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<Deliverable>, StoreError>;
 
     /// Deletes every unspent ticket of `subject`, for a host that ends the sessions they were
     /// minted from.

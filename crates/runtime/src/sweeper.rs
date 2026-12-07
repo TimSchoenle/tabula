@@ -56,7 +56,9 @@ pub struct SweeperConfig {
         config(scalar_from = "terrace_scalars::DurationText")
     )]
     pub orphan_grace: Duration,
-    /// Wait after the last download of an exhausted artifact, so its reader has opened the blob.
+    /// Wait after the last download of an exhausted or expired artifact, so its reader has opened
+    /// the blob. With presigned redirects, at least their lifetime
+    /// (`tabula_archive::Delivery::check_drain`).
     #[cfg_attr(
         feature = "serde",
         serde(with = "terrace_scalars::duration", default = "defaults::drain")

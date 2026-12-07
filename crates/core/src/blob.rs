@@ -267,18 +267,61 @@ pub trait BlobStore: Send + Sync {
 }
 
 /// How long a presigned URL stays valid, and what else it is bound to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PresignOptions {
     /// How long the URL can be used, from when it is signed.
     pub expires_in: std::time::Duration,
+    /// Set only through [`with_download_name`](Self::with_download_name), which validates it.
+    download_name: Option<String>,
 }
+
+/// Error returned for a download name that a `Content-Disposition` header cannot carry as is.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("download name {0:?} must be 1 to 255 of [A-Za-z0-9._-]")]
+pub struct InvalidDownloadName(pub String);
 
 impl PresignOptions {
     /// A URL valid for `expires_in`.
     #[must_use]
     pub const fn new(expires_in: std::time::Duration) -> Self {
-        Self { expires_in }
+        Self {
+            expires_in,
+            download_name: None,
+        }
+    }
+
+    /// Also binds the response's `Content-Disposition` to an attachment named `name`, so the
+    /// browser saves the blob under it instead of the key's last segment. The name is limited to
+    /// characters that need no quoting or encoding in the header.
+    ///
+    /// # Errors
+    /// [`InvalidDownloadName`] for an empty name, one over 255 bytes, or one with any other
+    /// character.
+    pub fn with_download_name(mut self, name: &str) -> Result<Self, InvalidDownloadName> {
+        let valid = (1..=255).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !valid {
+            return Err(InvalidDownloadName(name.to_owned()));
+        }
+        self.download_name = Some(name.to_owned());
+        Ok(self)
+    }
+
+    /// The file name the response offers the blob under, as an attachment.
+    #[must_use]
+    pub fn download_name(&self) -> Option<&str> {
+        self.download_name.as_deref()
+    }
+
+    /// The `Content-Disposition` value [`download_name`](Self::download_name) asks for.
+    #[must_use]
+    pub fn content_disposition(&self) -> Option<String> {
+        self.download_name
+            .as_ref()
+            .map(|name| format!("attachment; filename=\"{name}\""))
     }
 }
 
@@ -308,6 +351,38 @@ mod tests {
     use futures::{StreamExt as _, executor::block_on, stream};
 
     use super::*;
+
+    #[test]
+    fn a_download_name_becomes_an_attachment_and_is_kept_to_plain_characters() {
+        let options = PresignOptions::new(std::time::Duration::from_secs(60))
+            .with_download_name("acme-export-1-001.zip")
+            .expect("plain name");
+        assert_eq!(
+            options.content_disposition().as_deref(),
+            Some("attachment; filename=\"acme-export-1-001.zip\"")
+        );
+        let long = "a".repeat(256);
+        for bad in [
+            "",
+            "a b.zip",
+            "a\".zip",
+            "a/b.zip",
+            "ä.zip",
+            "a\r\nx",
+            long.as_str(),
+        ] {
+            assert!(
+                PresignOptions::new(std::time::Duration::from_secs(60))
+                    .with_download_name(bad)
+                    .is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert_eq!(
+            PresignOptions::new(std::time::Duration::from_secs(60)).content_disposition(),
+            None
+        );
+    }
 
     fn chunks(parts: &[&'static [u8]]) -> ByteStream {
         let items: Vec<std::io::Result<Bytes>> =

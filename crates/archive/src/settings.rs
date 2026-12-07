@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use secrecy::SecretString;
+use tabula_core::DeliveryFormat;
 
 use crate::assemble::{ArchiveConfig, InvalidArchiveConfig};
+use crate::deliver::{DEFAULT_REDIRECT_TTL, DeliveryChannel};
 use crate::key_dir::{KeyRingDir, LoadKeyRingError};
 use crate::keys::{AesKeyRing, InvalidKeyRing};
 use crate::zip::DEFAULT_LEVEL;
@@ -27,6 +30,11 @@ pub struct ArchiveSettings {
     #[serde(default = "default_level")]
     #[cfg_attr(feature = "describe", config(range(min = 0, max = 9)))]
     pub compression_level: u32,
+    /// How volumes are packaged: `sealed` for the host to open and stream, or `aes_zip` for a
+    /// password-protected ZIP the blob store can serve.
+    #[serde(default)]
+    #[cfg_attr(feature = "describe", config(values))]
+    pub format: DeliveryFormat,
 }
 
 const fn default_level() -> u32 {
@@ -43,8 +51,70 @@ impl ArchiveSettings {
     /// [`InvalidArchiveConfig`] for a malformed prefix, a cap below four parts, or a level above
     /// 9.
     pub fn into_config(self, part_max_bytes: u64) -> Result<ArchiveConfig, InvalidArchiveConfig> {
-        ArchiveConfig::new(&self.prefix, self.volume_max_bytes, part_max_bytes)?
-            .with_compression_level(self.compression_level)
+        Ok(
+            ArchiveConfig::new(&self.prefix, self.volume_max_bytes, part_max_bytes)?
+                .with_compression_level(self.compression_level)?
+                .with_format(self.format),
+        )
+    }
+}
+
+/// Which way [`DeliverySettings`] hands volumes over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
+pub enum ChannelKind {
+    /// [`DeliveryChannel::HostStream`].
+    #[default]
+    HostStream,
+    /// [`DeliveryChannel::PresignedRedirect`].
+    PresignedRedirect,
+}
+
+/// The configurable part of [`Delivery`](crate::Delivery): how a process that serves downloads
+/// hands volumes over. Checked against the stores when [`Delivery::new`](crate::Delivery::new)
+/// builds it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+pub struct DeliverySettings {
+    /// `host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.
+    #[serde(default)]
+    #[cfg_attr(feature = "describe", config(values))]
+    pub channel: ChannelKind,
+    /// How long a redirect URL stays valid, minted anew per download; 1s to 1h.
+    #[serde(with = "terrace_scalars::duration", default = "default_redirect_ttl")]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
+    pub redirect_ttl: Duration,
+}
+
+const fn default_redirect_ttl() -> Duration {
+    DEFAULT_REDIRECT_TTL
+}
+
+impl Default for DeliverySettings {
+    fn default() -> Self {
+        Self {
+            channel: ChannelKind::default(),
+            redirect_ttl: DEFAULT_REDIRECT_TTL,
+        }
+    }
+}
+
+impl DeliverySettings {
+    /// The channel these settings name.
+    #[must_use]
+    pub const fn channel(&self) -> DeliveryChannel {
+        match self.channel {
+            ChannelKind::HostStream => DeliveryChannel::HostStream,
+            ChannelKind::PresignedRedirect => DeliveryChannel::PresignedRedirect {
+                ttl: self.redirect_ttl,
+            },
+        }
     }
 }
 

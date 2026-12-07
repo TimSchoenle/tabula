@@ -15,12 +15,16 @@ pub(crate) struct PlannedPart<'a> {
 }
 
 /// The archive path of a part. Built from a section name checked here and a number, never from
-/// data, so it cannot leave the directory it is extracted into.
-fn entry_path(part: &JobPart) -> Result<String, ArchiveError> {
+/// data, so it cannot leave the directory it is extracted into. A `generic` path names the part
+/// by its position alone, for archives whose entry names anyone can read.
+fn entry_path(part: &JobPart, position: usize, generic: bool) -> Result<String, ArchiveError> {
     // The registry's own rule, so every section it accepts can be assembled. Its alphabet
     // (`[a-z0-9_-]`) has no separator or dot, so the name cannot climb out of `sections/`.
     let name = SectionName::new(part.section.as_str())
         .map_err(|_| ArchiveError::SectionName(part.section.clone()))?;
+    if generic {
+        return Ok(format!("parts/part-{:05}.ndjson", position + 1));
+    }
     let name = name.as_str();
     Ok(format!(
         "sections/{name}/part-{:05}.ndjson",
@@ -29,13 +33,17 @@ fn entry_path(part: &JobPart) -> Result<String, ArchiveError> {
 }
 
 /// Gives each part its path, all in volume 1.
-pub(crate) fn place(parts: &[JobPart]) -> Result<Vec<PlannedPart<'_>>, ArchiveError> {
+pub(crate) fn place(
+    parts: &[JobPart],
+    generic: bool,
+) -> Result<Vec<PlannedPart<'_>>, ArchiveError> {
     parts
         .iter()
-        .map(|part| {
+        .enumerate()
+        .map(|(position, part)| {
             Ok(PlannedPart {
                 part,
-                path: entry_path(part)?,
+                path: entry_path(part, position, generic)?,
                 volume: 1,
             })
         })

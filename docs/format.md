@@ -29,8 +29,11 @@ which key-encryption key to use.
 `AesKeyRing` wraps with AES-256-GCM:
 
 ```text
-0x01 || nonce (12 bytes, random) || ciphertext (32 bytes) || tag (16 bytes)
+0x01 || nonce (12 bytes, random) || ciphertext (as long as the key) || tag (16 bytes)
 ```
+
+A data key is 32 bytes, so its wrapped form is 61 bytes. An AES ZIP password secret is 16, so its
+wrapped form is 45.
 
 The associated data is the context below. A wrapped key copied onto another record does not
 open, because its context differs.
@@ -39,6 +42,7 @@ open, because its context differs.
 |---|---|
 | A volume | artifact id (16 bytes, UUID), then the volume number (u32, big-endian) |
 | A job's parts | the bytes `tabula-part\0`, then the job id (16 bytes, UUID) |
+| An AES ZIP volume's password | the bytes `aes-zip\0`, then the volume's context above |
 
 ## Sealed streams (volumes and parts)
 
@@ -100,6 +104,29 @@ The plaintext of a volume is a ZIP64 archive, written in one pass:
 - `manifest.json` and `README.html` are in every volume.
 
 The download name is `<prefix>-export-<job>-<nnn>.zip` (`volume_file_name`).
+
+### AES ZIP volumes
+
+A volume written with `DeliveryFormat::AesZip` (`tabula.artifacts.format = 'aes_zip'`) is not
+sealed: the archive itself is stored, under `…/volume-<nnn>.zip`, and its entries are encrypted
+with AE-2, as WinZip's AE-x specification lays it out:
+
+- Each entry has general purpose flag bit 0 set, compression method 99, "version needed" 51,
+  and the extra field `0x9901` (`size 7`, vendor version 2, vendor id `AE`, strength 3 for
+  AES-256, actual method 8 for DEFLATE). The CRC is 0 in the headers and the descriptor, as AE-2
+  prescribes.
+- The entry data is `salt (16) || password verifier (2) || AES-256-CTR(DEFLATE output) ||
+  HMAC-SHA1(ciphertext)[..10]`. PBKDF2-HMAC-SHA1 with 1000 rounds over the password and salt
+  gives 66 bytes: the AES key, the HMAC key, then the verifier. The counter is 128-bit
+  little-endian, starting at 1.
+- Parts are named `parts/part-<n>.ndjson`, numbered over the whole job in manifest order, since
+  names are not encrypted. `manifest.json` and `README.html` keep their names.
+
+The password is 16 random bytes, written as 26 characters of unpadded RFC 4648 base32
+(`A`–`Z`, `2`–`7`). The 16 bytes are what `wrapped_key` holds, wrapped like a data key under the
+context `"aes-zip\0" || artifact id (16 bytes) || volume (u32 BE)`, so a wrapped password and a
+wrapped data key never open in each other's place. `sha256` and `bytes` describe the stored
+archive.
 
 ### `manifest.json`
 
