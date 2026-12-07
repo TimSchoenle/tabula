@@ -34,6 +34,15 @@ pub fn add_months(at: OffsetDateTime, months: u8) -> OffsetDateTime {
 }
 
 /// The deadline of a request received at `received`: one month later.
+///
+/// ```
+/// use tabula_core::statutory_deadline;
+/// use time::macros::datetime;
+///
+/// assert_eq!(statutory_deadline(datetime!(2026-03-14 9:00 UTC)), datetime!(2026-04-14 9:00 UTC));
+/// // No 31 April: the end of the shorter month.
+/// assert_eq!(statutory_deadline(datetime!(2026-03-31 9:00 UTC)), datetime!(2026-04-30 9:00 UTC));
+/// ```
 #[must_use]
 pub fn statutory_deadline(received: OffsetDateTime) -> OffsetDateTime {
     add_months(received, RESPONSE_MONTHS)

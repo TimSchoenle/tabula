@@ -1,0 +1,21 @@
+# tabula-runtime
+
+The worker and the sweeper of the [tabula](../../README.md) engine.
+
+- `Worker` claims tasks for its `WorkerProfile`, runs plans, extracts, erasures, verification,
+  assembly (through the host's `Finisher`), delivery and finalize (through the host's
+  `Finalizer`), and keeps its lease alive while it works. `with_part_keys` seals extract parts at
+  rest; `with_resolver` resolves missing subject identifiers; `with_erasure_ledger` records
+  finished erasures.
+- `Sweeper` deletes expired and purged deliverables, the blobs of finished jobs, and orphans,
+  in every configured blob store.
+- `LedgerKeeper` keeps the erasure ledger's blob copy; `reapply_erasures` queues erasures again
+  after a database restore.
+
+`examples/minimal.rs` is a complete host:
+
+```sh
+TABULA_DATABASE_URL=postgres://user:pass@localhost/scratch \
+TABULA_KEK="$(openssl rand -base64 32)" \
+  cargo run -p tabula-runtime --example minimal
+```

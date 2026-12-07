@@ -1,0 +1,17 @@
+# tabula-blob
+
+Blob stores for the [tabula](../../README.md) engine.
+
+| Store | Feature | Notes |
+|---|---|---|
+| `FsBlobStore` | always | Atomic writes, refuses symlinks and paths outside its root; `open_read_only` for readers. |
+| `ObjectBlobStore::new` | `object` | Over any `object_store` client the host builds (re-exported as `tabula_blob::object_store`). |
+| `ObjectBlobStore::s3` | `s3` | Any S3-compatible bucket; presigned GETs. |
+| `ObjectBlobStore::gcs` | `gcs` | Google Cloud Storage; presigned GETs with a service account key. |
+| `ObjectBlobStore::azure` | `azure` | Azure Blob Storage; presigned GETs. |
+
+Every object store takes an optional key prefix, so one bucket can hold several stores whose
+prefixes do not nest. Backend caveats (multipart cleanup, Azure's uncommitted blocks) are in the
+[repository README](../../README.md#blob-backends).
+
+Feature `integration` runs the conformance suite against a RustFS container (needs Docker).

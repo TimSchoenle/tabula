@@ -1,0 +1,130 @@
+# Threat model
+
+What tabula protects, against whom, and what it leaves to the host. Read it with
+[format.md](format.md), which says what is stored, and [SECURITY.md](../SECURITY.md), which says
+how to report a failure of anything below.
+
+## What is protected
+
+| Asset | Where it lives | Why it matters |
+|---|---|---|
+| Subject data in transit through an export | Extract parts and volumes in the blob store | It is the personal data the request is about. |
+| Data keys | Wrapped in `tabula.jobs` (part keys) and `tabula.artifacts` (volume keys); unwrapped only in worker and download memory | Whoever unwraps one reads a job's parts or a volume. |
+| Key-encryption keys (KEKs) | The host's `KeyProvider`; for `AesKeyRing`, a mounted Secret | Whoever holds them and the database unwraps every data key. |
+| Download tickets and presigned URLs | Given to the subject; only a ticket's digest is stored | Each is a bearer credential for one volume. |
+| The record of what was done | `tabula.jobs`, `tabula.tasks`, `tabula.erasure_ledger` and its blob copy, restrictions | A DPO's evidence that a request was carried out, and the input to re-applying erasures after a restore. |
+| Subject identity | Job rows (`subject_ref`, identifiers), ledger digests | Linking a person to the fact that they made a request is itself personal data. |
+
+## Actors
+
+- **The subject**, and anyone who obtains their ticket or presigned URL.
+- **A reader of the blob store**: a leaked bucket credential, a misconfigured public bucket, a
+  backup of the bucket, the cloud provider.
+- **A reader of the database**: a leaked read replica, a dump, a backup, a support engineer.
+- **A host process with a bug**: a section that writes the wrong subject's rows, a log statement
+  that prints a row.
+- **Two engine processes racing**: a worker that lost its lease, a sweeper and a worker, two
+  replicas after a partition.
+- **An operator** rotating keys, restoring a backup, or moving to a new release.
+
+Out of scope: an attacker with code execution in a worker or API process, or with both the KEKs
+and the database. Either reads everything the process can, by design.
+
+## Threats and what stops them
+
+### Reading exported data from storage
+
+- Volumes are sealed with a per-volume data key in chunked AES-256-GCM; the key is stored only
+  wrapped by a KEK the blob store never sees. A bucket-only leak reveals sizes and timing, not
+  content.
+- With `Worker::with_part_keys`, extract parts are sealed at rest under a per-job key too. Without
+  it, parts are plaintext NDJSON in the store until assembly removes them: a host that enables
+  neither part sealing nor storage encryption exposes them to a bucket reader. Jobs planned
+  before part sealing existed keep plaintext parts.
+- Wrapped keys are bound to their record (artifact and volume, or job), and sealed chunks to
+  their header and binding: copying a wrapped key or a blob onto another record does not make it
+  open there.
+- Volumes and parts are deleted at retention by the sweeper; orphans (a blob with no record,
+  from a crashed write or a lost lease) are deleted after a grace period. Azure keeps
+  uncommitted blocks of an aborted large upload for up to seven days, beyond the engine's reach;
+  S3 needs an `AbortIncompleteMultipartUpload` lifecycle rule for the same case.
+
+### Tampering with exported data
+
+- Every chunk is authenticated before any of its plaintext is released; a reader stops at the
+  first chunk that fails. Dropped, reordered, repeated and truncated chunks fail, and a range read
+  that ends the volume authenticates the final chunk's `last` flag.
+- `manifest.json` lists every part with its SHA-256 and the volume that holds it, in every
+  volume, so a subject can check a set of volumes for completeness.
+- The format version is bound into every chunk, so a volume cannot be downgraded to the
+  unversioned layout by stripping the header.
+
+### Abusing download credentials
+
+- Tickets are single-use, short-lived, random, and stored only as a digest (optionally an HMAC
+  under a server secret, so a database reader cannot test guesses offline).
+- A presigned URL cannot be made single-use. It is minted per authorised download, returned as a
+  `SecretString`, and should live minutes. Anyone who sees it in that window can fetch the
+  sealed blob; the host decides whether to redirect to it or to stream through itself.
+- Deliveries stop once an export is withdrawn, and a purged artifact is never served.
+
+### Personal data leaking into logs, metrics and errors
+
+- Error types carry ids, counts and kinds, never row content or keys. `Debug` of key types,
+  stores with credentials and wrapped keys omits the secret parts; secrets are held in `secrecy`
+  types that wipe on drop.
+- Metric labels are fixed sets (outcome, class, phase), never subject ids.
+- Section code is the host's: a section that logs its rows leaks them. The conformance kit's
+  error messages include the test subject's id on purpose, so give it one that cannot occur by
+  chance.
+
+### Doing work twice, or not at all
+
+- Tasks are claimed under a lease; every write that settles a task compares the lease id, so a
+  worker that lost its lease cannot settle, and a reclaimed task's output is written under a new
+  lease's keys.
+- An erasure is reported done only when every section's eraser has returned 0 and
+  `verify_erased` answered `true`, and its finalize commits in the same transaction as the job's
+  completion.
+- A database restore rolls back the erasure ledger; the blob copy outlives it, and
+  `reapply_erasures` queues erasures again for every subject it matches.
+
+### Key compromise and rotation
+
+- A KEK can be rotated without re-encrypting anything: the ring wraps with its current key and
+  unwraps with any key it holds. `ReloadingKeyRing` picks up a changed Secret without a restart;
+  a reload that fails keeps the ring in use, so a broken update cannot take the keys away.
+- Rotation protects data wrapped after it. It cannot revoke what an attacker already holds:
+  with a leaked KEK and copies of the database and the blobs, the data that KEK wrapped stays
+  readable to them whatever the host does next. Removing the KEK from the ring only makes that
+  data unreadable to the host. What limits the exposure is that the blobs themselves are deleted
+  at retention, so later copies hold less.
+- The ring refuses a missing current key, malformed keys and single-byte placeholders at start,
+  so a process cannot start sealing under a key everybody knows.
+
+### Linking a person to a request
+
+- The erasure ledger stores an HMAC of the subject under the host's `LedgerKey`, never the id.
+  Keep that key outside the database: with it, a reader can test whether a known id erased
+  their account.
+- Job rows keep the subject reference and identifiers for the life of the job record; the host
+  decides how long finished jobs are kept.
+
+## What the host must do
+
+- Keep KEKs out of the database and its backups, and give the API process the ring only if it
+  serves downloads.
+- Enable `Worker::with_part_keys`, or storage-level encryption, so parts are not plaintext at
+  rest.
+- Give each blob store its own bucket or a non-overlapping prefix, private, and set the
+  provider's lifecycle rule for incomplete uploads.
+- Join `tabula.processing_restrictions` in every statement that selects whom to process for a
+  restricted purpose; the engine records restrictions but enforces nothing.
+- Authenticate the subject before minting a ticket, and keep ticket and URL lifetimes short.
+- Review sections for logging of row data, and run the conformance kit against them.
+
+## Known gaps
+
+- No KMS or HSM adapter: KEKs are AES-256 keys the host holds (planned only on demand).
+- No signed, exportable audit report per request yet.
+- GCS and Azure have not been run through the blob conformance suite.

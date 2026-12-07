@@ -7,6 +7,7 @@
 //! rest under one data key per job. See `README.md`.
 
 mod assemble;
+mod key_dir;
 mod keys;
 mod manifest;
 pub mod metrics;
@@ -22,6 +23,7 @@ pub use assemble::{
     ArchiveConfig, ArchiveError, ArchiveJob, InvalidArchiveConfig, Terms, assemble,
     volume_file_name,
 };
+pub use key_dir::{CURRENT_FILE, KeyRingDir, LoadKeyRingError, Reload, ReloadingKeyRing};
 pub use keys::{AesKeyRing, InvalidKeyRing};
 pub use part::{PartKey, sealed_part_len};
 pub use seal::{OpenError, SealedVolume, open_volume, open_volume_range};
