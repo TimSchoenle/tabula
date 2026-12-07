@@ -18,7 +18,11 @@ pub use ledger::{
     BlobLedger, LEDGER_PREFIX, LedgerError, LedgerKeeper, LedgerReport, ReapplyReport, object_for,
     reapply_erasures,
 };
-pub use sweeper::{PurgeAudit, SweepError, SweepReport, Sweeper, SweeperConfig};
+pub use sweeper::{
+    InvalidSweeperConfig, MIN_ORPHAN_GRACE, PurgeAudit, SweepError, SweepReport, Sweeper,
+    SweeperConfig,
+};
 pub use worker::{
-    ExternalFinalizer, Finalizer, Finisher, RuntimeConfig, SystemClock, Worker, WorkerError,
+    ExternalFinalizer, Finalizer, Finisher, InvalidRuntimeConfig, RuntimeConfig, SystemClock,
+    Worker, WorkerError,
 };

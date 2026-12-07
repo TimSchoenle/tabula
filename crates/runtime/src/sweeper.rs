@@ -29,21 +29,102 @@ pub trait PurgeAudit: Send + Sync {
 }
 
 /// Timings of a [`Sweeper`].
-#[derive(Clone, Copy, Debug)]
+///
+/// With the `serde` feature it reads from configuration: `interval` and `orphan_grace` are
+/// required, the rest default to the values [`new`](Self::new) gives them. Call
+/// [`validate`](Self::validate) after loading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 pub struct SweeperConfig {
     /// Wait between passes.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub interval: Duration,
-    /// Age at which a blob nothing refers to is deleted.
+    /// Age at which a blob nothing refers to is deleted. At least an hour: a blob is written
+    /// before the row that refers to it.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub orphan_grace: Duration,
     /// Wait after the last download of an exhausted artifact, so its reader has opened the blob.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrace_scalars::duration", default = "defaults::drain")
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub drain: Duration,
     /// How long a claimed purge may take before another sweeper retries it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrace_scalars::duration", default = "defaults::claim_lease")
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub claim_lease: Duration,
     /// Artifacts claimed at once.
+    #[cfg_attr(feature = "serde", serde(default = "defaults::batch"))]
+    #[cfg_attr(feature = "describe", config(range(min = 1)))]
     pub batch: u32,
     /// Age at which a temporary file from a write that never finished is deleted. Writes still
     /// streaming stay younger than this.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrace_scalars::duration", default = "defaults::temp_grace")
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub temp_grace: Duration,
+}
+
+/// The timings [`SweeperConfig::new`] gives, and configuration falls back to.
+mod defaults {
+    use std::time::Duration;
+
+    pub(super) const fn drain() -> Duration {
+        Duration::from_mins(1)
+    }
+    pub(super) const fn claim_lease() -> Duration {
+        Duration::from_mins(5)
+    }
+    pub(super) const fn batch() -> u32 {
+        32
+    }
+    pub(super) const fn temp_grace() -> Duration {
+        Duration::from_hours(1)
+    }
+}
+
+/// The shortest [`SweeperConfig::orphan_grace`]: a blob is written before the row that refers to
+/// it, so a younger unreferenced blob may still be in the middle of a write.
+pub const MIN_ORPHAN_GRACE: Duration = Duration::from_hours(1);
+
+/// Error returned for [`SweeperConfig`] timings that cannot work.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidSweeperConfig {
+    /// A value that must be positive is zero.
+    #[error("{0} must be greater than zero")]
+    Zero(&'static str),
+    /// Unreferenced blobs would be deleted while their write may still run.
+    #[error("orphan_grace ({0:?}) must be at least {MIN_ORPHAN_GRACE:?}")]
+    OrphanGrace(Duration),
 }
 
 impl SweeperConfig {
@@ -53,11 +134,35 @@ impl SweeperConfig {
         Self {
             interval,
             orphan_grace,
-            drain: Duration::from_mins(1),
-            claim_lease: Duration::from_mins(5),
-            batch: 32,
-            temp_grace: Duration::from_hours(1),
+            drain: defaults::drain(),
+            claim_lease: defaults::claim_lease(),
+            batch: defaults::batch(),
+            temp_grace: defaults::temp_grace(),
         }
+    }
+
+    /// Checks the timings. Nothing calls it implicitly: a host that loads the settings calls it
+    /// once after loading.
+    ///
+    /// # Errors
+    /// [`InvalidSweeperConfig::Zero`] for a zero `interval`, `claim_lease`, `temp_grace` or
+    /// `batch`; [`InvalidSweeperConfig::OrphanGrace`] for an `orphan_grace` below
+    /// [`MIN_ORPHAN_GRACE`].
+    pub fn validate(&self) -> Result<(), InvalidSweeperConfig> {
+        for (name, zero) in [
+            ("interval", self.interval.is_zero()),
+            ("claim_lease", self.claim_lease.is_zero()),
+            ("temp_grace", self.temp_grace.is_zero()),
+            ("batch", self.batch == 0),
+        ] {
+            if zero {
+                return Err(InvalidSweeperConfig::Zero(name));
+            }
+        }
+        if self.orphan_grace < MIN_ORPHAN_GRACE {
+            return Err(InvalidSweeperConfig::OrphanGrace(self.orphan_grace));
+        }
+        Ok(())
     }
 }
 

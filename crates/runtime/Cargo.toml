@@ -10,9 +10,13 @@ description = "Worker runtime for the data-subject-request engine: profiles, cla
 # Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
-# Opt-in: the runtime test needs Docker (an ephemeral Postgres for `tabula-store-pg`).
 [features]
+# Opt-in: the runtime test needs Docker (an ephemeral Postgres for `tabula-store-pg`).
 integration = []
+# Serialize/Deserialize on `RuntimeConfig` and `SweeperConfig`, durations written as `15m`.
+serde = ["dep:serde", "dep:terrace-scalars", "tabula-core/serde"]
+# `terrace_describe::Describe` on the same types, for terrace-config.
+describe = ["serde", "dep:terrace-describe", "tabula-core/describe"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -30,6 +34,9 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+serde = { workspace = true, optional = true }
+terrace-describe = { workspace = true, optional = true }
+terrace-scalars = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

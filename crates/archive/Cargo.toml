@@ -14,6 +14,11 @@ publish = false
 # `testing::seal_volume`, for fuzzing and tests of the volume reader. Not for production: a host's
 # volumes come from `assemble`.
 testing = []
+# Serialize/Deserialize on `Terms`, and `ArchiveSettings` and `KeyRingSettings` for hosts that
+# read their archive settings and key ring from configuration.
+serde = ["dep:terrace-scalars", "tabula-core/serde"]
+# `terrace_describe::Describe` on the same types, for terrace-config.
+describe = ["serde", "dep:terrace-describe", "tabula-core/describe"]
 
 [dependencies]
 # `zeroize` wipes the AES key schedule and the GHASH key when a cipher is dropped.
@@ -36,6 +41,9 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
+terrace-describe = { workspace = true, optional = true }
+terrace-scalars = { workspace = true, optional = true }
+
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

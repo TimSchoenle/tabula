@@ -156,33 +156,177 @@ impl Finalizer for MissingFinalizer {
 }
 
 /// Runtime settings that are not part of a worker's profile.
-#[derive(Clone, Debug)]
+///
+/// With the `serde` feature it reads from configuration: the classes and `heavy_cost` are
+/// required, every timing defaults to the value [`new`](Self::new) gives it and is written as a
+/// duration (`15m`). Call [`validate`](Self::validate) after loading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 pub struct RuntimeConfig {
     /// Class given to partitions costing at most `heavy_cost`.
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "tabula_core::config::TaskClassText")
+    )]
     pub light_class: TaskClass,
     /// Class given to partitions costing more than `heavy_cost`.
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "tabula_core::config::TaskClassText")
+    )]
     pub heavy_class: TaskClass,
     /// The light/heavy threshold, in estimated rows.
     pub heavy_cost: u64,
     /// First idle wait between empty claims; doubles up to `poll_max`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrace_scalars::duration", default = "defaults::poll_min")
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub poll_min: Duration,
     /// Longest idle wait between empty claims.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrace_scalars::duration", default = "defaults::poll_max")
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub poll_max: Duration,
     /// How long in-flight tasks may run on after shutdown before their leases are released.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            with = "terrace_scalars::duration",
+            default = "defaults::shutdown_grace"
+        )
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub shutdown_grace: Duration,
     /// Longest wait for one store call that settles a task, so a hung store cannot hang
     /// shutdown.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            with = "terrace_scalars::duration",
+            default = "defaults::settle_timeout"
+        )
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub settle_timeout: Duration,
     /// How often this worker repairs expired leases (see [`JobStore::reap`]) and sweeps the
     /// blobs of ended jobs.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            with = "terrace_scalars::duration",
+            default = "defaults::reap_interval"
+        )
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub reap_interval: Duration,
     /// Wait after a job ends before each of its blob sweeps (see [`JobStore::blob_sweeps_due`]).
-    /// Must exceed the lease plus `settle_timeout`, so a writer that lost its lease has stopped.
+    /// Must be at least twice the lease plus `settle_timeout`, so a writer that lost its lease
+    /// has stopped.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            with = "terrace_scalars::duration",
+            default = "defaults::blob_sweep_delay"
+        )
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub blob_sweep_delay: Duration,
     /// Longest one job's blob sweep may delete for; a slower one is abandoned and deferred. The
     /// job is held twice as long (see [`JobStore::begin_blob_sweep`]), so a retry never starts
     /// while a delete may still run.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            with = "terrace_scalars::duration",
+            default = "defaults::blob_sweep_timeout"
+        )
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub blob_sweep_timeout: Duration,
+}
+
+/// The timings [`RuntimeConfig::new`] gives, and configuration falls back to.
+mod defaults {
+    use std::time::Duration;
+
+    pub(super) const fn poll_min() -> Duration {
+        Duration::from_millis(100)
+    }
+    pub(super) const fn poll_max() -> Duration {
+        Duration::from_secs(5)
+    }
+    pub(super) const fn shutdown_grace() -> Duration {
+        Duration::from_secs(30)
+    }
+    pub(super) const fn settle_timeout() -> Duration {
+        Duration::from_secs(10)
+    }
+    pub(super) const fn reap_interval() -> Duration {
+        Duration::from_secs(15)
+    }
+    pub(super) const fn blob_sweep_delay() -> Duration {
+        Duration::from_mins(15)
+    }
+    pub(super) const fn blob_sweep_timeout() -> Duration {
+        Duration::from_mins(10)
+    }
+}
+
+/// Error returned for [`RuntimeConfig`] timings that cannot work together.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidRuntimeConfig {
+    /// A timing that must be positive is zero.
+    #[error("{0} must be greater than zero")]
+    Zero(&'static str),
+    /// The first idle wait is longer than the longest.
+    #[error("poll_min ({min:?}) must not exceed poll_max ({max:?})")]
+    PollRange {
+        /// The configured `poll_min`.
+        min: Duration,
+        /// The configured `poll_max`.
+        max: Duration,
+    },
+    /// A blob sweep could start while a worker that lost its lease may still write.
+    #[error(
+        "blob_sweep_delay ({delay:?}) must be at least twice the lease plus settle_timeout ({minimum:?})"
+    )]
+    SweepDelay {
+        /// The configured delay.
+        delay: Duration,
+        /// The smallest delay that is safe for the profile's lease.
+        minimum: Duration,
+    },
 }
 
 impl RuntimeConfig {
@@ -193,14 +337,52 @@ impl RuntimeConfig {
             light_class,
             heavy_class,
             heavy_cost,
-            poll_min: Duration::from_millis(100),
-            poll_max: Duration::from_secs(5),
-            shutdown_grace: Duration::from_secs(30),
-            settle_timeout: Duration::from_secs(10),
-            reap_interval: Duration::from_secs(15),
-            blob_sweep_delay: Duration::from_mins(15),
-            blob_sweep_timeout: Duration::from_mins(10),
+            poll_min: defaults::poll_min(),
+            poll_max: defaults::poll_max(),
+            shutdown_grace: defaults::shutdown_grace(),
+            settle_timeout: defaults::settle_timeout(),
+            reap_interval: defaults::reap_interval(),
+            blob_sweep_delay: defaults::blob_sweep_delay(),
+            blob_sweep_timeout: defaults::blob_sweep_timeout(),
         }
+    }
+
+    /// Checks the timings against each other and against the lease of `profile`. Nothing calls
+    /// it implicitly: a host that loads the settings calls it once after loading.
+    ///
+    /// # Errors
+    /// [`InvalidRuntimeConfig::Zero`] for a zero `poll_min`, `settle_timeout`, `reap_interval`
+    /// or `blob_sweep_timeout`; [`InvalidRuntimeConfig::PollRange`] when `poll_min` exceeds
+    /// `poll_max`; [`InvalidRuntimeConfig::SweepDelay`] when `blob_sweep_delay` is below twice
+    /// `profile.lease` plus `settle_timeout`.
+    pub fn validate(&self, profile: &WorkerProfile) -> Result<(), InvalidRuntimeConfig> {
+        for (name, value) in [
+            ("poll_min", self.poll_min),
+            ("settle_timeout", self.settle_timeout),
+            ("reap_interval", self.reap_interval),
+            ("blob_sweep_timeout", self.blob_sweep_timeout),
+        ] {
+            if value.is_zero() {
+                return Err(InvalidRuntimeConfig::Zero(name));
+            }
+        }
+        if self.poll_min > self.poll_max {
+            return Err(InvalidRuntimeConfig::PollRange {
+                min: self.poll_min,
+                max: self.poll_max,
+            });
+        }
+        let minimum = profile
+            .lease
+            .saturating_mul(2)
+            .saturating_add(self.settle_timeout);
+        if self.blob_sweep_delay < minimum {
+            return Err(InvalidRuntimeConfig::SweepDelay {
+                delay: self.blob_sweep_delay,
+                minimum,
+            });
+        }
+        Ok(())
     }
 
     fn class_for(&self, cost: u64) -> TaskClass {

@@ -187,19 +187,49 @@ fn migrator() -> sqlx::migrate::Migrator {
 }
 
 /// Tuning for [`PgJobStore`].
-#[derive(Clone, Debug)]
+///
+/// With the `serde` feature it reads from configuration, every field defaulting to
+/// [`Default`]'s value and durations written as `15m`. Call [`validate`](Self::validate) after
+/// loading. The pool and the database URL stay with the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default, deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 pub struct PgStoreConfig {
     /// Most tasks of one job leased at once, so one job cannot take every worker.
     pub max_in_flight_per_job: NonZeroU32,
     /// Delay before the first retry; doubles per attempt.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub retry_base: Duration,
     /// Longest retry delay.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub retry_max: Duration,
     /// Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a
     /// hostile `Retry-After` cannot park a task for years.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub retry_after_max: Duration,
     /// How long after its creation a job without a deadline may keep deferring tasks whose
     /// source is not ready; a job with a deadline defers until the deadline instead.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub max_defer: Duration,
 }
 
@@ -212,6 +242,50 @@ impl Default for PgStoreConfig {
             retry_after_max: Duration::from_hours(1),
             max_defer: Duration::from_hours(7 * 24),
         }
+    }
+}
+
+/// Error returned for [`PgStoreConfig`] values that cannot work.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidPgStoreConfig {
+    /// A duration that must be positive is zero.
+    #[error("{0} must be greater than zero")]
+    Zero(&'static str),
+    /// The first retry delay is longer than the longest.
+    #[error("retry_base ({base:?}) must not exceed retry_max ({max:?})")]
+    RetryRange {
+        /// The configured `retry_base`.
+        base: Duration,
+        /// The configured `retry_max`.
+        max: Duration,
+    },
+}
+
+impl PgStoreConfig {
+    /// Checks the values. Nothing calls it implicitly: a host that loads the settings calls it
+    /// once after loading.
+    ///
+    /// # Errors
+    /// [`InvalidPgStoreConfig::Zero`] for a zero `retry_base`, `retry_after_max` or `max_defer`;
+    /// [`InvalidPgStoreConfig::RetryRange`] when `retry_base` exceeds `retry_max`.
+    pub fn validate(&self) -> Result<(), InvalidPgStoreConfig> {
+        for (name, value) in [
+            ("retry_base", self.retry_base),
+            ("retry_after_max", self.retry_after_max),
+            ("max_defer", self.max_defer),
+        ] {
+            if value.is_zero() {
+                return Err(InvalidPgStoreConfig::Zero(name));
+            }
+        }
+        if self.retry_base > self.retry_max {
+            return Err(InvalidPgStoreConfig::RetryRange {
+                base: self.retry_base,
+                max: self.retry_max,
+            });
+        }
+        Ok(())
     }
 }
 

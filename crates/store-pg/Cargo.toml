@@ -10,9 +10,13 @@ description = "Postgres job store for the data-subject-request engine, in its ow
 # Not on crates.io until 1.0; consumers depend on a git tag.
 publish = false
 
-# Opt-in: the store tests need Docker (an ephemeral Postgres container).
 [features]
+# Opt-in: the store tests need Docker (an ephemeral Postgres container).
 integration = []
+# Serialize/Deserialize on `PgStoreConfig`, durations written as `15m`.
+serde = ["dep:serde", "dep:terrace-scalars"]
+# `terrace_describe::Describe` on the same type, for terrace-config.
+describe = ["serde", "dep:terrace-describe"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -25,6 +29,9 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true }
+serde = { workspace = true, optional = true }
+terrace-describe = { workspace = true, optional = true }
+terrace-scalars = { workspace = true, optional = true }
 
 [dev-dependencies]
 tabula-testkit = { path = "../testkit" }

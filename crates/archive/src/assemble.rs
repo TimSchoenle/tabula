@@ -194,12 +194,61 @@ pub struct ArchiveJob<'a> {
 }
 
 /// How long and how often the volumes can be downloaded.
-#[derive(Clone, Copy, Debug)]
+///
+/// With the `serde` feature it reads from configuration, the TTL written as a duration (`7d`).
+/// Call [`validate`](Self::validate) after loading; [`assemble`] refuses a download limit the
+/// artifact store cannot record either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 pub struct Terms {
-    /// Time from the end of the assembly until the volumes expire.
+    /// Time from the end of the assembly until the volumes expire: 1 second to 365 days.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub ttl: Duration,
-    /// Downloads each volume allows.
+    /// Downloads each volume allows: 1 to 2147483647, the artifact store's 32-bit count.
+    #[cfg_attr(feature = "describe", config(range(min = 1, max = 2_147_483_647)))]
     pub max_downloads: u32,
+}
+
+/// The longest [`Terms::ttl`].
+pub const MAX_TTL: Duration = Duration::from_hours(365 * 24);
+
+/// Error returned for [`Terms`] that cannot be recorded or would never let a volume be fetched.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InvalidTerms {
+    /// The TTL is under a second or over [`MAX_TTL`].
+    #[error("ttl {0:?} must be between 1s and {MAX_TTL:?}")]
+    Ttl(Duration),
+    /// The download limit is 0 or above `i32::MAX`.
+    #[error("max_downloads {0} must be between 1 and {max}", max = i32::MAX)]
+    MaxDownloads(u32),
+}
+
+impl Terms {
+    /// Checks the TTL and the download limit. Nothing calls it implicitly: a host that loads the
+    /// terms calls it once after loading.
+    ///
+    /// # Errors
+    /// [`InvalidTerms::Ttl`] outside 1 second to [`MAX_TTL`]; [`InvalidTerms::MaxDownloads`]
+    /// for 0 or a limit above `i32::MAX`.
+    pub fn validate(&self) -> Result<(), InvalidTerms> {
+        if self.ttl < Duration::from_secs(1) || self.ttl > MAX_TTL {
+            return Err(InvalidTerms::Ttl(self.ttl));
+        }
+        if self.max_downloads == 0 || i32::try_from(self.max_downloads).is_err() {
+            return Err(InvalidTerms::MaxDownloads(self.max_downloads));
+        }
+        Ok(())
+    }
 }
 
 /// Writes the job's volumes and returns what to record about them.

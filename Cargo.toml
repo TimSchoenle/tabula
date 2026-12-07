@@ -69,6 +69,11 @@ sha2 = "0.11"
 # No TLS feature: a library must not choose the host's TLS stack. A host that connects to
 # Postgres over TLS enables `tls-rustls` or `tls-native-tls` on its own `sqlx` dependency, and
 # Cargo unifies the features.
+# Git-only, like terrace-config: every crate in an application's build must name this same tag,
+# because Cargo does not unify git dependencies across tags.
+terrace-describe = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-describe-v1.1.0", version = "1.1.0" }
+# The duration grammar and URL form shared with tessera; it depends on the same describe tag.
+terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", rev = "b5991928c1179a88fcfceb02b6a72b27f45af974", version = "0.1.0" }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "time", "json", "macros", "migrate"] }
 testcontainers = "=0.27.3"
 testcontainers-modules = "=0.15.0"

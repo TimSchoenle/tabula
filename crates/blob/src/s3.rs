@@ -7,13 +7,24 @@ use tabula_core::{BlobError, BlobKey};
 use crate::object::{ObjectBlobStore, backend};
 
 /// Where an S3 [`ObjectBlobStore`] keeps its objects, and the credentials it signs requests with.
+///
+/// With the `serde` feature it reads from configuration. The credentials are never written back
+/// out: serializing skips them.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 #[non_exhaustive]
 pub struct S3Settings {
     /// Base URL of the service, such as `https://s3.eu-central-1.amazonaws.com` or
     /// `http://rustfs:9000`; such a service root needs `path_style`, and without it the endpoint
     /// must be the bucket's own URL. `None` uses AWS's endpoint for the region. Plain `http://`
     /// is accepted only when spelled out here.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(feature = "describe", config(scalar_from = "terrace_scalars::UrlText"))]
     pub endpoint: Option<String>,
     /// Signing region.
     pub region: String,
@@ -21,12 +32,22 @@ pub struct S3Settings {
     pub bucket: String,
     /// Addresses the bucket in the path (`endpoint/bucket/key`) instead of the host name.
     /// Required when `endpoint` is a service root, as with most self-hosted servers.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub path_style: bool,
     /// Access key id.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
+    #[cfg_attr(feature = "describe", config(secret))]
     pub access_key_id: SecretString,
     /// Secret access key.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
+    #[cfg_attr(feature = "describe", config(secret))]
     pub secret_access_key: SecretString,
     /// Key prefix every object is stored under, so one bucket can hold several stores.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "tabula_core::config::BlobKeyText")
+    )]
     pub prefix: Option<BlobKey>,
 }
 
