@@ -187,3 +187,21 @@ async fn reports_a_body_that_breaks_off_and_a_client_timeout() {
     assert_eq!(error.kind(), TransportErrorKind::Timeout);
     silent.abort();
 }
+
+#[test]
+fn debug_output_leaves_out_the_client_and_its_default_headers() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer host-token"),
+    );
+    let transport = ReqwestTransport::new(
+        ReqwestTransport::builder()
+            .default_headers(headers)
+            .build()
+            .expect("client"),
+    );
+    let shown = format!("{transport:?}");
+    assert!(!shown.contains("host-token"), "{shown}");
+    assert!(shown.starts_with("ReqwestTransport"), "{shown}");
+}
