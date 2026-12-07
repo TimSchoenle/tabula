@@ -52,8 +52,9 @@ any process wraps with it:
    retention, and once no job planned before step 3 is still open. A data key whose KEK is gone
    cannot be unwrapped by anyone.
 
-Rotation is no remedy for a leaked KEK on its own: whoever has it and a copy of the database
-can unwrap every data key it wrapped. Rotate, then purge or let expire what the old key protects.
+Rotation is no remedy for a leaked KEK: whoever has it and copies of the database and the blobs
+can open everything it wrapped, and nothing the host does afterwards revokes that. Rotate so new
+data is safe, and treat what the old key protected as exposed.
 
 ## Migrations
 
@@ -77,7 +78,9 @@ or call `tabula_store_pg::export_migrations(dir, format)` from a build step. Eve
 `migrate` runs, so their SHA-384 is the checksum sqlx records.
 
 - Flyway gets `V<n>__<name>.sql`, and a `.sql.conf` with `executeInTransaction=false` for each
-  migration that builds an index `CONCURRENTLY`.
+  migration that builds an index `CONCURRENTLY`. Run Flyway with
+  `flyway.postgresql.transactional.lock=false`: its default PostgreSQL lock is held in a
+  transaction that `CREATE INDEX CONCURRENTLY` waits for, so the migration never finishes.
 - Liquibase gets one formatted-SQL changelog, `tabula.changelog.sql`, with changesets
   `tabula:<n>`, `splitStatements:false`, and `runInTransaction:false` where needed. Include it
   from the host's master changelog.

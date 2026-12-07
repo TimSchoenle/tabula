@@ -16,8 +16,9 @@ Every key is relative to the store (and to its prefix, for an `ObjectBlobStore` 
 | `.tmp/<uuid>.tmp` | A write in progress of `FsBlobStore`, renamed into place when complete; the sweeper removes old ones. |
 
 The record of each part and artifact (`tabula.parts`, `tabula.artifacts`) names its key and
-its store. A blob with no record under that store is an orphan, and the sweeper deletes it after
-the orphan grace period.
+its store. A blob under `jobs/` with no record under that store is an orphan, and the sweeper
+deletes it after the orphan grace period. Ledger copies under `ledger/` are not swept as orphans:
+`LedgerKeeper` deletes them after their retention.
 
 ## Wrapped data keys
 
@@ -36,14 +37,14 @@ open, because its context differs.
 
 | Wrapped for | Context |
 |---|---|
-| A volume | artifact id (16 bytes, UUID) `||` volume number (u32, big-endian) |
-| A job's parts | `tabula-part\0` `||` job id (16 bytes, UUID) |
+| A volume | artifact id (16 bytes, UUID), then the volume number (u32, big-endian) |
+| A job's parts | the bytes `tabula-part\0`, then the job id (16 bytes, UUID) |
 
 ## Sealed streams (volumes and parts)
 
 Volumes and parts are sealed with AES-256-GCM in the STREAM construction (`aead-stream`'s
-`StreamBE32`): the plaintext is cut into 64 KiB chunks, the last one shorter or empty, and each
-chunk is sealed with its own nonce.
+`StreamBE32`): the plaintext is cut into 64 KiB chunks, the last one holding 1 to 64 KiB (or
+nothing, for an empty plaintext), and each chunk is sealed with its own nonce.
 
 ```text
 header (5 bytes)  "TBLV" || 0x01
@@ -125,9 +126,15 @@ from `Section::describe`. Its markup is not a contract.
 
 ## Erasure ledger entries
 
-`tabula.erasure_ledger` and its blob copy hold, per finished erasure, the tenant and the
-lowercase hex HMAC-SHA256 of the subject id under the host's `LedgerKey`, the job id and the
-time it finished. The subject id itself is stored nowhere.
+`tabula.erasure_ledger` and its blob copy hold, per finished erasure, the tenant, a digest of
+the subject, the job id and the time it finished. The digest is the lowercase hex
+HMAC-SHA256 under the host's `LedgerKey` of
+
+```text
+u64 BE length of the tenant || tenant (UTF-8) || u64 BE length of the subject id || subject id (UTF-8)
+```
+
+so no pair of tenant and id digests like another. The subject id itself is stored nowhere.
 
 ## Download tickets
 

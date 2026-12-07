@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use secrecy::zeroize::Zeroizing;
-use secrecy::{SecretSlice, SecretString};
+use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{KeyError, KeyProvider, WrappedKey};
 
@@ -26,6 +25,9 @@ pub const CURRENT_FILE: &str = "current";
 /// Largest file the loader reads. A base64 AES-256 key is 44 bytes; anything near this is not a
 /// key, and reading it whole is not worth the memory.
 const MAX_FILE_BYTES: u64 = 4 * 1024;
+/// The read buffer: one byte more than [`MAX_FILE_BYTES`], to tell a file at the limit from one
+/// over it.
+const MAX_FILE_CAPACITY: usize = 4 * 1024 + 1;
 /// The link Kubernetes swaps to publish a new version of a mounted Secret or `ConfigMap`.
 const KUBERNETES_DATA_LINK: &str = "..data";
 /// Longest key id. Key ids are stored next to every wrapped key, so they stay short.
@@ -51,6 +53,12 @@ pub enum LoadKeyRingError {
     /// A file name is not a key id: at most 64 of ASCII letters, digits, `.`, `_` and `-`.
     #[error("file name {0:?} is not a key id")]
     InvalidId(String),
+    /// [`CURRENT_FILE`] does not hold a key id. Its contents are not quoted: they may be a key.
+    #[error("the current key file does not hold a key id")]
+    InvalidCurrent,
+    /// [`CURRENT_FILE`] names no key in the directory, or one whose file is blank.
+    #[error("the current key file names no key in the directory")]
+    UnknownCurrent,
     /// The keys read do not make a usable ring.
     #[error(transparent)]
     Invalid(#[from] InvalidKeyRing),
@@ -87,7 +95,7 @@ impl KeyRingDir {
     /// [`LoadKeyRingError`] when a file cannot be read, a name is not a key id, or the keys read
     /// do not make a usable ring (see [`AesKeyRing::from_base64`]).
     pub fn load(&self) -> Result<AesKeyRing, LoadKeyRingError> {
-        Ok(self.read()?.ring()?)
+        self.read()?.ring()
     }
 
     fn read(&self) -> Result<Snapshot, LoadKeyRingError> {
@@ -149,13 +157,14 @@ fn is_key_id(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn read_small(path: &Path) -> Result<Zeroizing<String>, LoadKeyRingError> {
+fn read_small(path: &Path) -> Result<SecretString, LoadKeyRingError> {
     let file = fs::File::open(path).map_err(|source| io_error(path, source))?;
-    let mut contents = Zeroizing::new(String::new());
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_string(&mut contents)
-        .map_err(|source| io_error(path, source))?;
-    if contents.len() as u64 > MAX_FILE_BYTES {
+    // Sized up front so the buffer never reallocates and leaves a copy of a key behind.
+    let mut contents = String::with_capacity(MAX_FILE_CAPACITY);
+    let read = file.take(MAX_FILE_BYTES + 1).read_to_string(&mut contents);
+    let contents = SecretString::from(contents);
+    read.map_err(|source| io_error(path, source))?;
+    if contents.expose_secret().len() as u64 > MAX_FILE_BYTES {
         return Err(LoadKeyRingError::TooLarge(path.to_owned()));
     }
     Ok(contents)
@@ -163,20 +172,38 @@ fn read_small(path: &Path) -> Result<Zeroizing<String>, LoadKeyRingError> {
 
 /// What one load read, before it is turned into ciphers.
 struct Snapshot {
-    current: Option<Zeroizing<String>>,
+    /// The contents of [`CURRENT_FILE`]. Held as a secret: a key pasted there by mistake must
+    /// not outlive the load in memory or reach an error.
+    current: Option<SecretString>,
     /// Sorted by id, so equal directories hash equal.
-    keys: Vec<(String, Zeroizing<String>)>,
+    keys: Vec<(String, SecretString)>,
 }
 
 impl Snapshot {
-    fn ring(&self) -> Result<AesKeyRing, InvalidKeyRing> {
-        let current = self.current.as_deref().map_or("", String::as_str);
-        let keys: Vec<(&str, SecretString)> = self
+    fn ring(&self) -> Result<AesKeyRing, LoadKeyRingError> {
+        let current = self
+            .current
+            .as_ref()
+            .map_or("", |current| current.expose_secret().trim());
+        if current.is_empty() {
+            return Err(InvalidKeyRing::NoCurrentId.into());
+        }
+        // Checked here rather than left to `AesKeyRing`, whose error quotes the id: what is in
+        // `current` is only known to be an id once it names one of the keys.
+        if !is_key_id(current) {
+            return Err(LoadKeyRingError::InvalidCurrent);
+        }
+        let named = self
             .keys
             .iter()
-            .map(|(id, key)| (id.as_str(), SecretString::from(key.as_str())))
-            .collect();
-        AesKeyRing::from_base64(current, keys.iter().map(|(id, key)| (*id, key)))
+            .any(|(id, key)| id == current && !key.expose_secret().trim().is_empty());
+        if !named {
+            return Err(LoadKeyRingError::UnknownCurrent);
+        }
+        Ok(AesKeyRing::from_base64(
+            current,
+            self.keys.iter().map(|(id, key)| (id.as_str(), key)),
+        )?)
     }
 
     /// A digest of everything read, to tell a changed directory from an unchanged one without
@@ -187,10 +214,15 @@ impl Snapshot {
             hash.update((bytes.len() as u64).to_be_bytes());
             hash.update(bytes);
         };
-        field(self.current.as_deref().map_or("", |c| c.trim()).as_bytes());
+        field(
+            self.current
+                .as_ref()
+                .map_or("", |c| c.expose_secret().trim())
+                .as_bytes(),
+        );
         for (id, key) in &self.keys {
             field(id.as_bytes());
-            field(key.trim().as_bytes());
+            field(key.expose_secret().trim().as_bytes());
         }
         hash.finalize().into()
     }
@@ -277,6 +309,9 @@ impl ReloadingKeyRing {
 
     /// Calls [`reload`](Self::reload) every `every` until `shutdown` completes. Logs each change
     /// and each failure, and counts both in [`metrics::KEY_RING_RELOADS`].
+    ///
+    /// # Panics
+    /// If `every` is zero, as [`tokio::time::interval`] does.
     pub async fn watch(self: Arc<Self>, every: Duration, shutdown: impl Future<Output = ()>) {
         let mut ticks = tokio::time::interval(every);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -341,7 +376,6 @@ impl KeyProvider for ReloadingKeyRing {
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
-    use secrecy::ExposeSecret as _;
 
     use super::*;
     use crate::keys::generate_data_key;
@@ -410,6 +444,37 @@ mod tests {
         ));
     }
 
+    /// Pins a key pasted into `current` by mistake reaching a log through the reload warning:
+    /// whether or not it is shaped like an id, the error must not quote it.
+    #[test]
+    fn a_key_in_the_current_file_is_never_quoted() {
+        let dir = plain();
+        for pasted in [
+            format!("{}\n", key(9)),
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo".to_owned(),
+        ] {
+            write(dir.path(), CURRENT_FILE, &pasted);
+            let err = KeyRingDir::new(dir.path()).load().expect_err("refused");
+            assert!(matches!(
+                err,
+                LoadKeyRingError::InvalidCurrent | LoadKeyRingError::UnknownCurrent
+            ));
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(pasted.trim()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_current_file_naming_a_blank_key_is_refused() {
+        let dir = plain();
+        write(dir.path(), "next", "\n");
+        write(dir.path(), CURRENT_FILE, "next");
+        assert!(matches!(
+            KeyRingDir::new(dir.path()).load(),
+            Err(LoadKeyRingError::UnknownCurrent)
+        ));
+    }
+
     #[test]
     fn a_missing_directory_is_an_io_error() {
         let dir = tempdir::Dir::new();
@@ -448,7 +513,7 @@ mod tests {
         write(dir.path(), CURRENT_FILE, "missing");
         assert!(matches!(
             ring.reload(),
-            Err(LoadKeyRingError::Invalid(InvalidKeyRing::MissingCurrent(_)))
+            Err(LoadKeyRingError::UnknownCurrent)
         ));
         assert_eq!(
             ring.wrap(&generate_data_key(), b"ctx")

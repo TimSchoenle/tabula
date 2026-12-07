@@ -5,7 +5,7 @@
 mod support;
 
 use sqlx::PgPool;
-use tabula_store_pg::migrations;
+use tabula_store_pg::{MigrationFormat, export_migrations, migrations};
 
 /// Everything about the `tabula` schema an external tool could get wrong: columns, constraints
 /// and indexes, as Postgres itself describes them.
@@ -48,19 +48,32 @@ async fn describe(pool: &PgPool) -> Vec<String> {
     all
 }
 
-/// Pins the export against `migrate`: running the exported SQL in order, as a migration tool
+/// Pins the export against `migrate`: running the exported files in order, as a migration tool
 /// does, gives the same schema.
 #[tokio::test]
 async fn exported_migrations_build_the_same_schema_as_migrate() {
+    let dir = std::env::temp_dir().join(format!(
+        "tabula-export-test-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = export_migrations(&dir, MigrationFormat::Plain).expect("export");
     let migrated = support::fresh_pool().await;
     let exported = support::empty_pool().await;
-    for migration in migrations() {
+    let files: Vec<_> = written
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+        .collect();
+    assert_eq!(files.len(), migrations().len());
+    for path in files {
+        let sql = std::fs::read_to_string(path).expect("read");
         // One script per migration, as Flyway and Liquibase (`splitStatements:false`) send it.
-        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.sql))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&exported)
             .await
-            .unwrap_or_else(|err| panic!("migration {}: {err}", migration.version));
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
     }
+    let _ = std::fs::remove_dir_all(&dir);
     let expected = describe(&migrated).await;
     assert!(
         expected.iter().any(|line| line.starts_with("jobs.id ")),

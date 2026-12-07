@@ -13,4 +13,9 @@ The worker and the sweeper of the [tabula](../../README.md) engine.
   after a database restore.
 
 `examples/minimal.rs` is a complete host:
-`TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
+
+```sh
+TABULA_DATABASE_URL=postgres://user:pass@localhost/scratch \
+TABULA_KEK="$(openssl rand -base64 32)" \
+  cargo run -p tabula-runtime --example minimal
+```

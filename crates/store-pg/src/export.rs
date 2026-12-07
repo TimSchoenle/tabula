@@ -54,7 +54,9 @@ pub enum MigrationFormat {
     Plain,
     /// `V1__tabula_schema.sql`, one file per migration, unchanged. A migration that must run
     /// outside a transaction also gets a script configuration file
-    /// (`V17__jobs_due_idx.sql.conf`) setting `executeInTransaction=false`.
+    /// (`V17__jobs_due_idx.sql.conf`) setting `executeInTransaction=false`. Flyway must also run
+    /// with `flyway.postgresql.transactional.lock=false`: its default lock is held in a
+    /// transaction that `CREATE INDEX CONCURRENTLY` waits for.
     Flyway,
     /// One formatted-SQL changelog, `tabula.changelog.sql`, with a changeset `tabula:<version>`
     /// per migration. Statements are not split (`splitStatements:false`): the Postgres driver

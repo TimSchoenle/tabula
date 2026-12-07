@@ -94,9 +94,11 @@ and the database. Either reads everything the process can, by design.
 - A KEK can be rotated without re-encrypting anything: the ring wraps with its current key and
   unwraps with any key it holds. `ReloadingKeyRing` picks up a changed Secret without a restart;
   a reload that fails keeps the ring in use, so a broken update cannot take the keys away.
-- Rotation protects future data. Data keys wrapped by a compromised KEK stay exposed to whoever
-  also has the database until the data they protect is gone (retention), or until the host
-  removes that KEK, which makes that data unreadable to everyone.
+- Rotation protects data wrapped after it. It cannot revoke what an attacker already holds:
+  with a leaked KEK and copies of the database and the blobs, the data that KEK wrapped stays
+  readable to them whatever the host does next. Removing the KEK from the ring only makes that
+  data unreadable to the host. What limits the exposure is that the blobs themselves are deleted
+  at retention, so later copies hold less.
 - The ring refuses a missing current key, malformed keys and single-byte placeholders at start,
   so a process cannot start sealing under a key everybody knows.
 
