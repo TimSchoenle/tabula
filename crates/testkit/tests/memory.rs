@@ -22,7 +22,7 @@ use tabula_core::{
 };
 use tabula_core::{
     BlobClass, BlobStores, Clock, Location, Namespace, PlaceRequest, Placement, PurgeClaim,
-    StoreId, SubjectIdentifiers,
+    StoreId, SubjectIdentifiers, Unplaceable,
 };
 use tabula_runtime::{
     ExternalFinalizer, Finalizer, Finisher, PurgeAudit, RuntimeConfig, Sweeper, SweeperConfig,
@@ -48,6 +48,7 @@ fn new_job(kind: JobKind) -> NewJob {
         kind,
         subject: Some(subject()),
         identifiers: SubjectIdentifiers::new(),
+        region: None,
         external_ref: "request".to_owned(),
         priority: 0,
         deadline: None,
@@ -471,13 +472,13 @@ async fn an_external_finalize_is_retried_until_the_host_reports_done() {
 struct Tiered;
 
 impl Placement for Tiered {
-    fn place(&self, request: &PlaceRequest) -> Location {
+    fn place(&self, request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
         let id = if request.class == BlobClass::Deliverable {
             "bucket"
         } else {
             "fast"
         };
-        Location::new(StoreId::new(id).expect("id"))
+        Ok(Location::new(StoreId::new(id).expect("id")))
     }
 }
 

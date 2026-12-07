@@ -28,9 +28,9 @@ use std::time::Duration;
 use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, CreateOutcome, ExtendOutcome,
     ExtensionReason, JobId, JobKind, JobStatus, JobStore, LedgerEntry, Namespace, NewJob,
-    NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId, RestrictionStore,
-    Settle, SubjectDigest, SubjectIdentifiers, SubjectRef, TaskClass, TaskPhase, TenantId,
-    WorkerId, WorkerProfile, latest_extension,
+    NewRestriction, Purpose, Region, Restriction, RestrictionBasis, RestrictionId,
+    RestrictionStore, Settle, SubjectDigest, SubjectIdentifiers, SubjectRef, TaskClass, TaskPhase,
+    TenantId, WorkerId, WorkerProfile, latest_extension,
 };
 use tabula_core::{
     Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
@@ -70,6 +70,7 @@ fn new_job(kind: JobKind, subject_id: &str, deadline: Option<OffsetDateTime>) ->
         kind,
         subject: Some(subject(subject_id)),
         identifiers: SubjectIdentifiers::new(),
+        region: None,
         external_ref: "conformance".to_owned(),
         priority: 0,
         deadline,
@@ -213,6 +214,31 @@ pub async fn a_plan_records_resolved_identifiers<S: JobStore + ?Sized>(store: &S
     .await;
     let verify = claim(store, t0()).await;
     assert_eq!(verify.identifiers, resolved);
+}
+
+/// The region a job is created with comes back on every claim of its tasks; a job without one
+/// claims without one.
+pub async fn every_claim_carries_the_jobs_region<S: JobStore + ?Sized>(store: &S) {
+    let eu = Region::new("eu-west").expect("a valid region");
+    let tagged = NewJob {
+        region: Some(eu.clone()),
+        ..new_job(JobKind::Erase, "s1", None)
+    };
+    store.create_job(tagged, t0()).await.expect("create");
+    let plan = claim(store, t0()).await;
+    assert_eq!(plan.region.as_ref(), Some(&eu));
+    complete(store, &plan, Completion::default()).await;
+    let verify = claim(store, t0()).await;
+    assert_eq!(verify.phase, TaskPhase::Verify);
+    assert_eq!(verify.region.as_ref(), Some(&eu));
+
+    store
+        .create_job(new_job(JobKind::Erase, "s2", None), t0())
+        .await
+        .expect("create");
+    let untagged = claim(store, t0()).await;
+    assert_eq!(untagged.phase, TaskPhase::Plan);
+    assert_eq!(untagged.region, None);
 }
 
 /// Only a plan task may report identifiers.
@@ -918,6 +944,7 @@ macro_rules! job_store_conformance {
             create_unless_active_returns_the_active_job,
             an_expired_lease_settles_nothing,
             a_plan_records_resolved_identifiers,
+            every_claim_carries_the_jobs_region,
             identifiers_from_a_later_task_are_refused,
             a_finalize_transaction_needs_its_task,
             the_ledger_lists_in_order_and_sweeps,

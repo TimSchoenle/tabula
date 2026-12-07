@@ -42,6 +42,7 @@ fn erasure(subject: SubjectRef) -> NewJob {
         kind: JobKind::Erase,
         subject: Some(subject),
         identifiers: SubjectIdentifiers::new(),
+        region: None,
         external_ref: "restore".to_owned(),
         priority: 0,
         deadline: None,

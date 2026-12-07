@@ -50,6 +50,7 @@ fn new_job(kind: JobKind, max_attempts: u32) -> NewJob {
         kind,
         subject: Some(SubjectRef::new("subject-1").expect("valid subject")),
         identifiers: SubjectIdentifiers::new(),
+        region: None,
         external_ref: "request-1".to_owned(),
         priority: 0,
         deadline: None,

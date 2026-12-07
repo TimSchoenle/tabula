@@ -122,6 +122,9 @@ pub enum BlobError {
     /// The store cannot do what was asked, such as signing a URL with credentials it lacks.
     #[error("the blob store does not support this: {0}")]
     Unsupported(String),
+    /// The placement policy has no store for the blob. Permanent for the job.
+    #[error(transparent)]
+    Unplaceable(#[from] crate::placement::Unplaceable),
 }
 
 /// Byte chunks fed to [`BlobStore::put_stream`] and produced by [`BlobStore::get_stream`].

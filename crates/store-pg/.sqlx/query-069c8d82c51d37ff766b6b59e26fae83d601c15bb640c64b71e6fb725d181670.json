@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.jobs\n             (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,\n              tasks_total, singleton_class, max_attempts, created_at, updated_at, tenant_id,\n              subject_identifiers, region)\n         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12, $13, $14)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Timestamptz",
+        "Timestamptz",
+        "Jsonb",
+        "Text",
+        "Int4",
+        "Timestamptz",
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "069c8d82c51d37ff766b6b59e26fae83d601c15bb640c64b71e6fb725d181670"
+}

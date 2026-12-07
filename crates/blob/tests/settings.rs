@@ -94,3 +94,26 @@ fn s3_credentials_are_read_but_never_written() {
     );
     assert!(written.contains("exports"), "{written}");
 }
+
+/// `fanout` wraps the opened store: keys land under their hashed prefix on disk.
+#[tokio::test]
+async fn fanout_puts_keys_under_a_hashed_prefix() {
+    let root = scratch().join("blobs");
+    let settings: BlobStoreSettings = serde_json::from_value(serde_json::json!({
+        "backend": "filesystem",
+        "root": root,
+        "fanout": true,
+    }))
+    .expect("reads");
+    let store = settings.open(Access::ReadWrite).expect("opens");
+    let key = BlobKey::new("jobs/j/part").expect("key");
+    store
+        .put_stream(&key, Box::pin(stream::iter([Ok(Bytes::from_static(b"x"))])))
+        .await
+        .expect("writes");
+    let bucket = tabula_core::KeyFanout::bucket("jobs/j");
+    assert!(root.join(bucket).join("jobs/j/part").is_file());
+    assert!(!root.join("jobs").exists());
+    assert!(store.head(&key).await.expect("reads").is_some());
+    std::fs::remove_dir_all(root.parent().expect("parent")).expect("cleanup");
+}

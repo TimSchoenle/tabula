@@ -196,6 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kind: JobKind::Export,
                 subject: Some(SubjectRef::new("alice")?),
                 identifiers: SubjectIdentifiers::new(),
+                region: None,
                 external_ref: "request-1".to_owned(),
                 priority: 0,
                 deadline: None,

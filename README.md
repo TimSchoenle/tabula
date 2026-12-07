@@ -263,8 +263,16 @@ blob from its `BlobClass` (`Part` for extracted rows, `Deliverable` for volumes)
 `Single` sends everything to one store, `ByClass` picks a policy per class (tiers: parts on
 local disk, volumes in a bucket), and `Shards` spreads jobs over several stores by weighted
 rendezvous hashing of the job id, so a job's blobs stay together, adding a store moves only new
-jobs to it, and weight 0 drains a store. They compose (`ByClass` over `Shards`); a host can write
-its own, such as residency by a region of its own. The store is recorded with every part and
+jobs to it, and weight 0 drains a store. `Residency` keeps a job's blobs in the stores of its
+`Region`, the tag the host sets as `NewJob::region` (migration 0022): a job of a region the policy
+does not list fails permanently (`Unplaceable`) instead of landing elsewhere, so check the tag
+with `BlobStores::accepts` before creating the job, and tag jobs only once every worker runs a
+release that reads it. They compose (`Residency` over `ByClass` over `Shards`), and
+`PlacementSettings` (`serde` feature) builds that composition from configuration; a host can
+also write its own. A busy object store gets `KeyFanout` (`fanout = true` on its
+`BlobStoreSettings`), which stores each job's keys under a two-hex-digit hashed prefix to spread
+per-prefix request limits; recorded keys are unchanged, so turn it on only for an empty store.
+The store is recorded with every part and
 artifact (`store` columns, migration 0018) and on the download grant, and every read, sweep and
 purge goes to the recorded store, so changing the policy or adding a store never strands a blob.
 Keep a store configured while it still holds blobs; one that is gone fails those reads with

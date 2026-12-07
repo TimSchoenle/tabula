@@ -9,8 +9,8 @@ use futures::{StreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{
     ArtifactId, BlobClass, BlobError, BlobKey, BlobStores, ByteStream, Clock, DeliveryFormat,
-    JobId, JobPart, KeyProvider, LeaseId, NewArtifact, PlaceRequest, SectionError, SectionRegistry,
-    StoreId, WrappedKey, artifact_prefix,
+    JobId, JobPart, KeyProvider, LeaseId, NewArtifact, PlaceRequest, Region, SectionError,
+    SectionRegistry, StoreId, WrappedKey, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -193,7 +193,8 @@ impl From<ArchiveError> for SectionError {
             | ArchiveError::TooManyVolumes
             | ArchiveError::MissingPart
             | ArchiveError::DownloadLimit(_)
-            | ArchiveError::Manifest => Self::permanent(err.to_string()),
+            | ArchiveError::Manifest
+            | ArchiveError::Blob(BlobError::Unplaceable(_)) => Self::permanent(err.to_string()),
             ArchiveError::Blob(_) | ArchiveError::Write(_) => {
                 tracing::warn!(error = %err, "tabula archive I/O failed");
                 Self::transient("the archive could not be written")
@@ -219,6 +220,9 @@ pub struct ArchiveJob<'a> {
     /// The wrapped key the parts are sealed with ([`tabula_core::ClaimedTask::part_key`]);
     /// `None` for a job planned before parts were sealed, whose parts are plaintext.
     pub part_key: Option<&'a WrappedKey>,
+    /// The job's region ([`tabula_core::ClaimedTask::region`]), which placement keeps the
+    /// volumes in.
+    pub region: Option<&'a Region>,
 }
 
 /// How long and how often the volumes can be downloaded.
@@ -442,7 +446,7 @@ async fn write_volume(
     keys: &dyn KeyProvider,
 ) -> Result<Written, ArchiveError> {
     let (store_id, target) = blobs
-        .place(&PlaceRequest::new(BlobClass::Deliverable, job.job))
+        .place(&PlaceRequest::new(BlobClass::Deliverable, job.job).with_region(job.region))
         .map_err(ArchiveError::Blob)?;
     let id = ArtifactId::new();
     let prefix = artifact_prefix(job.job, job.lease).map_err(|e| ArchiveError::Blob(e.into()))?;
@@ -765,6 +769,7 @@ pub(crate) mod tests {
     use tabula_core::{
         BlobMeta, BlobStore, ErasePolicy, ExportPolicy, ExtractContext, Location, PartRecord,
         Partition, Placement, PlanContext, RowSink, Section, SectionErrorKind, SectionInfo,
+        Unplaceable,
     };
     use time::macros::datetime;
 
@@ -941,6 +946,7 @@ pub(crate) mod tests {
                 registry,
                 parts,
                 part_key: self.part_key.as_ref().map(|(_, wrapped)| wrapped),
+                region: None,
             };
             let terms = Terms {
                 ttl: Duration::from_secs(3600),
@@ -1241,6 +1247,7 @@ pub(crate) mod tests {
             registry: &registry,
             parts: std::slice::from_ref(&part),
             part_key: Some(&other),
+            region: None,
         };
         let config = ArchiveConfig::new("host", 1_000_000, 1_000).expect("config");
         let terms = Terms {
@@ -1407,12 +1414,12 @@ pub(crate) mod tests {
     struct ByClass;
 
     impl Placement for ByClass {
-        fn place(&self, request: &PlaceRequest) -> Location {
+        fn place(&self, request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
             let id = match request.class {
                 BlobClass::Deliverable => "deliverables",
                 _ => "parts",
             };
-            Location::new(StoreId::new(id).expect("id"))
+            Ok(Location::new(StoreId::new(id).expect("id")))
         }
     }
 
