@@ -29,8 +29,11 @@ which key-encryption key to use.
 `AesKeyRing` wraps with AES-256-GCM:
 
 ```text
-0x01 || nonce (12 bytes, random) || ciphertext (32 bytes) || tag (16 bytes)
+0x01 || nonce (12 bytes, random) || ciphertext (as long as the key) || tag (16 bytes)
 ```
+
+A data key is 32 bytes, so its wrapped form is 61 bytes. An AES ZIP password secret is 16, so its
+wrapped form is 45.
 
 The associated data is the context below. A wrapped key copied onto another record does not
 open, because its context differs.
@@ -39,6 +42,7 @@ open, because its context differs.
 |---|---|
 | A volume | artifact id (16 bytes, UUID), then the volume number (u32, big-endian) |
 | A job's parts | the bytes `tabula-part\0`, then the job id (16 bytes, UUID) |
+| An AES ZIP volume's password | the bytes `aes-zip\0`, then the volume's context above |
 
 ## Sealed streams (volumes and parts)
 

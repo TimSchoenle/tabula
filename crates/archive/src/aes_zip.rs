@@ -115,7 +115,9 @@ pub(crate) fn generate_password() -> SecretSlice<u8> {
 /// The password a secret reads as: 26 characters of unpadded base32.
 pub(crate) fn password_text(secret: &SecretSlice<u8>) -> SecretString {
     let bytes = secret.expose_secret();
-    let mut text = String::with_capacity(bytes.len().div_ceil(5) * 8);
+    // Exactly the output length, so turning it into a `SecretString` does not reallocate and
+    // leave an unwiped copy behind.
+    let mut text = String::with_capacity((bytes.len() * 8).div_ceil(5));
     // Only the low `bits` bits are pending; the ones shifted out above were already written.
     let mut buffer = 0u16;
     let mut bits = 0u32;

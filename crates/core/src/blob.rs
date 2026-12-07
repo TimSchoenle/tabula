@@ -272,8 +272,8 @@ pub trait BlobStore: Send + Sync {
 pub struct PresignOptions {
     /// How long the URL can be used, from when it is signed.
     pub expires_in: std::time::Duration,
-    /// The file name the response offers the blob under, as an attachment.
-    pub download_name: Option<String>,
+    /// Set only through [`with_download_name`](Self::with_download_name), which validates it.
+    download_name: Option<String>,
 }
 
 /// Error returned for a download name that a `Content-Disposition` header cannot carry as is.
@@ -308,6 +308,12 @@ impl PresignOptions {
         }
         self.download_name = Some(name.to_owned());
         Ok(self)
+    }
+
+    /// The file name the response offers the blob under, as an attachment.
+    #[must_use]
+    pub fn download_name(&self) -> Option<&str> {
+        self.download_name.as_deref()
     }
 
     /// The `Content-Disposition` value [`download_name`](Self::download_name) asks for.

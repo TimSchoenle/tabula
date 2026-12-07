@@ -119,7 +119,10 @@ volume. With `DeliveryChannel::PresignedRedirect { ttl }` (`DeliverySettings`, 5
 default, at most an hour) an AES ZIP becomes `Download::Redirect`: a presigned GET minted per
 redemption, with `response-content-disposition` naming the download, for the host to answer with
 `302`. `Delivery::new` refuses redirects over sealed volumes and over a placement that may put a
-volume in a store that cannot presign (`Placement::candidates`). Sealed volumes, and AES ZIPs in a
+volume in a store that cannot presign (`Placement::candidates`). `Delivery::check_drain` refuses a
+sweeper `drain` shorter than the redirect lifetime: the sweeper deletes a volume `drain` after its
+last download, and the URL for that download must expire first, so raise `drain` to at least
+`redirect_ttl` (the default 1 minute is below the default 5). Sealed volumes, and AES ZIPs in a
 store that cannot presign, are still streamed. Azure's signer cannot bind the file name, so an
 Azure redirect downloads under the key's name (`volume-001.zip`).
 

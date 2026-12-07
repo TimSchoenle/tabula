@@ -58,9 +58,13 @@ and the database. Either reads everything the process can, by design.
 
 ### Tampering with exported data
 
-- Every chunk is authenticated before any of its plaintext is released; a reader stops at the
-  first chunk that fails. Dropped, reordered, repeated and truncated chunks fail, and a range read
-  that ends the volume authenticates the final chunk's `last` flag.
+- Every chunk of a sealed volume is authenticated before any of its plaintext is released; a
+  reader stops at the first chunk that fails. Dropped, reordered, repeated and truncated chunks
+  fail, and a range read that ends the volume authenticates the final chunk's `last` flag.
+- An AES ZIP volume is authenticated per entry, by the subject's archive tool checking each
+  entry's MAC. The central directory and entry names are not authenticated: a bucket writer can
+  drop or reorder entries, which `manifest.json` (itself an authenticated entry) shows. When the
+  host streams one, it checks only its length.
 - `manifest.json` lists every part with its SHA-256 and the volume that holds it, in every
   volume, so a subject can check a set of volumes for completeness.
 - The format version is bound into every chunk, so a volume cannot be downgraded to the
@@ -75,7 +79,11 @@ and the database. Either reads everything the process can, by design.
   an hour). Anyone who sees it in that window can fetch the blob as often as they like. Only AES
   ZIP volumes are redirected, so what they fetch still needs the password; a sealed volume is
   always streamed by the host.
-- Deliveries stop once an export is withdrawn, and a purged artifact is never served.
+- Withdrawing an export stops new deliveries and ticket redemptions, and a purged artifact is
+  not served by a new grant. A presigned URL issued before stays valid until it expires, and its
+  blob stays fetchable until the sweeper deletes it. `Delivery::check_drain` refuses a sweeper
+  drain shorter than the redirect lifetime, so a URL for a volume's last download does not
+  outlive its blob either.
 
 ### Personal data leaking into logs, metrics and errors
 

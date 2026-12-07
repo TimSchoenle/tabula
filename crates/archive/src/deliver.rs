@@ -50,6 +50,15 @@ pub enum InvalidDelivery {
     /// A store new volumes may be placed in cannot presign URLs.
     #[error("blob store {0} may hold new volumes but cannot presign URLs")]
     NoPresign(StoreId),
+    /// The sweeper's purge drain is shorter than the redirect lifetime, so a URL handed out for
+    /// a volume's last download could outlive its blob.
+    #[error("a purge drain of {drain:?} is shorter than the redirect lifetime of {ttl:?}")]
+    DrainBelowRedirect {
+        /// The sweeper's drain.
+        drain: Duration,
+        /// The redirect lifetime.
+        ttl: Duration,
+    },
     /// The placement policy names a store that is not configured.
     #[error("the placement policy names blob store {0:?}, which is not configured")]
     UnknownStore(String),
@@ -139,6 +148,24 @@ impl Delivery {
         })
     }
 
+    /// Checks the sweeper's [`drain`](tabula_core::ArtifactStore::claim_purges) against the
+    /// redirect lifetime. The sweeper deletes an exhausted or expired volume `drain` after its
+    /// last download, so a redirect minted for that download must expire first, or the subject
+    /// follows it to a deleted blob with the download already counted. Call it at startup with
+    /// the drain the sweepers run with; raise the drain rather than shorten the lifetime below
+    /// what a browser needs.
+    ///
+    /// # Errors
+    /// [`InvalidDelivery::DrainBelowRedirect`] when redirecting with a lifetime above `drain`.
+    pub const fn check_drain(&self, drain: Duration) -> Result<(), InvalidDelivery> {
+        match self.channel {
+            DeliveryChannel::PresignedRedirect { ttl } if ttl.as_nanos() > drain.as_nanos() => {
+                Err(InvalidDelivery::DrainBelowRedirect { drain, ttl })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The channel downloads go over.
     #[must_use]
     pub const fn channel(&self) -> DeliveryChannel {
@@ -213,37 +240,28 @@ impl Delivery {
 /// after its size was checked does not pass as the recorded volume. Its contents are the AES ZIP's
 /// own to authenticate: each entry carries a MAC the subject's tool checks.
 fn checked_len(body: ByteStream, expected: u64) -> ByteStream {
-    let mut seen = 0u64;
-    let mut done = false;
-    let checked = body
-        .map(Some)
-        .chain(stream::once(async { None }))
-        .filter_map(move |item| {
-            let out = match item {
-                _ if done => None,
-                Some(Ok(chunk)) => {
-                    seen = seen.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                    if seen > expected {
-                        done = true;
-                        Some(Err(std::io::Error::other(
-                            "the volume is longer than recorded",
-                        )))
-                    } else {
-                        Some(Ok(chunk))
-                    }
+    // `None` once the stream has ended or failed: the source is not polled again.
+    let state = Some((body, 0u64));
+    Box::pin(stream::unfold(state, move |state| async move {
+        let (mut body, seen) = state?;
+        match body.next().await {
+            Some(Ok(chunk)) => {
+                let seen = seen.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                if seen > expected {
+                    let err = std::io::Error::other("the volume is longer than recorded");
+                    Some((Err(err), None))
+                } else {
+                    Some((Ok(chunk), Some((body, seen))))
                 }
-                Some(Err(err)) => {
-                    done = true;
-                    Some(Err(err))
-                }
-                None if seen < expected => Some(Err(std::io::Error::other(
-                    "the volume is shorter than recorded",
-                ))),
-                None => None,
-            };
-            futures::future::ready(out)
-        });
-    Box::pin(checked)
+            }
+            Some(Err(err)) => Some((Err(err), None)),
+            None if seen < expected => {
+                let err = std::io::Error::other("the volume is shorter than recorded");
+                Some((Err(err), None))
+            }
+            None => None,
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -585,11 +603,45 @@ mod tests {
                 .is_err()
         );
         assert!(collect(checked_len(chunks(&[b"ab"]), 3)).await.is_err());
-        // Nothing follows the error.
-        let mut long = checked_len(chunks(&[b"abcd", b"ef", b"gh"]), 4);
+        // Nothing follows the error, and the source is not read past it.
+        let source: ByteStream = Box::pin(
+            futures::stream::iter([
+                Ok(Bytes::from_static(b"abcd")),
+                Ok(Bytes::from_static(b"ef")),
+            ])
+            .chain(futures::stream::poll_fn(
+                |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> {
+                    panic!("the source was polled after the length check failed")
+                },
+            )),
+        );
+        let mut long = checked_len(source, 4);
         assert!(long.next().await.expect("first").is_ok());
         assert!(long.next().await.expect("error").is_err());
         assert!(long.next().await.is_none());
+    }
+
+    #[test]
+    fn a_redirect_must_expire_before_the_sweeper_drains_its_blob() {
+        let dir = Dir::new();
+        let blobs = stores(&dir);
+        let redirect =
+            Delivery::new(REDIRECT, &config(DeliveryFormat::AesZip), &blobs).expect("delivery");
+        assert_eq!(redirect.check_drain(DEFAULT_REDIRECT_TTL), Ok(()));
+        assert_eq!(
+            redirect.check_drain(Duration::from_mins(1)),
+            Err(InvalidDelivery::DrainBelowRedirect {
+                drain: Duration::from_mins(1),
+                ttl: DEFAULT_REDIRECT_TTL
+            })
+        );
+        let stream = Delivery::new(
+            DeliveryChannel::HostStream,
+            &config(DeliveryFormat::AesZip),
+            &blobs,
+        )
+        .expect("delivery");
+        assert_eq!(stream.check_drain(Duration::ZERO), Ok(()));
     }
 
     #[test]
