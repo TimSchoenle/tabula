@@ -141,3 +141,49 @@ async fn reports_a_refused_connection_as_a_transient_connect_failure() {
     let error = client.send(request).await.expect_err("nothing listens");
     assert_eq!(error.kind, SectionErrorKind::Transient);
 }
+
+#[tokio::test]
+async fn reports_a_body_that_breaks_off_and_a_client_timeout() {
+    // Announces ten bytes, sends three, then closes.
+    let (base, server) =
+        serve_once("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc").await;
+    let transport = ReqwestTransport::new(ReqwestTransport::builder().build().expect("client"));
+    let request = http::Request::get(format!("{base}/items"))
+        .body(bytes::Bytes::new())
+        .expect("request");
+    let Ok(response) = tabula_http::Transport::send(&transport, request).await else {
+        panic!("the head arrived");
+    };
+    let mut body = response.into_body();
+    let mut kinds = Vec::new();
+    while let Some(chunk) = futures::StreamExt::next(&mut body).await {
+        if let Err(error) = chunk {
+            kinds.push(error.kind());
+        }
+    }
+    assert_eq!(kinds, vec![TransportErrorKind::Body]);
+    server.await.expect("server");
+
+    // Accepts and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let silent = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(socket);
+    });
+    let transport = ReqwestTransport::new(
+        ReqwestTransport::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("client"),
+    );
+    let request = http::Request::get(format!("http://{address}/v1/items"))
+        .body(bytes::Bytes::new())
+        .expect("request");
+    let Err(error) = tabula_http::Transport::send(&transport, request).await else {
+        panic!("nothing answers, yet a response arrived");
+    };
+    assert_eq!(error.kind(), TransportErrorKind::Timeout);
+    silent.abort();
+}
