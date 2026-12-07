@@ -12,7 +12,8 @@
 //! inside one can never split a parameter or a link.
 //!
 //! For raw header lines it only checks that a found target came from a header mentioning
-//! `next`, and that the parser does not panic.
+//! `next` once backslashes are dropped (a quoted-pair spells the character it escapes), and that
+//! the parser does not panic.
 //!
 //! # Input
 //!
@@ -91,7 +92,9 @@ pub fn check(data: &str) {
     let mut mentions_next = built.iter().flatten().any(is_next);
     for line in &raw {
         if let Ok(value) = HeaderValue::from_bytes(line) {
+            // Without backslashes: a quoted-pair (`n\ext`) reads as the character it escapes.
             mentions_next |= String::from_utf8_lossy(line)
+                .replace('\\', "")
                 .to_ascii_lowercase()
                 .contains("next");
             headers.append(header::LINK, value);

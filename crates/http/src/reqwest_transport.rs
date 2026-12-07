@@ -1,5 +1,7 @@
 //! [`ReqwestTransport`]: a [`Transport`] over a [`reqwest::Client`].
 
+use std::fmt;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt as _;
@@ -18,9 +20,17 @@ use crate::transport::{BodyStream, Transport, TransportError, TransportErrorKind
 ///
 /// Errors keep their `reqwest` source for the host's logs, with the URL stripped, since it may
 /// hold subject data.
-#[derive(Clone, Debug)]
+///
+/// `Debug` leaves the client out: its default headers may carry the host's credentials.
+#[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+}
+
+impl fmt::Debug for ReqwestTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReqwestTransport").finish_non_exhaustive()
+    }
 }
 
 impl ReqwestTransport {

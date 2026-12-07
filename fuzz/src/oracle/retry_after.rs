@@ -9,7 +9,8 @@
 //!   seconds, and anything too large for a `u64` or beyond `MAX_RETRY_AFTER` as the cap.
 //! - A date the oracle wrote itself with `httpdate::fmt_http_date` reads as the time from the
 //!   clock to it, zero when it lies in the past, capped.
-//! - Whatever else the parser accepts is never above the cap and never digits-only.
+//! - Any other value reads as the date `httpdate` parses from it, relative to the clock and
+//!   capped, or as `None` when it is not one.
 //!
 //! # Input
 //!
@@ -94,13 +95,12 @@ fn raw_value(raw: &[u8], read: Option<Duration>, clock: SystemTime) {
         assert_eq!(read, Some(expected), "delay seconds {trimmed:?}");
         return;
     }
-    // Not delay seconds: the only other accepted form is a date, read relative to the clock.
-    if let Some(after) = read {
-        let at = httpdate::parse_http_date(trimmed).expect("only a date reads as a delay");
-        let expected = at
-            .duration_since(clock)
+    // Not delay seconds: the only other accepted form is a date, read relative to the clock, and
+    // a value that is not one reads as `None`.
+    let expected = httpdate::parse_http_date(trimmed).ok().map(|at| {
+        at.duration_since(clock)
             .unwrap_or(Duration::ZERO)
-            .min(MAX_RETRY_AFTER);
-        assert_eq!(after, expected, "the date {trimmed:?}");
-    }
+            .min(MAX_RETRY_AFTER)
+    });
+    assert_eq!(read, expected, "the date {trimmed:?}");
 }
