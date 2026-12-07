@@ -226,6 +226,13 @@ pub enum ErasePolicy {
         /// Where the data is held and who handles it.
         reason: String,
     },
+    /// Held by a third-party processor (payment, email, CRM), erased and verified through its
+    /// API, as `External` is through its [`SectionEraser`], which must be registered. The export
+    /// README names the processor, so the subject learns the data sat with a third party.
+    Processor {
+        /// The processor, as the subject should read it, such as `Stripe (payments)`.
+        name: String,
+    },
 }
 
 /// Whether a section failure may succeed on retry.

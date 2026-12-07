@@ -1419,7 +1419,10 @@ impl Inner {
         let subject = subject_of(task)?;
         for section in self.registry.iter() {
             match section.erase_policy() {
-                ErasePolicy::Explicit | ErasePolicy::External { .. } | ErasePolicy::Cascade => {
+                ErasePolicy::Explicit
+                | ErasePolicy::External { .. }
+                | ErasePolicy::Processor { .. }
+                | ErasePolicy::Cascade => {
                     self.eraser_for(section.name())?;
                 }
                 ErasePolicy::RetainedPseudonymised { .. } => {}
@@ -1612,7 +1615,7 @@ fn subject_of(task: &ClaimedTask) -> Result<&SubjectRef, SectionError> {
 fn verifies(section: &dyn Section) -> bool {
     matches!(
         section.erase_policy(),
-        ErasePolicy::Explicit | ErasePolicy::External { .. }
+        ErasePolicy::Explicit | ErasePolicy::External { .. } | ErasePolicy::Processor { .. }
     )
 }
 

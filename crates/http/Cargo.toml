@@ -1,0 +1,53 @@
+[package]
+name = "tabula-http"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP helpers for data-subject-request sections backed by processor APIs: status mapping, pagination, rate limits, erasure."
+# Not on crates.io until 1.0; consumers depend on a git tag.
+publish = false
+
+[features]
+# Serialize/Deserialize on `ApiSettings`, durations written as `30s`.
+serde = ["dep:serde", "dep:terrace-scalars"]
+# `terrace_describe::Describe` on the same types, for terrace-config.
+describe = ["serde", "dep:terrace-describe"]
+# `tabula_http::mock`: a scripted in-process `Transport` for testing sections without a network.
+testing = []
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+# Only the clock and the direct (unkeyed) limiter: the keyed limiter's `dashmap` is not needed.
+governor = { version = "0.10", default-features = false, features = ["std"] }
+http = "1"
+httpdate = "1"
+metrics = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tabula-core = { path = "../core" }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+url = "2.5"
+serde = { workspace = true, optional = true }
+terrace-describe = { workspace = true, optional = true }
+terrace-scalars = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "api"
+required-features = ["testing"]

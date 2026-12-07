@@ -40,6 +40,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
 | `tabula-testkit` | test helpers for hosts: in-memory stores and the section conformance kit | memory |
+| `tabula-http` | helpers for sections backed by processor APIs: status mapping, pagination, rate limits, erasure | via the host's client |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -247,6 +248,18 @@ writes volumes where `blobs.place` puts a `Deliverable`, recording that store on
 `NewArtifact`; `tabula_archive::assemble` does both. To open a volume, pass
 `blobs.get(&grant.store)` to `open_volume`.
 
+### Processor APIs
+
+Data a third-party processor holds (payment, email, CRM, support desk) is exported and erased
+through its API with `tabula-http`. The host wraps its own HTTP client as a `Transport`, builds an
+`ApiClient` per processor from `ApiSettings` (base URL, timeout, body limit, rate, retries), and
+calls `Paginator::run` inside `Section::extract`. Every URL the API returns is pinned to the base
+URL's origin, and errors name the method and path template only. A section whose processor
+erases the data declares `ErasePolicy::Processor { name }`, registers an `ApiEraser` (a
+synchronous delete, a delete by query, or an asynchronous erasure job whose erase task is
+deferred until the processor reports it done), and the export README names the processor. See
+[crates/http/README.md](crates/http/README.md).
+
 ### Configuration
 
 Every settings type deserializes with feature `serde` and implements terrace-describe's
@@ -264,6 +277,7 @@ host's keys. tabula never depends on terrace-config itself.
 | `ArchiveSettings` | archive | Volume prefix, size cap, compression level; `into_config` takes the part size. |
 | `Terms` | archive | Volume lifetime and download count. |
 | `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
+| `ApiSettings` | http | A processor API: base URL, timeout, body limit, rate, retries. |
 
 Durations are written `30s`, `15m`, `7d` or `1h30m` (terrace-scalars). Every type refuses unknown
 keys. Secrets (S3 and Azure keys, a GCS service account, inline key-encryption keys) are marked

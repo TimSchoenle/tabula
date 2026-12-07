@@ -1,0 +1,51 @@
+//! The metric names tabula-http records, and their descriptions for the host's recorder.
+
+use std::time::Duration;
+
+use http::StatusCode;
+
+/// Requests sent, labelled by `section` and `status_class` (`2xx` to `5xx`, `1xx`, or `error`
+/// when no response arrived).
+pub const API_REQUESTS: &str = "tabula_api_requests_total";
+/// Time per request, body included, labelled by `section`.
+pub const API_REQUEST_DURATION: &str = "tabula_api_request_duration_seconds";
+/// Time a request waited for the rate limiter, labelled by `section`.
+pub const API_RATE_LIMIT_WAIT: &str = "tabula_api_rate_limit_wait_seconds";
+
+/// Registers descriptions for every series above. Call once after installing a recorder.
+pub fn describe() {
+    ::metrics::describe_counter!(API_REQUESTS, "Requests sent to processor APIs.");
+    ::metrics::describe_histogram!(
+        API_REQUEST_DURATION,
+        ::metrics::Unit::Seconds,
+        "Time per processor API request, body included."
+    );
+    ::metrics::describe_histogram!(
+        API_RATE_LIMIT_WAIT,
+        ::metrics::Unit::Seconds,
+        "Time a processor API request waited for the rate limiter."
+    );
+}
+
+pub(crate) fn request(section: &str, status: Option<StatusCode>) {
+    let class = match status.map(|status| status.as_u16() / 100) {
+        Some(1) => "1xx",
+        Some(2) => "2xx",
+        Some(3) => "3xx",
+        Some(4) => "4xx",
+        Some(5) => "5xx",
+        _ => "error",
+    };
+    ::metrics::counter!(API_REQUESTS, "section" => section.to_owned(), "status_class" => class)
+        .increment(1);
+}
+
+pub(crate) fn request_duration(section: &str, elapsed: Duration) {
+    ::metrics::histogram!(API_REQUEST_DURATION, "section" => section.to_owned())
+        .record(elapsed.as_secs_f64());
+}
+
+pub(crate) fn rate_limited(section: &str, waited: Duration) {
+    ::metrics::histogram!(API_RATE_LIMIT_WAIT, "section" => section.to_owned())
+        .record(waited.as_secs_f64());
+}

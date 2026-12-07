@@ -231,7 +231,7 @@ pub async fn check_erasure(
     }
     let deletes = matches!(
         section.erase_policy(),
-        ErasePolicy::Explicit | ErasePolicy::External { .. }
+        ErasePolicy::Explicit | ErasePolicy::External { .. } | ErasePolicy::Processor { .. }
     );
     if deletes && section.export_policy() == ExportPolicy::Exported {
         let partitions = plan(section, &who, as_of).await?;
