@@ -15,3 +15,8 @@ prefixes do not nest. Backend caveats (multipart cleanup, Azure's uncommitted bl
 [repository README](../../README.md#blob-backends).
 
 Feature `integration` runs the conformance suite against a RustFS container (needs Docker).
+
+Feature `serde` adds `BlobStoreSettings`, one store as configuration names it (`backend` plus
+that backend's section), which `open` builds read-write or read-only; feature `describe` adds
+the terrace-describe schema of it and of each backend's settings (see the
+[repository README](../../README.md#configuration)).

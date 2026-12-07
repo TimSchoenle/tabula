@@ -6,6 +6,8 @@
 pub mod artifact;
 pub mod blob;
 pub mod clock;
+#[cfg(feature = "describe")]
+pub mod config;
 pub mod deadline;
 pub mod id;
 pub mod keys;

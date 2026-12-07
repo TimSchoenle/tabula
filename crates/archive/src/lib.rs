@@ -15,15 +15,19 @@ mod part;
 mod plan;
 mod readme;
 mod seal;
+#[cfg(feature = "serde")]
+mod settings;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod zip;
 
 pub use assemble::{
-    ArchiveConfig, ArchiveError, ArchiveJob, InvalidArchiveConfig, Terms, assemble,
-    volume_file_name,
+    ArchiveConfig, ArchiveError, ArchiveJob, InvalidArchiveConfig, InvalidTerms, MAX_TTL, Terms,
+    assemble, volume_file_name,
 };
 pub use key_dir::{CURRENT_FILE, KeyRingDir, LoadKeyRingError, Reload, ReloadingKeyRing};
 pub use keys::{AesKeyRing, InvalidKeyRing};
 pub use part::{PartKey, sealed_part_len};
 pub use seal::{OpenError, SealedVolume, open_volume, open_volume_range};
+#[cfg(feature = "serde")]
+pub use settings::{ArchiveSettings, KeyRingSettings, KeyRingSettingsError};

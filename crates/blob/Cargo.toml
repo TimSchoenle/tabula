@@ -24,6 +24,10 @@ uuid = { workspace = true }
 # 0.14.2 at least: earlier 0.14 releases skip the abort when a part fails during `finish`.
 object_store = { version = "0.14.2", default-features = false, optional = true }
 secrecy = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+terrace-describe = { workspace = true, optional = true }
+terrace-scalars = { workspace = true, optional = true }
 
 [features]
 # `ObjectBlobStore` over any `object_store` client; on its own, only the in-memory one.
@@ -38,9 +42,14 @@ gcs = ["signer", "object_store/gcp", "dep:secrecy"]
 azure = ["signer", "object_store/azure", "dep:secrecy"]
 # Opt-in: the conformance suite against a RustFS container needs Docker.
 integration = ["s3"]
+# `BlobStoreSettings`, and Serialize/Deserialize on the settings of each cloud feature enabled.
+serde = ["dep:serde", "dep:thiserror", "tabula-core/serde"]
+# `terrace_describe::Describe` on the same types, for terrace-config.
+describe = ["serde", "dep:terrace-describe", "dep:terrace-scalars", "tabula-core/describe"]
 
 [dev-dependencies]
 tabula-testkit = { path = "../testkit" }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 testcontainers = { workspace = true, features = ["reusable-containers"] }
 

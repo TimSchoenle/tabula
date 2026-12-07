@@ -247,6 +247,34 @@ writes volumes where `blobs.place` puts a `Deliverable`, recording that store on
 `NewArtifact`; `tabula_archive::assemble` does both. To open a volume, pass
 `blobs.get(&grant.store)` to `open_volume`.
 
+### Configuration
+
+Every settings type deserializes with feature `serde` and implements terrace-describe's
+`Describe` with feature `describe`, so a host's own configuration root can nest them and
+[terrace-config](https://github.com/TimSchoenle/terrace-config) loads and documents them with the
+host's keys. tabula never depends on terrace-config itself.
+
+| Type | Crate | Notes |
+|---|---|---|
+| `WorkerProfile` | core | Classes, concurrency, largest task cost, lease. |
+| `RuntimeConfig` | runtime | The light and heavy class are required; every timing has a default. |
+| `SweeperConfig` | runtime | `interval` and `orphan_grace` are required. |
+| `PgStoreConfig` | store-pg | Every field has a default. |
+| `BlobStoreSettings` | blob | One store: `backend` plus its section (`root`, `s3`, `gcs`, `azure`); `open` builds it. |
+| `ArchiveSettings` | archive | Volume prefix, size cap, compression level; `into_config` takes the part size. |
+| `Terms` | archive | Volume lifetime and download count. |
+| `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
+
+Durations are written `30s`, `15m`, `7d` or `1h30m` (terrace-scalars). Every type refuses unknown
+keys. Secrets (S3 and Azure keys, a GCS service account, inline key-encryption keys) are marked
+secret in the schema, so terrace-config takes them from the secrets directory or `_FILE` variables,
+and none of them is ever serialized back. Nothing validates on deserialization alone: call each
+type's `validate` (or `open`, `into_config`, `load`) once the configuration is loaded, which also
+checks rules across fields, such as `RuntimeConfig::blob_sweep_delay` against the worker's lease.
+Several blob stores are the host's to name: a map from `StoreId` to `BlobStoreSettings`, opened
+into `BlobStores`. [examples/terrace](examples/terrace) loads all of it and renders the schema;
+an application must pin terrace-config to a release on the same `terrace-describe` tag as tabula.
+
 ## Further reading
 
 - [docs/format.md](docs/format.md): the byte layout of volumes, parts, wrapped keys and the

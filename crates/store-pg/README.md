@@ -13,3 +13,6 @@ the [tabula](../../README.md) engine, in its own schema `tabula`.
 
 Feature `integration` runs the store tests against Postgres: a container (needs Docker), or the
 server `TABULA_TEST_DATABASE_URL` names.
+
+Feature `serde` deserializes `PgStoreConfig`; feature `describe` adds its terrace-describe schema
+(see the [repository README](../../README.md#configuration)).

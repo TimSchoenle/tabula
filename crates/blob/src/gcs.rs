@@ -9,7 +9,16 @@ use tabula_core::{BlobError, BlobKey};
 use crate::object::{ObjectBlobStore, backend};
 
 /// Where a GCS [`ObjectBlobStore`] keeps its objects, and how it authenticates.
+///
+/// With the `serde` feature it reads from configuration. The credentials are never written back
+/// out: serializing skips them.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 #[non_exhaustive]
 pub struct GcsSettings {
     /// Bucket every object goes into. It must exist.
@@ -18,8 +27,15 @@ pub struct GcsSettings {
     /// uses application default credentials: the file `GOOGLE_APPLICATION_CREDENTIALS` names,
     /// then gcloud's well-known file, then the metadata server. Those cannot be checked to sign
     /// URLs at startup, so a store without a key offers no presigning.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing))]
+    #[cfg_attr(feature = "describe", config(secret))]
     pub service_account_key: Option<SecretString>,
     /// Key prefix every object is stored under, so one bucket can hold several stores.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "tabula_core::config::BlobKeyText")
+    )]
     pub prefix: Option<BlobKey>,
 }
 

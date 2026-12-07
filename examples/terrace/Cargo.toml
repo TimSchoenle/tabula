@@ -1,0 +1,44 @@
+# A workspace of its own, like `fuzz/` and `bench/`: terrace-config is a git dependency with a
+# tree (figment, toml, regex) the libraries' `Cargo.lock` and `cargo deny` budget have no use for.
+[workspace]
+
+[package]
+name = "tabula-terrace-example"
+version = "0.0.0"
+edition = "2024"
+authors = ["Tim Schönle"]
+license = "MIT"
+publish = false
+# `src/bin/schema.rs` is the second binary; a plain `cargo run` runs the loader.
+default-run = "tabula-terrace-example"
+description = "Loading tabula's settings with terrace-config, and rendering their schema."
+repository = "https://github.com/TimSchoenle/tabula"
+
+[dependencies]
+tabula-archive = { path = "../../crates/archive", features = ["describe"] }
+tabula-blob = { path = "../../crates/blob", features = ["describe", "s3"] }
+tabula-core = { path = "../../crates/core", features = ["describe"] }
+tabula-runtime = { path = "../../crates/runtime", features = ["describe"] }
+tabula-store-pg = { path = "../../crates/store-pg", features = ["describe"] }
+# Must pin a release that depends on the same `terrace-describe` tag as tabula's workspace manifest
+# (`terrace-describe-v1.1.0`): Cargo does not unify git dependencies across tags, and two copies
+# of the trait would not satisfy each other. v0.20.0 is the first release that renders `Scalar`
+# forms.
+terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.0", default-features = false, features = ["loader", "schema-cli"] }
+
+# Restated rather than inherited; must not drift below the root manifest's.
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.0", default-features = false, features = ["loader", "schema-cli", "testing"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

@@ -25,6 +25,19 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
+terrace-describe = { workspace = true, optional = true }
+terrace-scalars = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Holds the published patterns to the parsers they describe.
+regex = "1"
+
+[features]
+# Serialize/Deserialize on the settings types (`WorkerProfile`), with durations written as `15m`.
+serde = ["dep:terrace-scalars"]
+# `terrace_describe::Describe` on the same types, so terrace-config can load them, document them
+# and render a JSON Schema; and the `Scalar` forms of `TaskClass` and `BlobKey`.
+describe = ["serde", "dep:terrace-describe"]
 
 [lints]
 workspace = true

@@ -13,3 +13,6 @@ I/O: stores, blob backends and hosts implement the traits defined here.
 
 The integration guide is the [repository README](../../README.md); stored formats are in
 [docs/format.md](../../docs/format.md).
+
+Feature `serde` deserializes `WorkerProfile`; feature `describe` adds its terrace-describe schema
+(see the [repository README](../../README.md#configuration)).

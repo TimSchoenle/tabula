@@ -30,15 +30,34 @@ pub enum ProfileError {
 }
 
 /// What one worker is willing to run.
+///
+/// With the `serde` feature it reads from configuration, every field required and the lease
+/// written as a duration (`5m`); call [`validate`](Self::validate) after loading.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 pub struct WorkerProfile {
     /// Task classes this worker claims.
+    #[cfg_attr(
+        feature = "describe",
+        config(element_scalar_from = "crate::config::TaskClassText")
+    )]
     pub classes: Vec<TaskClass>,
     /// Tasks run at once.
     pub concurrency: NonZeroU32,
     /// Largest task cost this worker will claim.
+    #[cfg_attr(feature = "describe", config(range(min = 1)))]
     pub max_task_cost: u64,
     /// How long a claimed task may go without a heartbeat before another worker may take it.
+    #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
     pub lease: Duration,
 }
 
@@ -90,6 +109,27 @@ mod tests {
     }
 
     const HEARTBEAT: Duration = Duration::from_secs(10);
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn reads_and_writes_configuration() {
+        let text =
+            r#"{"classes":["extract.light"],"concurrency":2,"max_task_cost":1000,"lease":"30s"}"#;
+        let read: WorkerProfile = serde_json::from_str(text).expect("reads");
+        assert_eq!(read, profile());
+        assert_eq!(serde_json::to_string(&read).expect("writes"), text);
+        for wrong in [
+            r#"{"classes":["Extract"],"concurrency":2,"max_task_cost":1,"lease":"30s"}"#,
+            r#"{"classes":[],"concurrency":0,"max_task_cost":1,"lease":"30s"}"#,
+            r#"{"classes":[],"concurrency":2,"max_task_cost":1,"lease":"30"}"#,
+            r#"{"classes":[],"concurrency":2,"max_task_cost":1,"lease":"30s","extra":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<WorkerProfile>(wrong).is_err(),
+                "{wrong}"
+            );
+        }
+    }
 
     #[test]
     fn accepts_a_profile_with_classes_and_a_long_enough_lease() {

@@ -7,7 +7,16 @@ use tabula_core::{BlobError, BlobKey};
 use crate::object::{ObjectBlobStore, backend};
 
 /// Where an Azure [`ObjectBlobStore`] keeps its objects, and the key it signs requests with.
+///
+/// With the `serde` feature it reads from configuration. The credentials are never written back
+/// out: serializing skips them.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
 #[non_exhaustive]
 pub struct AzureSettings {
     /// Storage account name.
@@ -15,13 +24,22 @@ pub struct AzureSettings {
     /// Container every object goes into. It must exist.
     pub container: String,
     /// The account's access key, which also signs presigned (SAS) URLs.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
+    #[cfg_attr(feature = "describe", config(secret))]
     pub access_key: SecretString,
     /// Base URL of an account-addressed service, such as a sovereign cloud or a custom domain;
     /// containers are addressed directly under it. `None` uses
     /// `https://<account>.blob.core.windows.net`. Emulators that put the account in the path
     /// (Azurite) are not supported. Plain `http://` is accepted only when spelled out here.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(feature = "describe", config(scalar_from = "terrace_scalars::UrlText"))]
     pub endpoint: Option<String>,
     /// Key prefix every object is stored under, so one container can hold several stores.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "tabula_core::config::BlobKeyText")
+    )]
     pub prefix: Option<BlobKey>,
 }
 

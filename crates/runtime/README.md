@@ -20,3 +20,7 @@ TABULA_DATABASE_URL=postgres://user:pass@localhost/scratch \
 TABULA_KEK="$(openssl rand -base64 32)" \
   cargo run -p tabula-runtime --example minimal
 ```
+
+Feature `serde` deserializes `RuntimeConfig` and `SweeperConfig`; feature `describe` adds their
+terrace-describe schema. Their `validate` methods check what deserialization cannot (see the
+[repository README](../../README.md#configuration)).

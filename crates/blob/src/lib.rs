@@ -29,6 +29,8 @@ mod gcs;
 mod object;
 #[cfg(feature = "s3")]
 mod s3;
+#[cfg(feature = "serde")]
+mod settings;
 
 #[cfg(feature = "azure")]
 pub use azure::AzureSettings;
@@ -42,6 +44,8 @@ pub use object::ObjectBlobStore;
 pub use object_store;
 #[cfg(feature = "s3")]
 pub use s3::S3Settings;
+#[cfg(feature = "serde")]
+pub use settings::{Access, Backend, BlobStoreSettings, OpenBlobStoreError};
 
 const READ_CHUNK: usize = 64 * 1024;
 /// Holds in-flight writes. Keys cannot start with `.`, so no key can name it, and
