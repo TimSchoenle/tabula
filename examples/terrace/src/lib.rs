@@ -149,7 +149,16 @@ impl Config {
     /// # Errors
     /// The [`BuildError`] of the first section that does not pass its `validate`.
     pub fn build(self) -> Result<Built, BuildError> {
-        self.worker.validate(heartbeat_for(&self.worker))?;
+        let heartbeat = heartbeat_for(&self.worker);
+        // `Worker::run` refuses a lease too short to derive any heartbeat from; refuse it here
+        // too, rather than build a configuration that fails at the first run.
+        if heartbeat.is_zero() {
+            return Err(BuildError::Worker(ProfileError::LeaseTooShort {
+                lease: self.worker.lease,
+                heartbeat,
+            }));
+        }
+        self.worker.validate(heartbeat)?;
         self.runtime.validate(&self.worker)?;
         self.store.validate()?;
         self.sweeper.validate()?;

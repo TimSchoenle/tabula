@@ -9,6 +9,8 @@ edition = "2024"
 authors = ["Tim Schönle"]
 license = "MIT"
 publish = false
+# `src/bin/schema.rs` is the second binary; a plain `cargo run` runs the loader.
+default-run = "tabula-terrace-example"
 description = "Loading tabula's settings with terrace-config, and rendering their schema."
 repository = "https://github.com/TimSchoenle/tabula"
 

@@ -118,3 +118,19 @@ fn refuses_an_unknown_key_while_loading() {
     });
     assert!(failed);
 }
+
+#[test]
+fn refuses_a_lease_too_short_to_heartbeat() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let error = harness().run(|jail| {
+        jail.config(toml(root.path()).replace(r#"lease = "30s""#, r#"lease = "2ns""#))?;
+        jail.secret("database_url", DATABASE_URL)?;
+        jail.secret_key("keys.keys.k1", KEY)?;
+        let config: Config = jail.load()?;
+        Ok(config.build().expect_err("no heartbeat fits a 2ns lease"))
+    });
+    assert!(matches!(
+        error,
+        BuildError::Worker(tabula_core::ProfileError::LeaseTooShort { .. })
+    ));
+}
