@@ -6,9 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
-    ArtifactId, ArtifactStore, DownloadGrant, JobId, JobKind, JobStatus, JobStore as _,
-    MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId, SubjectRef,
-    TenantId, TicketDigest, TicketStore, WrappedKey,
+    ArtifactId, ArtifactStore, Deliverable, DeliveryFormat, DownloadGrant, JobId, JobKind,
+    JobStatus, JobStore as _, MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason,
+    StoreError, StoreId, SubjectRef, TenantId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -24,9 +24,11 @@ pub struct ArtifactSummary {
     pub job: JobId,
     /// Position among the job's volumes, from 1.
     pub volume: u32,
-    /// Lowercase hex sha256 of the plaintext archive.
+    /// How it is packaged.
+    pub format: DeliveryFormat,
+    /// Lowercase hex sha256 of the archive the subject receives.
     pub sha256: String,
-    /// Size of the plaintext archive in bytes.
+    /// Size of the archive the subject receives, in bytes.
     pub bytes: u64,
     /// When it stops being downloadable.
     pub expires_at: OffsetDateTime,
@@ -51,6 +53,7 @@ struct SummaryRow {
     id: Uuid,
     job_id: Uuid,
     volume: i32,
+    format: String,
     sha256: String,
     bytes: i64,
     expires_at: OffsetDateTime,
@@ -70,9 +73,9 @@ pub(crate) async fn insert_artifacts(
         sqlx::query!(
             "INSERT INTO tabula.artifacts
                  (id, job_id, volume, blob_key, wrapped_key, key_id, sha256, bytes, created_at,
-                  expires_at, max_downloads, tenant_id, store)
+                  expires_at, max_downloads, tenant_id, store, format)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2), $12)",
+                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2), $12, $13)",
             artifact.id.as_uuid(),
             job,
             i32::try_from(artifact.volume).map_err(corrupt)?,
@@ -85,6 +88,7 @@ pub(crate) async fn insert_artifacts(
             artifact.expires_at,
             i32::try_from(artifact.max_downloads).map_err(corrupt)?,
             artifact.store.as_str(),
+            artifact.format.as_str(),
         )
         .execute(&mut **tx)
         .await
@@ -105,7 +109,7 @@ impl PgJobStore {
         let ids: Vec<Uuid> = jobs.iter().map(JobId::as_uuid).collect();
         let rows = sqlx::query_as!(
             SummaryRow,
-            r#"SELECT id, job_id, volume, sha256, bytes, expires_at,
+            r#"SELECT id, job_id, volume, format, sha256, bytes, expires_at,
                       max_downloads - downloads AS "downloads_left!", first_download_at, purged_at
                FROM tabula.artifacts WHERE job_id = ANY($1) ORDER BY job_id, volume"#,
             &ids,
@@ -120,6 +124,7 @@ impl PgJobStore {
                 id: ArtifactId::from_uuid(row.id),
                 job,
                 volume: u32::try_from(row.volume).map_err(corrupt)?,
+                format: DeliveryFormat::parse(&row.format).ok_or_else(|| corrupt(&row.format))?,
                 sha256: row.sha256,
                 bytes: to_u64(row.bytes),
                 expires_at: row.expires_at,
@@ -513,7 +518,7 @@ impl TicketStore for PgJobStore {
                      AND j.subject_ref = $3
                      AND a.purged_at IS NULL AND a.expires_at > $2
                      AND a.downloads < a.max_downloads
-                   RETURNING a.id, a.job_id, a.volume, a.store, a.blob_key,
+                   RETURNING a.id, a.job_id, a.volume, a.store, a.blob_key, a.format,
                              a.wrapped_key AS "wrapped_key!", a.key_id, a.sha256, a.bytes"#,
                 ticket.artifact_id,
                 now,
@@ -540,6 +545,8 @@ impl TicketStore for PgJobStore {
                     .map_err(corrupt)?,
                     store: StoreId::new(row.store).map_err(corrupt)?,
                     blob_key: row.blob_key,
+                    format: DeliveryFormat::parse(&row.format)
+                        .ok_or_else(|| corrupt(&row.format))?,
                     wrapped_key: WrappedKey {
                         key_id: row.key_id,
                         bytes: row.wrapped_key,
@@ -549,6 +556,44 @@ impl TicketStore for PgJobStore {
                 })
             })
             .transpose()
+    }
+
+    async fn deliverable(
+        &self,
+        volume: VolumeRef<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Option<Deliverable>, StoreError> {
+        let Ok(number) = i32::try_from(volume.volume) else {
+            return Ok(None);
+        };
+        let row = sqlx::query!(
+            r#"SELECT a.id, a.volume, a.format, a.wrapped_key AS "wrapped_key!", a.key_id
+               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
+               WHERE a.job_id = $1 AND a.volume = $2 AND j.tenant_id = $3
+                 AND j.subject_ref = $4
+                 AND a.purged_at IS NULL AND a.expires_at > $5
+                 AND a.downloads < a.max_downloads"#,
+            volume.job.as_uuid(),
+            number,
+            volume.subject.tenant().as_str(),
+            volume.subject.id(),
+            now,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        row.map(|row| {
+            Ok(Deliverable {
+                artifact: ArtifactId::from_uuid(row.id),
+                volume: u32::try_from(row.volume).map_err(corrupt)?,
+                format: DeliveryFormat::parse(&row.format).ok_or_else(|| corrupt(&row.format))?,
+                wrapped_key: WrappedKey {
+                    key_id: row.key_id,
+                    bytes: row.wrapped_key,
+                },
+            })
+        })
+        .transpose()
     }
 
     async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError> {

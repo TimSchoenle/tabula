@@ -41,6 +41,7 @@ fn artifact(volume: u32) -> NewArtifact {
         volume,
         store: StoreId::default_store(),
         blob_key: format!("jobs/j/archive/l/volume-{volume:03}.zip.enc"),
+        format: tabula_core::DeliveryFormat::Sealed,
         wrapped_key: WrappedKey {
             key_id: "k1".to_owned(),
             bytes: vec![1, 2, 3],

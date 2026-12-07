@@ -34,7 +34,11 @@ fn terms_hold_to_the_recordable_range() {
 mod configured {
     use std::time::Duration;
 
-    use tabula_archive::{ArchiveSettings, KeyRingSettings, KeyRingSettingsError, Terms};
+    use tabula_archive::{
+        ArchiveSettings, DeliveryChannel, DeliverySettings, KeyRingSettings, KeyRingSettingsError,
+        Terms,
+    };
+    use tabula_core::DeliveryFormat;
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -61,6 +65,49 @@ mod configured {
         )
         .expect("reads");
         assert!(level.into_config(1).is_err(), "level above 9");
+    }
+
+    #[test]
+    fn the_format_defaults_to_sealed_and_reads_aes_zip() {
+        let plain: ArchiveSettings =
+            serde_json::from_str(r#"{"prefix":"acme","volume_max_bytes":4096}"#).expect("reads");
+        assert_eq!(plain.format, DeliveryFormat::Sealed);
+        let aes: ArchiveSettings =
+            serde_json::from_str(r#"{"prefix":"acme","volume_max_bytes":4096,"format":"aes_zip"}"#)
+                .expect("reads");
+        assert_eq!(
+            aes.into_config(1_024).expect("config").format(),
+            DeliveryFormat::AesZip
+        );
+        assert!(
+            serde_json::from_str::<ArchiveSettings>(
+                r#"{"prefix":"acme","volume_max_bytes":4096,"format":"zipcrypto"}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn delivery_reads_a_channel_and_a_redirect_lifetime() {
+        let streamed: DeliverySettings = serde_json::from_str("{}").expect("reads");
+        assert_eq!(streamed.channel(), DeliveryChannel::HostStream);
+        let redirect: DeliverySettings =
+            serde_json::from_str(r#"{"channel":"presigned_redirect","redirect_ttl":"2m"}"#)
+                .expect("reads");
+        assert_eq!(
+            redirect.channel(),
+            DeliveryChannel::PresignedRedirect {
+                ttl: Duration::from_mins(2)
+            }
+        );
+        let default_ttl: DeliverySettings =
+            serde_json::from_str(r#"{"channel":"presigned_redirect"}"#).expect("reads");
+        assert_eq!(
+            default_ttl.channel(),
+            DeliveryChannel::PresignedRedirect {
+                ttl: tabula_archive::DEFAULT_REDIRECT_TTL
+            }
+        );
     }
 
     #[test]

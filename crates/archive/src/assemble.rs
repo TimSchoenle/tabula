@@ -8,13 +8,14 @@ use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{
-    ArtifactId, BlobClass, BlobError, BlobKey, BlobStores, ByteStream, Clock, JobId, JobPart,
-    KeyProvider, LeaseId, NewArtifact, PlaceRequest, SectionError, SectionRegistry, StoreId,
-    WrappedKey, artifact_prefix,
+    ArtifactId, BlobClass, BlobError, BlobKey, BlobStores, ByteStream, Clock, DeliveryFormat,
+    JobId, JobPart, KeyProvider, LeaseId, NewArtifact, PlaceRequest, SectionError, SectionRegistry,
+    StoreId, WrappedKey, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 
+use crate::aes_zip::{generate_password, password_context, password_text};
 use crate::keys::generate_data_key;
 use crate::manifest::{self, Described, MANIFEST_NAME, Placed};
 use crate::metrics::{ARTIFACT_BYTES, ASSEMBLE_DURATION};
@@ -37,6 +38,7 @@ pub struct ArchiveConfig {
     prefix: String,
     volume_max_bytes: u64,
     compression_level: u32,
+    format: DeliveryFormat,
 }
 
 /// Error returned for archive settings that cannot work.
@@ -87,7 +89,33 @@ impl ArchiveConfig {
             prefix: prefix.to_owned(),
             volume_max_bytes,
             compression_level: DEFAULT_LEVEL,
+            format: DeliveryFormat::Sealed,
         })
+    }
+
+    /// Sets how volumes are packaged. [`DeliveryFormat::Sealed`], the default, seals each volume
+    /// for the host to open and stream. [`DeliveryFormat::AesZip`] writes a ZIP whose entries
+    /// are AES-256 encrypted (AE-2) under a random password per volume, which
+    /// [`zip_password`](crate::zip_password) reveals for the host to show its subject; such a
+    /// volume can be served straight from the blob store. Its entries are named by number
+    /// (`parts/part-00001.ndjson`), since AE-2 leaves names readable; the manifest inside maps
+    /// them to sections.
+    #[must_use]
+    pub const fn with_format(mut self, format: DeliveryFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// How volumes are packaged.
+    #[must_use]
+    pub const fn format(&self) -> DeliveryFormat {
+        self.format
+    }
+
+    /// The start of every volume's file name.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// Sets the DEFLATE level of every entry: 0 stores the data in DEFLATE's uncompressed blocks,
@@ -280,7 +308,7 @@ pub async fn assemble(
         .map(|wrapped| PartKey::unwrap(keys, job.job, wrapped))
         .transpose()
         .map_err(|_| ArchiveError::Key)?;
-    let mut planned = plan::place(job.parts)?;
+    let mut planned = plan::place(job.parts, config.format == DeliveryFormat::AesZip)?;
     let sections = manifest::describe(job.registry);
     let volumes = split_to_fit(config, job, &sections, &mut planned)?;
     let manifest = render_manifest(config, job, &sections, volumes, &planned)?;
@@ -295,7 +323,7 @@ pub async fn assemble(
         written.push(
             write_volume(
                 job,
-                config.zip_options(),
+                (config.zip_options(), config.format),
                 volume,
                 &contents,
                 (blobs, part_key.as_ref()),
@@ -382,6 +410,7 @@ struct Written {
     volume: u32,
     store: StoreId,
     blob_key: String,
+    format: DeliveryFormat,
     wrapped_key: tabula_core::WrappedKey,
     sha256: String,
     bytes: u64,
@@ -394,6 +423,7 @@ impl Written {
             volume: self.volume,
             store: self.store,
             blob_key: self.blob_key,
+            format: self.format,
             wrapped_key: self.wrapped_key,
             sha256: self.sha256,
             bytes: self.bytes,
@@ -405,7 +435,7 @@ impl Written {
 
 async fn write_volume(
     job: ArchiveJob<'_>,
-    options: ZipOptions,
+    (options, format): (ZipOptions, DeliveryFormat),
     volume: u32,
     contents: &Contents<'_>,
     (blobs, part_key): (&BlobStores, Option<&PartKey>),
@@ -415,13 +445,25 @@ async fn write_volume(
         .place(&PlaceRequest::new(BlobClass::Deliverable, job.job))
         .map_err(ArchiveError::Blob)?;
     let id = ArtifactId::new();
-    let data_key = generate_data_key();
-    let wrapped_key = keys
-        .wrap(&data_key, &context(id, volume))
-        .map_err(|_| ArchiveError::Key)?;
-    let sealer = Sealer::new(&data_key, id, volume).map_err(|_| ArchiveError::Key)?;
     let prefix = artifact_prefix(job.job, job.lease).map_err(|e| ArchiveError::Blob(e.into()))?;
-    let key = blob_key(format!("{prefix}/volume-{volume:03}.zip.enc"))?;
+    let mut zip = ZipWriter::new(job.as_of, options);
+    let (wrapped_key, sealer, key) = if format == DeliveryFormat::AesZip {
+        let secret = generate_password();
+        let wrapped_key = keys
+            .wrap(&secret, &password_context(id, volume))
+            .map_err(|_| ArchiveError::Key)?;
+        zip = zip.with_password(&password_text(&secret));
+        let key = blob_key(format!("{prefix}/volume-{volume:03}.zip"))?;
+        (wrapped_key, None, key)
+    } else {
+        let data_key = generate_data_key();
+        let wrapped_key = keys
+            .wrap(&data_key, &context(id, volume))
+            .map_err(|_| ArchiveError::Key)?;
+        let sealer = Sealer::new(&data_key, id, volume).map_err(|_| ArchiveError::Key)?;
+        let key = blob_key(format!("{prefix}/volume-{volume:03}.zip.enc"))?;
+        (wrapped_key, Some(sealer), key)
+    };
 
     let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
     let body: ByteStream = Box::pin(stream::unfold(rx, |mut rx| async move {
@@ -435,8 +477,7 @@ async fn write_volume(
             sha256: Sha256::new(),
             bytes: 0,
         };
-        let result =
-            write_contents(job.as_of, options, contents, (blobs, part_key), &mut sink).await;
+        let result = write_contents(zip, contents, (blobs, part_key), &mut sink).await;
         match result {
             Ok(()) => sink.finish().await,
             Err(err) => {
@@ -469,7 +510,12 @@ async fn write_volume(
         }
         (Err(err), _) => return Err(err),
         (Ok((sha256, bytes)), Ok(meta)) => {
-            if meta.bytes != sealed_len(bytes) {
+            let stored = if format == DeliveryFormat::AesZip {
+                bytes
+            } else {
+                sealed_len(bytes)
+            };
+            if meta.bytes != stored {
                 return Err(io::Error::other("the stored volume has the wrong size").into());
             }
             (sha256, bytes)
@@ -485,16 +531,18 @@ async fn write_volume(
         volume,
         store: store_id,
         blob_key: key.as_str().to_owned(),
+        format,
         wrapped_key,
         sha256,
         bytes,
     })
 }
 
-/// Hashes and seals archive bytes on their way to the blob store.
+/// Hashes and seals archive bytes on their way to the blob store. An AES ZIP is its own
+/// encryption, so it goes unsealed.
 struct VolumeSink {
     tx: mpsc::Sender<io::Result<Bytes>>,
-    sealer: Sealer,
+    sealer: Option<Sealer>,
     sha256: Sha256,
     bytes: u64,
 }
@@ -504,8 +552,11 @@ impl VolumeSink {
     async fn send(&mut self, archive: &mut Vec<u8>) -> Result<(), ArchiveError> {
         self.sha256.update(&archive);
         self.bytes += len(archive);
+        let Some(cipher) = &mut self.sealer else {
+            return self.forward(std::mem::take(archive)).await;
+        };
         let mut sealed = Vec::with_capacity(archive.len() + FLUSH_BYTES);
-        self.sealer.push(archive, &mut sealed)?;
+        cipher.push(archive, &mut sealed)?;
         archive.clear();
         self.forward(sealed).await
     }
@@ -528,23 +579,24 @@ impl VolumeSink {
             sha256,
             bytes,
         } = self;
-        let mut sealed = Vec::new();
-        sealer.finish(&mut sealed)?;
-        tx.send(Ok(sealed.into()))
-            .await
-            .map_err(|_| ArchiveError::WriterStopped)?;
+        if let Some(sealer) = sealer {
+            let mut sealed = Vec::new();
+            sealer.finish(&mut sealed)?;
+            tx.send(Ok(sealed.into()))
+                .await
+                .map_err(|_| ArchiveError::WriterStopped)?;
+        }
         Ok((hex(sha256.finalize().as_ref()), bytes))
     }
 }
 
 async fn write_contents(
-    as_of: OffsetDateTime,
-    options: ZipOptions,
+    zip: ZipWriter,
     contents: &Contents<'_>,
     source: (&BlobStores, Option<&PartKey>),
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
-    let mut archive = Archive::new(ZipWriter::new(as_of, options));
+    let mut archive = Archive::new(zip);
     for (name, data) in [
         (MANIFEST_NAME, contents.manifest),
         (README_NAME, contents.readme.as_bytes()),
@@ -808,6 +860,7 @@ pub(crate) mod tests {
         /// The job's part key; `None` writes plaintext parts, as a job planned before parts
         /// were sealed has.
         part_key: Option<(PartKey, WrappedKey)>,
+        format: DeliveryFormat,
     }
 
     const JOB: u128 = 7;
@@ -831,6 +884,7 @@ pub(crate) mod tests {
                 stores: BlobStores::single(Arc::new(blobs.clone())),
                 blobs,
                 part_key: None,
+                format: DeliveryFormat::Sealed,
             }
         }
 
@@ -878,6 +932,7 @@ pub(crate) mod tests {
                 prefix: "host".to_owned(),
                 volume_max_bytes: cap,
                 compression_level: DEFAULT_LEVEL,
+                format: self.format,
             };
             let job = ArchiveJob {
                 job: JobId::from_uuid(uuid::Uuid::from_u128(JOB)),
@@ -1416,5 +1471,158 @@ pub(crate) mod tests {
             matches!(err, ArchiveError::Blob(BlobError::UnknownStore(ref id)) if id == "nowhere"),
             "{err:?}"
         );
+    }
+
+    /// Reads an AES ZIP volume straight from the blob store, as a presigned URL would serve it.
+    async fn stored(scratch: &Scratch, artifact: &NewArtifact) -> Vec<u8> {
+        let key = BlobKey::new(artifact.blob_key.clone()).expect("key");
+        let mut body = scratch.blobs.get_stream(&key).await.expect("stored volume");
+        let mut out = Vec::new();
+        while let Some(chunk) = body.next().await {
+            out.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(len(&out), artifact.bytes);
+        assert_eq!(hex(Sha256::digest(&out).as_ref()), artifact.sha256);
+        out
+    }
+
+    fn password_of(artifact: &NewArtifact) -> String {
+        use secrecy::ExposeSecret as _;
+        let deliverable = tabula_core::Deliverable {
+            artifact: artifact.id,
+            volume: artifact.volume,
+            format: artifact.format,
+            wrapped_key: artifact.wrapped_key.clone(),
+        };
+        crate::zip_password(&ring("k1", &[("k1", 1)]), &deliverable)
+            .expect("password")
+            .expose_secret()
+            .to_owned()
+    }
+
+    fn decrypt_entry(archive: &[u8], name: &str, password: &str) -> std::io::Result<Vec<u8>> {
+        let mut reader = ::zip::ZipArchive::new(Cursor::new(archive)).expect("archive");
+        let mut entry = reader
+            .by_name_decrypt(name, password.as_bytes())
+            .map_err(std::io::Error::other)?;
+        let mut out = Vec::new();
+        entry.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// An AES ZIP volume is stored as is, under a password of its own: an independent reader
+    /// opens every entry with it, refuses a wrong one, and sees only numbered entry names.
+    #[tokio::test]
+    async fn aes_zip_volumes_open_with_their_password_and_name_no_section() {
+        const CAP: u64 = 200_000;
+        let mut scratch = Scratch::new();
+        scratch.format = DeliveryFormat::AesZip;
+        let registry = registry([TestSection::new("health-records")]);
+        let mut parts = Vec::new();
+        for seq in 0..5 {
+            parts.push(
+                scratch
+                    .part("health-records", seq, noise(seq + 1, 60_000))
+                    .await,
+            );
+        }
+        let artifacts = scratch
+            .assemble(CAP, &registry, &parts)
+            .await
+            .expect("assemble");
+        assert!(artifacts.len() >= 2, "{} volumes", artifacts.len());
+        let mut seen = 0;
+        let mut passwords = HashSet::new();
+        for artifact in &artifacts {
+            assert_eq!(artifact.format, DeliveryFormat::AesZip);
+            assert!(
+                artifact.blob_key.ends_with("/volume-001.zip")
+                    || artifact.blob_key.ends_with("/volume-002.zip")
+                    || artifact.blob_key.ends_with("/volume-003.zip"),
+                "{}",
+                artifact.blob_key
+            );
+            let archive = stored(&scratch, artifact).await;
+            assert!(len(&archive) <= CAP, "{} > {CAP}", archive.len());
+            let password = password_of(artifact);
+            assert!(
+                passwords.insert(password.clone()),
+                "each volume has its own"
+            );
+            let reader = ::zip::ZipArchive::new(Cursor::new(&archive)).expect("archive");
+            let names: Vec<String> = reader
+                .file_names()
+                .map(|n| n.expect("name").into_owned())
+                .collect();
+            assert!(
+                names.iter().all(|n| !n.contains("health")),
+                "entry names are readable without the password: {names:?}"
+            );
+            let manifest = decrypt_entry(&archive, MANIFEST_NAME, &password).expect("manifest");
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("json");
+            for name in names.iter().filter(|n| n.starts_with("parts/")) {
+                let data = decrypt_entry(&archive, name, &password).expect("part");
+                let index: usize = name["parts/part-".len()..name.len() - ".ndjson".len()]
+                    .parse()
+                    .expect("number");
+                assert_eq!(data, noise(u32::try_from(index).expect("index"), 60_000));
+                assert!(manifest.to_string().contains(&**name), "{name}");
+                seen += 1;
+            }
+            assert!(decrypt_entry(&archive, README_NAME, "not-the-password").is_err());
+        }
+        assert_eq!(seen, parts.len());
+    }
+
+    /// 7-Zip is what most subjects will open a volume with. Runs where `7z` is installed; CI
+    /// installs it and sets `TABULA_REQUIRE_7Z`, so a missing binary fails there instead.
+    #[tokio::test]
+    async fn seven_zip_tests_an_aes_zip_volume() {
+        let available = std::process::Command::new("7z")
+            .arg("i")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !available {
+            assert!(
+                std::env::var_os("TABULA_REQUIRE_7Z").is_none(),
+                "TABULA_REQUIRE_7Z is set but 7z cannot run"
+            );
+            return;
+        }
+        let mut scratch = Scratch::new();
+        scratch.format = DeliveryFormat::AesZip;
+        let registry = registry([TestSection::new("profile")]);
+        let parts = vec![
+            scratch
+                .part("profile", 0, b"{\"name\":\"x\"}\n".repeat(500))
+                .await,
+            scratch.part("profile", 1, noise(9, 70_000)).await,
+        ];
+        let artifacts = scratch
+            .assemble(10_000_000, &registry, &parts)
+            .await
+            .expect("assemble");
+        let [artifact] = artifacts.as_slice() else {
+            panic!("one volume expected, got {}", artifacts.len());
+        };
+        let path = scratch.dir.join("download.zip");
+        std::fs::write(&path, stored(&scratch, artifact).await).expect("write");
+        let test = |password: &str| {
+            std::process::Command::new("7z")
+                .arg("t")
+                .arg(format!("-p{password}"))
+                .arg(&path)
+                .output()
+                .expect("7z runs")
+        };
+        let good = test(&password_of(artifact));
+        assert!(
+            good.status.success(),
+            "{}",
+            String::from_utf8_lossy(&good.stdout)
+        );
+        let listing = String::from_utf8_lossy(&good.stdout);
+        assert!(listing.contains("Everything is Ok"), "{listing}");
+        assert!(!test("wrong").status.success(), "a wrong password fails");
     }
 }

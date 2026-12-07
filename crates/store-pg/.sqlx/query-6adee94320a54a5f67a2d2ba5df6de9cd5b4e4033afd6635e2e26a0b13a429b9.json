@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, job_id, volume, sha256, bytes, expires_at,\n                      max_downloads - downloads AS \"downloads_left!\", first_download_at, purged_at\n               FROM tabula.artifacts WHERE job_id = ANY($1) ORDER BY job_id, volume",
+  "query": "SELECT id, job_id, volume, format, sha256, bytes, expires_at,\n                      max_downloads - downloads AS \"downloads_left!\", first_download_at, purged_at\n               FROM tabula.artifacts WHERE job_id = ANY($1) ORDER BY job_id, volume",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,17 @@
       },
       {
         "ordinal": 3,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "sha256",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "bytes",
         "type_info": "Int8",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,13 +81,13 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "downloads_left!",
         "type_info": "Int4",
         "origin": "Expression"
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "first_download_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -87,7 +98,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "purged_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -110,10 +121,11 @@
       false,
       false,
       false,
+      false,
       null,
       true,
       true
     ]
   },
-  "hash": "8e8ebe1d3017a725cb00ce9a669bd9e0e71ac4ab94186bc938b47f4926db9304"
+  "hash": "6adee94320a54a5f67a2d2ba5df6de9cd5b4e4033afd6635e2e26a0b13a429b9"
 }

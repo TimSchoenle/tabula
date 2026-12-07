@@ -33,8 +33,8 @@ use tabula_core::{
     WorkerId, WorkerProfile, latest_extension,
 };
 use tabula_core::{
-    MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId, TaskId, TicketDigest,
-    TicketStore, WrappedKey,
+    Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
+    TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
 use time::OffsetDateTime;
 
@@ -735,6 +735,7 @@ fn volume(job: JobId, store: &str) -> NewArtifact {
         volume: 1,
         store: store_id(store),
         blob_key: format!("jobs/{job}/archive/l/volume-001.zip.enc"),
+        format: DeliveryFormat::Sealed,
         wrapped_key: WrappedKey {
             key_id: "k1".to_owned(),
             bytes: vec![1; 40],
@@ -792,6 +793,80 @@ where
         .expect("claim purges");
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].store, store_id("bucket"));
+}
+
+/// An artifact's format comes back on its download grant, and its wrapped key is offered to its
+/// own subject while the volume can still be downloaded, without counting a download.
+pub async fn an_artifact_keeps_its_format_and_offers_its_key<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + TicketStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let job = assemble.job_id;
+    let mut artifact = volume(job, "bucket");
+    artifact.format = DeliveryFormat::AesZip;
+    artifact.max_downloads = 1;
+    let (id, wrapped_key) = (artifact.id, artifact.wrapped_key.clone());
+    let done = Completion {
+        artifacts: vec![artifact],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    let owner = subject("s");
+    let at = |volume, subject, now| {
+        store.deliverable(
+            VolumeRef {
+                job,
+                volume,
+                subject,
+            },
+            now,
+        )
+    };
+    let offered = at(1, &owner, t0())
+        .await
+        .expect("deliverable")
+        .expect("the subject's volume is offered");
+    assert_eq!(
+        offered,
+        Deliverable {
+            artifact: id,
+            volume: 1,
+            format: DeliveryFormat::AesZip,
+            wrapped_key,
+        }
+    );
+    assert_eq!(at(2, &owner, t0()).await.expect("deliverable"), None);
+    let other = subject("other");
+    assert_eq!(
+        at(1, &other, t0()).await.expect("deliverable"),
+        None,
+        "another subject is offered nothing"
+    );
+    let expired = t0() + Duration::from_secs(7200);
+    assert_eq!(at(1, &owner, expired).await.expect("deliverable"), None);
+
+    let digest = TicketDigest::new("2".repeat(64)).expect("a valid digest");
+    let minted = store
+        .mint_ticket(job, 1, &owner, &digest, Duration::from_secs(60), t0())
+        .await
+        .expect("mint");
+    assert_eq!(
+        minted,
+        MintOutcome::Minted,
+        "the lookup counted no download"
+    );
+    let grant = store
+        .redeem_ticket(&digest, t0())
+        .await
+        .expect("redeem")
+        .expect("a fresh ticket redeems");
+    assert_eq!(grant.format, DeliveryFormat::AesZip);
+    assert_eq!(
+        at(1, &owner, t0()).await.expect("deliverable"),
+        None,
+        "a volume out of downloads is offered no more"
+    );
 }
 
 /// A blob is an orphan in a store that holds no record of it, even when another store's record
@@ -892,6 +967,7 @@ macro_rules! blob_record_conformance {
         $crate::job_store_conformance!(@each $fresh;
             a_part_keeps_its_store,
             an_artifact_keeps_its_store,
+            an_artifact_keeps_its_format_and_offers_its_key,
             orphans_are_judged_per_store
         );
     };

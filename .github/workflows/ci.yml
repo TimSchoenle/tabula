@@ -214,8 +214,9 @@ jobs:
           source_directory: .
           test_arguments: --workspace --locked
 
-  # The store, worker and sweeper suites against a real Postgres (a service container), and the S3
-  # backend against RustFS (testcontainers) through the blob conformance suite.
+  # The store, worker and sweeper suites against a real Postgres (a service container), the S3
+  # backend against RustFS (testcontainers) through the blob conformance suite, and AES ZIP
+  # volumes against 7-Zip.
   integration:
     name: integration
     needs: changes
@@ -243,6 +244,8 @@ jobs:
     env:
       # One server for every test process instead of a testcontainers Postgres per binary.
       TABULA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432
+      # The AES ZIP interop test opens a volume with 7-Zip; here a missing `7z` fails it.
+      TABULA_REQUIRE_7Z: "1"
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -251,6 +254,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install 7-Zip
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q p7zip-full
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       - run: cargo test --workspace --locked --all-features
 

@@ -96,6 +96,33 @@ The digest is SHA-256 by default. `TicketScheme::hmac` keys it with a server-sid
 hasher built as `TicketHasher::new(current, Some(previous))` keeps redeeming tickets minted
 under the previous scheme, so keep the previous one for at least the longest ticket lifetime.
 
+### Delivery formats and channels
+
+`ArchiveConfig::with_format` (or `format` in `ArchiveSettings`) picks how volumes are packaged,
+recorded per artifact (`DeliveryFormat`, migration 0020):
+
+- `Sealed`, the default: a ZIP64 archive sealed with chunked AES-256-GCM. Only the host can open
+  it, so it streams every download through `open_volume`.
+- `AesZip`: a ZIP whose entries are encrypted with AES-256 in the AE-2 scheme, under a random
+  128-bit password per volume. 7-Zip opens it (checked in CI), as do other tools with AE-2
+  support; the archive viewers built into operating systems may not, so tell subjects which tool
+  to use. The password is wrapped by the `KeyProvider` like a data key and cleared when the
+  artifact is purged. Entry names are numbered (`parts/part-00001.ndjson`), since AE-2 leaves
+  names, sizes and the entry count readable; the manifest inside maps them to sections. ZipCrypto
+  is never offered.
+
+The host shows the password with `TicketStore::deliverable` and `tabula_archive::zip_password`,
+ideally on a page apart from the download link and once, and never logs it.
+
+`Delivery` serves a redeemed `DownloadGrant`. With `DeliveryChannel::HostStream` it streams every
+volume. With `DeliveryChannel::PresignedRedirect { ttl }` (`DeliverySettings`, 5 minutes by
+default, at most an hour) an AES ZIP becomes `Download::Redirect`: a presigned GET minted per
+redemption, with `response-content-disposition` naming the download, for the host to answer with
+`302`. `Delivery::new` refuses redirects over sealed volumes and over a placement that may put a
+volume in a store that cannot presign (`Placement::candidates`). Sealed volumes, and AES ZIPs in a
+store that cannot presign, are still streamed. Azure's signer cannot bind the file name, so an
+Azure redirect downloads under the key's name (`volume-001.zip`).
+
 ### Restrictions
 
 `RestrictionStore` records which host-defined `Purpose`s a subject restricted or objected to.
@@ -218,7 +245,8 @@ cost that separates them. Typical splits:
   `PresignGet` capability, a short-lived signed GET URL, when the store has one: the S3 and
   Azure stores do, and the GCS store when given a service account key. The URL is a bearer
   credential and comes as a `SecretString`. It cannot be made single-use, so mint one per
-  authorised download and keep its lifetime to minutes.
+  authorised download and keep its lifetime to minutes. `PresignOptions::with_download_name`
+  binds the file name the response offers (S3 and GCS; Azure signs without it).
 - The conformance suite (`tabula_testkit::blobs`) runs on `MemoryBlobStore`, `FsBlobStore` and
   `ObjectBlobStore` over `object_store`'s in-memory client in `crates/blob/tests/stores.rs`, and
   on S3 against a RustFS container in `conformance.rs`. GCS and Azure have not been run through
@@ -245,8 +273,8 @@ before stores were named are in the store `default`, which `BlobStores::single` 
 
 A `Finisher` gets the `BlobStores`: it reads each part from `blobs.get(&part.record.store)` and
 writes volumes where `blobs.place` puts a `Deliverable`, recording that store on each
-`NewArtifact`; `tabula_archive::assemble` does both. To open a volume, pass
-`blobs.get(&grant.store)` to `open_volume`.
+`NewArtifact`; `tabula_archive::assemble` does both. To serve a volume, pass the grant to
+`Delivery::open`, or `blobs.get(&grant.store)` to `open_volume` for a sealed one.
 
 ### Processor APIs
 

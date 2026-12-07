@@ -11,6 +11,48 @@ use crate::keys::WrappedKey;
 use crate::placement::StoreId;
 use crate::store::StoreError;
 
+/// How a volume is packaged for the subject. Recorded per artifact, so volumes written before a
+/// host changed its format are still served as what they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
+pub enum DeliveryFormat {
+    /// A ZIP64 archive sealed with chunked AES-256-GCM under a wrapped data key. Only the host
+    /// can open it, so it streams every download itself.
+    #[default]
+    Sealed,
+    /// A ZIP archive whose entries are encrypted with AES-256 in the AE-2 scheme common archive
+    /// tools read (7-Zip among them), under a per-volume password. The password is wrapped like a data key; the
+    /// archive itself can be served straight from the blob store.
+    AesZip,
+}
+
+impl DeliveryFormat {
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sealed => "sealed",
+            Self::AesZip => "aes_zip",
+        }
+    }
+
+    /// Parses a stored name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sealed" => Some(Self::Sealed),
+            "aes_zip" => Some(Self::AesZip),
+            _ => None,
+        }
+    }
+}
+
 /// A volume an assemble task wrote, recorded when the task completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewArtifact {
@@ -22,11 +64,14 @@ pub struct NewArtifact {
     pub store: StoreId,
     /// Where the sealed volume is stored.
     pub blob_key: String,
-    /// The key that opens it, wrapped.
+    /// How the volume is packaged.
+    pub format: DeliveryFormat,
+    /// The key that opens it, wrapped: the data key of a [`DeliveryFormat::Sealed`] volume, the
+    /// password of a [`DeliveryFormat::AesZip`] one.
     pub wrapped_key: WrappedKey,
-    /// Lowercase hex sha256 of the plaintext archive.
+    /// Lowercase hex sha256 of the archive the subject receives.
     pub sha256: String,
-    /// Size of the plaintext archive in bytes.
+    /// Size of the archive the subject receives, in bytes.
     pub bytes: u64,
     /// When it stops being downloadable and is purged.
     pub expires_at: OffsetDateTime,

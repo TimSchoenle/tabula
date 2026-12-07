@@ -161,6 +161,7 @@ impl Finisher for OneVolume {
             volume: 1,
             store,
             blob_key: key.as_str().to_owned(),
+            format: tabula_core::DeliveryFormat::Sealed,
             wrapped_key: WrappedKey {
                 key_id: "test".to_owned(),
                 bytes: vec![1, 2, 3],

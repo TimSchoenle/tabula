@@ -37,6 +37,13 @@ and the database. Either reads everything the process can, by design.
 - Volumes are sealed with a per-volume data key in chunked AES-256-GCM; the key is stored only
   wrapped by a KEK the blob store never sees. A bucket-only leak reveals sizes and timing, not
   content.
+- An AES ZIP volume (`DeliveryFormat::AesZip`) is protected by its entries' AE-2 encryption
+  under a 128-bit random password, itself stored only wrapped. A bucket reader learns more than
+  from a sealed volume: the number of entries, their compressed sizes and their numbered names
+  (never section names). PBKDF2's 1000 SHA-1 rounds are fixed by the format; with a random
+  password of that length they are not what an attacker would break. Whoever has the password
+  and the blob, or a live presigned URL, reads the volume: the host shows the password to the
+  subject only.
 - With `Worker::with_part_keys`, extract parts are sealed at rest under a per-job key too. Without
   it, parts are plaintext NDJSON in the store until assembly removes them: a host that enables
   neither part sealing nor storage encryption exposes them to a bucket reader. Jobs planned
@@ -64,8 +71,10 @@ and the database. Either reads everything the process can, by design.
 - Tickets are single-use, short-lived, random, and stored only as a digest (optionally an HMAC
   under a server secret, so a database reader cannot test guesses offline).
 - A presigned URL cannot be made single-use. It is minted per authorised download, returned as a
-  `SecretString`, and should live minutes. Anyone who sees it in that window can fetch the
-  sealed blob; the host decides whether to redirect to it or to stream through itself.
+  `SecretString`, and lives minutes (`DeliveryChannel::PresignedRedirect`, 5 by default, at most
+  an hour). Anyone who sees it in that window can fetch the blob as often as they like. Only AES
+  ZIP volumes are redirected, so what they fetch still needs the password; a sealed volume is
+  always streamed by the host.
 - Deliveries stop once an export is withdrawn, and a purged artifact is never served.
 
 ### Personal data leaking into logs, metrics and errors

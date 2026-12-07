@@ -430,19 +430,32 @@ impl PresignGet for ObjectBlobStore {
         let signer = self.signer.as_ref().ok_or_else(|| {
             BlobError::Unsupported("this object store was built without a URL signer".to_owned())
         })?;
-        let url = signer
-            .signed_url(
-                object_store::signer::Method::GET,
-                &self.path(key)?,
-                options.expires_in,
-            )
-            .await
-            .map_err(|error| match error {
-                object_store::Error::NotSupported { source } => {
-                    BlobError::Unsupported(source.to_string())
+        let path = self.path(key)?;
+        let method = object_store::signer::Method::GET;
+        let url = match options.content_disposition() {
+            Some(disposition) => {
+                let opts = object_store::signer::SignedUrlOptions::new()
+                    .with_query([("response-content-disposition", disposition)]);
+                match signer
+                    .signed_url_opts(method.clone(), &path, options.expires_in, &opts)
+                    .await
+                {
+                    // A signer that cannot bind the override (Azure's SAS signer here) signs
+                    // without it: the download keeps the key's own name.
+                    Err(object_store::Error::NotSupported { .. }) => {
+                        signer.signed_url(method, &path, options.expires_in).await
+                    }
+                    other => other,
                 }
-                other => backend(other),
-            })?;
+            }
+            None => signer.signed_url(method, &path, options.expires_in).await,
+        };
+        let url = url.map_err(|error| match error {
+            object_store::Error::NotSupported { source } => {
+                BlobError::Unsupported(source.to_string())
+            }
+            other => backend(other),
+        })?;
         Ok(SecretString::from(String::from(url)))
     }
 }

@@ -195,6 +195,7 @@ pub fn documented_defaults() -> serde_json::Value {
         prefix: String::new(),
         volume_max_bytes: 0,
         compression_level: ArchiveSettings::DEFAULT_COMPRESSION_LEVEL,
+        format: tabula_core::DeliveryFormat::default(),
     };
     serde_json::json!({
         "runtime": without(&runtime, &["light_class", "heavy_class", "heavy_cost"]),

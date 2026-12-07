@@ -186,6 +186,13 @@ pub trait Placement: Send + Sync + fmt::Debug {
     /// Where the blob described by `request` goes. A store the [`BlobStores`] does not hold
     /// fails the write with [`BlobError::UnknownStore`].
     fn place(&self, request: &PlaceRequest) -> Location;
+
+    /// Every store a blob of `class` may be placed in, for checks at startup such as whether
+    /// each can presign URLs. `None`, the default, means any configured store.
+    fn candidates(&self, class: BlobClass) -> Option<Vec<StoreId>> {
+        let _ = class;
+        None
+    }
 }
 
 /// Every blob goes to one store.
@@ -195,6 +202,10 @@ pub struct Single(pub StoreId);
 impl Placement for Single {
     fn place(&self, _request: &PlaceRequest) -> Location {
         Location::new(self.0.clone())
+    }
+
+    fn candidates(&self, _class: BlobClass) -> Option<Vec<StoreId>> {
+        Some(vec![self.0.clone()])
     }
 }
 
@@ -233,6 +244,14 @@ impl Placement for ByClass {
             .find(|(class, _)| *class == request.class)
             .map_or(&self.fallback, |(_, placement)| placement)
             .place(request)
+    }
+
+    fn candidates(&self, class: BlobClass) -> Option<Vec<StoreId>> {
+        self.classes
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map_or(&self.fallback, |(_, placement)| placement)
+            .candidates(class)
     }
 }
 
@@ -311,6 +330,17 @@ impl Placement for Shards {
         // `new` refuses a set without a positive weight, so there is always a winner.
         let store = best.map_or_else(StoreId::default_store, |(id, _)| id.clone());
         Location::new(store)
+    }
+
+    /// The stores with a weight above 0: a drained store takes no new blobs.
+    fn candidates(&self, _class: BlobClass) -> Option<Vec<StoreId>> {
+        Some(
+            self.stores
+                .iter()
+                .filter(|(_, weight)| *weight > 0)
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
     }
 }
 
@@ -415,6 +445,24 @@ impl BlobStores {
         Ok((store, target))
     }
 
+    /// The stores a new blob of `class` may go to, by the policy's
+    /// [`candidates`](Placement::candidates); every store when the policy does not say.
+    ///
+    /// # Errors
+    /// [`BlobError::UnknownStore`] when the policy names a store that is not configured.
+    pub fn candidates(
+        &self,
+        class: BlobClass,
+    ) -> Result<Vec<(StoreId, &dyn BlobStore)>, BlobError> {
+        match self.placement.candidates(class) {
+            Some(ids) => ids
+                .into_iter()
+                .map(|id| self.get(&id).map(|store| (id, store)))
+                .collect(),
+            None => Ok(self.iter().map(|(id, store)| (id.clone(), store)).collect()),
+        }
+    }
+
     /// Every store, in id order. Sweeps that cover a whole job visit each.
     pub fn iter(&self) -> impl Iterator<Item = (&StoreId, &dyn BlobStore)> {
         self.stores.iter().map(|(id, store)| (id, store.as_ref()))
@@ -502,6 +550,33 @@ mod tests {
         assert_eq!(json, "\"eu-1\"");
         assert_eq!(serde_json::from_str::<StoreId>(&json).expect("parse"), id);
         assert!(serde_json::from_str::<StoreId>("\"Bad\"").is_err());
+    }
+
+    /// Pins what a startup check sees: each policy names the stores a class can land in, a
+    /// drained shard among none of them, and a policy that does not say covers every store.
+    #[test]
+    fn candidates_follow_the_policy() {
+        let id = |s: &str| StoreId::new(s).expect("id");
+        let shards = Shards::new([(id("a"), 1), (id("b"), 0)]).expect("shards");
+        assert_eq!(shards.candidates(BlobClass::Part), Some(vec![id("a")]));
+        let by_class = ByClass::new(Arc::new(Single(id("fast"))))
+            .with(BlobClass::Deliverable, Arc::new(shards));
+        assert_eq!(by_class.candidates(BlobClass::Part), Some(vec![id("fast")]));
+        assert_eq!(
+            by_class.candidates(BlobClass::Deliverable),
+            Some(vec![id("a")])
+        );
+        assert_eq!(Opaque.candidates(BlobClass::Part), None);
+    }
+
+    /// A policy that keeps its choices to itself.
+    #[derive(Debug)]
+    struct Opaque;
+
+    impl Placement for Opaque {
+        fn place(&self, _request: &PlaceRequest) -> Location {
+            Location::new(StoreId::default_store())
+        }
     }
 
     fn job(n: u128) -> JobId {
