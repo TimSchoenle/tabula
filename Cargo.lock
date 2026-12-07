@@ -3111,7 +3111,7 @@ dependencies = [
 [[package]]
 name = "terrace-scalars"
 version = "0.1.0"
-source = "git+https://github.com/TimSchoenle/terrace-config?rev=b5991928c1179a88fcfceb02b6a72b27f45af974#b5991928c1179a88fcfceb02b6a72b27f45af974"
+source = "git+https://github.com/TimSchoenle/terrace-config?tag=terrace-scalars-v0.1.0#0a71ddacf1558c0960abe4dd286f98e18a3408aa"
 dependencies = [
  "serde",
  "terrace-describe",

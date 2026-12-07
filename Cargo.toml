@@ -73,7 +73,7 @@ sha2 = "0.11"
 # because Cargo does not unify git dependencies across tags.
 terrace-describe = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-describe-v1.1.0", version = "1.1.0" }
 # The duration grammar and URL form shared with tessera; it depends on the same describe tag.
-terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", rev = "b5991928c1179a88fcfceb02b6a72b27f45af974", version = "0.1.0" }
+terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-scalars-v0.1.0", version = "0.1.0" }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "time", "json", "macros", "migrate"] }
 testcontainers = "=0.27.3"
 testcontainers-modules = "=0.15.0"
