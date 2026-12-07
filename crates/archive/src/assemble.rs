@@ -1569,7 +1569,8 @@ pub(crate) mod tests {
                 assert!(manifest.to_string().contains(&**name), "{name}");
                 seen += 1;
             }
-            assert!(decrypt_entry(&archive, README_NAME, "not-the-password").is_err());
+            let wrong: String = password.chars().rev().collect();
+            assert!(decrypt_entry(&archive, README_NAME, &wrong).is_err());
         }
         assert_eq!(seen, parts.len());
     }
@@ -1615,7 +1616,8 @@ pub(crate) mod tests {
                 .output()
                 .expect("7z runs")
         };
-        let good = test(&password_of(artifact));
+        let password = password_of(artifact);
+        let good = test(&password);
         assert!(
             good.status.success(),
             "{}",
@@ -1623,6 +1625,7 @@ pub(crate) mod tests {
         );
         let listing = String::from_utf8_lossy(&good.stdout);
         assert!(listing.contains("Everything is Ok"), "{listing}");
-        assert!(!test("wrong").status.success(), "a wrong password fails");
+        let wrong: String = password.chars().rev().collect();
+        assert!(!test(&wrong).status.success(), "a wrong password fails");
     }
 }

@@ -530,13 +530,15 @@ mod tests {
             ("text".to_owned(), b"row\n".repeat(5000)),
             ("noise".to_owned(), noise(70_000)),
         ];
+        // Generated, like a volume's: a literal password here reads as a hard-coded secret.
+        let password = crate::aes_zip::password_text(&crate::aes_zip::generate_password());
+        let wrong_password: String = password.expose_secret().chars().rev().collect();
         for force_zip64 in [false, true] {
             let options = ZipOptions {
                 force_zip64,
                 ..ZipOptions::default()
             };
-            let mut zip = ZipWriter::new(AT, options)
-                .with_password(&SecretString::from("PASSWORDPASSWORDPASSWORD12"));
+            let mut zip = ZipWriter::new(AT, options).with_password(&password);
             let mut out = Vec::new();
             for (name, data) in &entries {
                 zip.begin(name, u64::try_from(data.len()).expect("size"), &mut out)
@@ -555,7 +557,7 @@ mod tests {
             let mut reader = ::zip::ZipArchive::new(Cursor::new(&out)).expect("archive");
             for (name, data) in &entries {
                 let mut entry = reader
-                    .by_name_decrypt(name, b"PASSWORDPASSWORDPASSWORD12")
+                    .by_name_decrypt(name, password.expose_secret().as_bytes())
                     .expect("entry");
                 assert_eq!(entry.crc32(), 0, "AE-2 records no CRC");
                 let mut read = Vec::new();
@@ -564,10 +566,12 @@ mod tests {
                     .expect("decrypts and authenticates");
                 assert_eq!(&read, data, "{name}");
             }
-            let wrong = reader.by_name_decrypt("text", b"wrong").map(|mut e| {
-                let mut read = Vec::new();
-                e.read_to_end(&mut read).map(|_| read)
-            });
+            let wrong = reader
+                .by_name_decrypt("text", wrong_password.as_bytes())
+                .map(|mut e| {
+                    let mut read = Vec::new();
+                    e.read_to_end(&mut read).map(|_| read)
+                });
             assert!(
                 !matches!(wrong, Ok(Ok(ref read)) if read == &entries[1].1),
                 "a wrong password must not open an entry"
