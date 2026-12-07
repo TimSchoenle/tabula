@@ -23,7 +23,7 @@ use tabula_core::{
     ExtendOutcome, ExtensionReason, LedgerEntry, LedgerKey, Namespace, PlanContext, ResolveContext,
     SubjectIdentifiers, SubjectResolver,
 };
-use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
+use tabula_runtime::{ExternalFinalizer, Finalizer, RuntimeConfig, SystemClock, Worker};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -81,6 +81,8 @@ struct FakeStore {
     resolved: Mutex<Vec<SubjectIdentifiers>>,
     /// Ledger entries recorded in finalize transactions, committed or not.
     ledger: Mutex<Vec<LedgerEntry>>,
+    /// Subjects forgotten in finalize transactions, committed or not.
+    forgotten: Mutex<Vec<SubjectRef>>,
 }
 
 /// A finalize transaction: only whether its task was completed in it.
@@ -120,6 +122,7 @@ impl FakeStore {
             enqueued: Mutex::new(Vec::new()),
             resolved: Mutex::new(Vec::new()),
             ledger: Mutex::new(Vec::new()),
+            forgotten: Mutex::new(Vec::new()),
         })
     }
 
@@ -361,9 +364,10 @@ impl JobStore for FakeStore {
     async fn forget_subject(
         &self,
         _tx: &mut dyn StoreTx,
-        _subject: &SubjectRef,
+        subject: &SubjectRef,
     ) -> Result<u64, StoreError> {
-        Ok(0)
+        self.forgotten.lock().expect("lock").push(subject.clone());
+        Ok(1)
     }
 
     async fn complete_finalize(
@@ -1493,6 +1497,107 @@ async fn a_finalize_settles_in_its_own_transaction() {
         "settled twice: {:?}",
         store.calls()
     );
+}
+
+/// An external finalizer: counts its calls, fails while `fail` is set.
+struct Elsewhere {
+    calls: Arc<AtomicUsize>,
+    fail: bool,
+    after: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ExternalFinalizer for Elsewhere {
+    async fn finalize(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(SectionError::transient("the other database is down"));
+        }
+        Ok(())
+    }
+
+    async fn finalized(&self, _task: &ClaimedTask) {
+        self.after.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn start_external(store: Arc<FakeStore>, hook: Arc<Elsewhere>) -> Harness {
+    start_configured(
+        scratch(),
+        store,
+        SectionRegistry::new(vec![
+            TestSection::new(Behaviour::Rows(0)) as Arc<dyn Section>
+        ])
+        .expect("one section"),
+        None,
+        1,
+        Duration::from_secs(1),
+        move |w| {
+            w.with_external_finalizer(hook)
+                .with_erasure_ledger(ledger_key())
+        },
+    )
+}
+
+/// An external finalize runs the host's writes, then completes the job in a store transaction
+/// of its own, and settles there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_finalize_completes_the_job_after_the_host() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let after = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::new(Elsewhere {
+        calls: Arc::clone(&calls),
+        fail: false,
+        after: Arc::clone(&after),
+    });
+    let h = start_external(FakeStore::new(vec![finalize_task()], Beat::Extend), hook);
+    h.until("a committed finalize", |s| {
+        s.commits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    h.until("the after-commit hook", |_| {
+        after.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let store = h.stop().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        store.calls().is_empty(),
+        "settled outside the transaction: {:?}",
+        store.calls()
+    );
+    assert_eq!(store.ledger.lock().expect("lock").len(), 1);
+    assert_eq!(store.forgotten.lock().expect("lock").len(), 1);
+}
+
+/// Pins the order: when the host's writes fail, the job's success is not committed, and the
+/// task fails as the host said, to be run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_external_finalize_commits_nothing() {
+    let task = finalize_task();
+    let id = task.id;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let after = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::new(Elsewhere {
+        calls: Arc::clone(&calls),
+        fail: true,
+        after: Arc::clone(&after),
+    });
+    let h = start_external(FakeStore::new(vec![task], Beat::Extend), hook);
+    h.until("a settled finalize", |s| !s.calls().is_empty())
+        .await;
+    let store = h.stop().await;
+    assert_eq!(
+        store.calls(),
+        vec![Call::Fail(
+            id,
+            FailureKind::Transient,
+            "the other database is down".to_owned()
+        )]
+    );
+    assert_eq!(store.commits.load(Ordering::SeqCst), 0);
+    assert!(store.ledger.lock().expect("lock").is_empty());
+    assert_eq!(after.load(Ordering::SeqCst), 0);
 }
 
 /// Pins the lease during a slow settle: the heartbeat keeps renewing until the store answers,

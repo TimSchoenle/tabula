@@ -25,7 +25,8 @@ use tabula_core::{
     StoreId, SubjectIdentifiers,
 };
 use tabula_runtime::{
-    Finalizer, Finisher, PurgeAudit, RuntimeConfig, Sweeper, SweeperConfig, SystemClock, Worker,
+    ExternalFinalizer, Finalizer, Finisher, PurgeAudit, RuntimeConfig, Sweeper, SweeperConfig,
+    SystemClock, Worker,
 };
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore, MemoryStoreConfig, MemoryTx};
 use time::OffsetDateTime;
@@ -207,6 +208,36 @@ impl Finalizer for Forget {
     }
 }
 
+fn in_store(finalizer: &Arc<Forget>) -> impl FnOnce(Worker) -> Worker {
+    let finalizer = Arc::clone(finalizer) as Arc<dyn Finalizer>;
+    move |worker| worker.with_finalizer(finalizer)
+}
+
+/// The host's records in a database the job store cannot reach: one row per erased job, written
+/// before the store's transaction. The first call writes and then fails, as a crash after the
+/// write would.
+#[derive(Default)]
+struct Outbox {
+    erased: Mutex<Vec<JobId>>,
+    calls: AtomicU64,
+}
+
+#[async_trait]
+impl ExternalFinalizer for Outbox {
+    async fn finalize(&self, task: &ClaimedTask) -> Result<(), SectionError> {
+        {
+            let mut erased = self.erased.lock().expect("lock");
+            if !erased.contains(&task.job_id) {
+                erased.push(task.job_id);
+            }
+        }
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(SectionError::transient("the connection dropped"));
+        }
+        Ok(())
+    }
+}
+
 fn key_ring() -> Arc<AesKeyRing> {
     let key: Vec<u8> = (0..32).collect();
     let key = SecretString::from(base64::engine::general_purpose::STANDARD.encode(key));
@@ -232,7 +263,7 @@ fn start(
     blobs: BlobStores,
     orders: &Arc<Orders>,
     finisher: &Arc<OneVolume>,
-    finalizer: &Arc<Forget>,
+    finalize: impl FnOnce(Worker) -> Worker,
 ) -> (
     CancellationToken,
     tokio::task::JoinHandle<Result<(), tabula_runtime::WorkerError>>,
@@ -260,8 +291,8 @@ fn start(
         config,
     )
     .with_finisher(Arc::clone(finisher) as Arc<dyn Finisher>)
-    .with_finalizer(Arc::clone(finalizer) as Arc<dyn Finalizer>)
     .with_part_keys(key_ring());
+    let worker = finalize(worker);
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(worker.run(shutdown.clone()));
     (shutdown, run)
@@ -314,7 +345,7 @@ async fn the_worker_runs_an_export_and_an_erasure() {
     let finisher = Arc::new(OneVolume::default());
     let finalizer = Arc::new(Forget::default());
     let stores = BlobStores::single(Arc::clone(&blobs) as Arc<dyn BlobStore>);
-    let (shutdown, run) = start(&store, stores, &orders, &finisher, &finalizer);
+    let (shutdown, run) = start(&store, stores, &orders, &finisher, in_store(&finalizer));
 
     let export = new_job(JobKind::Export);
     let export_id = export.id;
@@ -392,6 +423,48 @@ async fn the_worker_runs_an_export_and_an_erasure() {
     sweeps_and_purges(&store, export_id, erase_id).await;
 }
 
+/// An erasure whose host data lives elsewhere: the host's write runs first, a failure after it
+/// runs the task again, and the job succeeds once with the host's record written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_external_finalize_is_retried_until_the_host_reports_done() {
+    let store = Arc::new(MemoryStore::new(MemoryStoreConfig {
+        retry_base: Duration::from_millis(10),
+        retry_max: Duration::from_millis(50),
+        ..MemoryStoreConfig::default()
+    }));
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let orders = Arc::new(Orders {
+        rows: AtomicU64::new(7),
+    });
+    let finisher = Arc::new(OneVolume::default());
+    let outbox = Arc::new(Outbox::default());
+    let hook = Arc::clone(&outbox) as Arc<dyn ExternalFinalizer>;
+    let stores = BlobStores::single(Arc::clone(&blobs) as Arc<dyn BlobStore>);
+    let (shutdown, run) = start(&store, stores, &orders, &finisher, move |worker| {
+        worker.with_external_finalizer(hook)
+    });
+
+    let erase = new_job(JobKind::Erase);
+    let erase_id = erase.id;
+    store
+        .create_job(erase, OffsetDateTime::now_utc())
+        .await
+        .expect("create erasure");
+    assert_eq!(until_ended(&store, erase_id).await, JobStatus::Succeeded);
+    shutdown.cancel();
+    run.await.expect("worker task").expect("worker run");
+
+    assert_eq!(orders.rows.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        outbox.calls.load(Ordering::SeqCst),
+        2,
+        "one failure, one retry"
+    );
+    assert_eq!(*outbox.erased.lock().expect("lock"), vec![erase_id]);
+    let record = store.job(erase_id).await.expect("read").expect("job");
+    assert_eq!(record.error, None);
+}
+
 /// Parts on fast working storage, deliverables in a bucket.
 #[derive(Debug)]
 struct Tiered;
@@ -449,7 +522,13 @@ async fn parts_and_volumes_live_in_their_placed_stores() {
     });
     let finisher = Arc::new(OneVolume::default());
     let finalizer = Arc::new(Forget::default());
-    let (shutdown, run) = start(&store, stores.clone(), &orders, &finisher, &finalizer);
+    let (shutdown, run) = start(
+        &store,
+        stores.clone(),
+        &orders,
+        &finisher,
+        in_store(&finalizer),
+    );
     let export = new_job(JobKind::Export);
     let export_id = export.id;
     store

@@ -54,6 +54,7 @@ stable, and the crates are not published: depend on a git tag.
 | `SectionEraser` | core | Erases one section for a subject in bounded batches, and verifies nothing is left; both get an `EraseContext`. `after` orders erasers whose data depends on another's. Register erasers with `SectionRegistry::with_erasers`. |
 | `Finisher` | runtime | `assemble` turns a job's parts into deliverables, usually through `tabula_archive::assemble`, which writes sealed volumes. `deliver` tells the subject (the "delivery" step). |
 | `Finalizer` | runtime | An erasure's last phase: the host's final writes (delete the account, write a ledger entry), in the store's transaction, together with `JobStore::complete_finalize`. |
+| `ExternalFinalizer` | runtime | The same last phase when the host's data is not in the job store's database (another database, another service). `Worker::with_external_finalizer` runs the host's writes first and commits the job's success afterwards in a transaction of its own, so a failure or crash between the two runs the hook again: it must be idempotent per `ClaimedTask::job_id`. That transaction also clears the subject from the job store (`JobStore::forget_subject`). |
 | `KeyProvider` | core | Wraps and unwraps the data keys under the host's key-encryption keys: one per volume, and one per export job that seals its extracted parts at rest (`Worker::with_part_keys`). `tabula_archive::AesKeyRing` is a ready implementation over base64 AES-256 keys with rotation, and `ReloadingKeyRing` loads one from a mounted Secret and picks up changes without a restart (see [Keys](#keys)). |
 | `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
 | `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
@@ -183,7 +184,7 @@ cost it takes, and its lease. `RuntimeConfig` names the light and heavy extract 
 cost that separates them. Typical splits:
 
 - **One process:** claims the control class (plan, assemble, verify, deliver, finalize), light and
-  heavy. The control class runs engine work and the host's `Finisher` and `Finalizer`, never a
+  heavy. The control class runs engine work and the host's `Finisher` and finalizer, never a
   section: plans, extracts, erase batches and erasure checks are tasks in the section's class.
 - **Scaled:** small workers take control and light work; a few large ones take heavy partitions
   with a high `max_task_cost`. Every class must be claimed by some process, or its tasks wait

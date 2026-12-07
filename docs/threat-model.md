@@ -85,7 +85,10 @@ and the database. Either reads everything the process can, by design.
   lease's keys.
 - An erasure is reported done only when every section's eraser has returned 0 and
   `verify_erased` answered `true`, and its finalize commits in the same transaction as the job's
-  completion.
+  completion. With an `ExternalFinalizer` the host's writes cannot share that transaction: they
+  run first, and the job completes only after they returned, so a crash between the two repeats
+  the host's writes (which must be idempotent) and never reports an erasure the host did not
+  make.
 - A database restore rolls back the erasure ledger; the blob copy outlives it, and
   `reapply_erasures` queues erasures again for every subject it matches.
 

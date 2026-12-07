@@ -100,6 +100,42 @@ pub trait Finalizer: Send + Sync {
     async fn finalized(&self, _task: &ClaimedTask) {}
 }
 
+/// Host hook for an erasure's last phase when the host's data is not in the job store's
+/// database: another database, another service, a call to an API.
+///
+/// The host's writes and the job's success cannot commit together there, so the runtime runs
+/// them in order: [`ExternalFinalizer::finalize`] first, then, once it returned `Ok`, the job's
+/// success (and the erasure ledger entry) in a store transaction of its own. A failure anywhere,
+/// a crash between the two, or a lost lease runs the task again, and `finalize` is called again
+/// for the same job: it must be idempotent, keyed by [`ClaimedTask::job_id`]. It is called until
+/// it reports done.
+///
+/// The store transaction also clears the subject from the job store's rows
+/// ([`JobStore::forget_subject`]), which an in-store [`Finalizer`] does itself if it wants to.
+#[async_trait]
+pub trait ExternalFinalizer: Send + Sync {
+    /// Runs the host's final writes in its own storage, idempotently per `task.job_id`: a write
+    /// already made for the job is made again or skipped, never doubled. Return
+    /// [`SectionError::not_ready`] to be asked again later (the other system is still working),
+    /// a transient error to retry, a permanent one to fail the erasure.
+    ///
+    /// # Errors
+    /// The [`SectionError`] that says how the attempt failed.
+    async fn finalize(&self, task: &ClaimedTask) -> Result<(), SectionError>;
+
+    /// Runs after the job's success committed, best effort, as [`Finalizer::finalized`] does.
+    async fn finalized(&self, _task: &ClaimedTask) {}
+}
+
+/// Which hook finishes an erasure.
+#[derive(Clone)]
+enum FinalizeHook {
+    /// The host's writes share the store's transaction.
+    InStore(Arc<dyn Finalizer>),
+    /// The host's writes go elsewhere, before the store's transaction.
+    External(Arc<dyn ExternalFinalizer>),
+}
+
 /// The default [`Finalizer`]: fails permanently, so an erasure on a host that configured none
 /// fails instead of succeeding with nothing deleted.
 #[derive(Clone, Copy, Debug, Default)]
@@ -202,7 +238,7 @@ struct Inner {
     clock: Arc<dyn Clock>,
     config: RuntimeConfig,
     finisher: Arc<dyn Finisher>,
-    finalizer: Arc<dyn Finalizer>,
+    finalizer: FinalizeHook,
     part_keys: Option<Arc<dyn KeyProvider>>,
     resolver: Option<Arc<dyn SubjectResolver>>,
     ledger: Option<Arc<LedgerKey>>,
@@ -255,7 +291,7 @@ impl Worker {
                 clock,
                 config,
                 finisher: Arc::new(MissingFinisher),
-                finalizer: Arc::new(MissingFinalizer),
+                finalizer: FinalizeHook::InStore(Arc::new(MissingFinalizer)),
                 part_keys: None,
                 resolver: None,
                 ledger: None,
@@ -300,10 +336,21 @@ impl Worker {
         self
     }
 
-    /// Sets the erasure's finalize hook. Without it, finalize tasks fail.
+    /// Sets the erasure's finalize hook, for a host whose writes share the job store's
+    /// transaction. Without a hook, finalize tasks fail. Replaces an
+    /// [`ExternalFinalizer`] set before.
     #[must_use]
     pub fn with_finalizer(mut self, finalizer: Arc<dyn Finalizer>) -> Self {
-        self.inner.finalizer = finalizer;
+        self.inner.finalizer = FinalizeHook::InStore(finalizer);
+        self
+    }
+
+    /// Sets the erasure's finalize hook, for a host whose writes go to another database or
+    /// service; see [`ExternalFinalizer`] for the idempotency it must keep. Replaces a
+    /// [`Finalizer`] set before.
+    #[must_use]
+    pub fn with_external_finalizer(mut self, finalizer: Arc<dyn ExternalFinalizer>) -> Self {
+        self.inner.finalizer = FinalizeHook::External(finalizer);
         self
     }
 
@@ -957,8 +1004,13 @@ impl Inner {
     }
 
     /// Records the erasure in the ledger and runs the host's finalise, in one store transaction,
-    /// and commits it.
+    /// and commits it. An external finalise runs first, outside the transaction.
     async fn finalize(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+        if let FinalizeHook::External(hook) = &self.finalizer {
+            // Before the transaction opens: the host's call may take long, and must not hold a
+            // store transaction open while it does.
+            hook.finalize(task).await?;
+        }
         let mut tx = self.store.begin().await.map_err(|e| store_failure(&e))?;
         if let Some(key) = &self.ledger {
             let entry = LedgerEntry {
@@ -973,9 +1025,30 @@ impl Inner {
                 .map_err(|e| store_failure(&e))?;
         }
         // An error drops `tx`, which rolls back the host's writes with the store's.
-        self.finalizer
-            .finalize(task, self.store.as_ref(), tx.as_mut())
-            .await?;
+        match &self.finalizer {
+            FinalizeHook::InStore(hook) => {
+                hook.finalize(task, self.store.as_ref(), tx.as_mut())
+                    .await?;
+            }
+            FinalizeHook::External(_) => {
+                // The host cannot reach this transaction, so the runtime clears the subject from
+                // the job store's own rows here, as an in-store finalizer does itself.
+                self.store
+                    .forget_subject(tx.as_mut(), subject_of(task)?)
+                    .await
+                    .map_err(|e| store_failure(&e))?;
+                let settled = self
+                    .store
+                    .complete_finalize(tx.as_mut(), task.id, task.lease, self.clock.now())
+                    .await
+                    .map_err(|e| store_failure(&e))?;
+                if settled == Settle::LeaseLost {
+                    // Another claim owns the task and will call the host again, which the host
+                    // must tolerate; nothing commits here.
+                    return Err(SectionError::transient("the finalize lease was lost"));
+                }
+            }
+        }
         self.store.commit(tx).await.map_err(|e| store_failure(&e))?;
         Ok(Completion::default())
     }
@@ -984,7 +1057,12 @@ impl Inner {
     /// for at most `settle_timeout`, so a hook that hangs cannot hold the slot. The erasure has
     /// committed either way and is never retried.
     async fn finalized(&self, task: &ClaimedTask) -> Option<Settle> {
-        let hook = self.finalizer.finalized(task);
+        let hook = async {
+            match &self.finalizer {
+                FinalizeHook::InStore(hook) => hook.finalized(task).await,
+                FinalizeHook::External(hook) => hook.finalized(task).await,
+            }
+        };
         if tokio::time::timeout(self.config.settle_timeout, hook)
             .await
             .is_err()

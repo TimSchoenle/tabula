@@ -19,4 +19,6 @@ pub use ledger::{
     reapply_erasures,
 };
 pub use sweeper::{PurgeAudit, SweepError, SweepReport, Sweeper, SweeperConfig};
-pub use worker::{Finalizer, Finisher, RuntimeConfig, SystemClock, Worker, WorkerError};
+pub use worker::{
+    ExternalFinalizer, Finalizer, Finisher, RuntimeConfig, SystemClock, Worker, WorkerError,
+};
