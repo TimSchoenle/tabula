@@ -4,7 +4,8 @@
 //!
 //! Helpers, not a framework: the host still implements [`Section`](tabula_core::Section), and
 //! [`Paginator::run`] is one line inside its `extract`. The host's HTTP client plugs in as a
-//! [`Transport`], so authentication, TLS and proxies stay on its side.
+//! [`Transport`], so authentication, TLS and proxies stay on its side; feature `reqwest` adds
+//! `ReqwestTransport` for a host that already uses `reqwest`.
 //!
 //! An API response is a trust boundary. Every URL the API hands back is pinned to the configured
 //! origin, bodies are read within a size limit, walks are bounded in pages and items, and error
@@ -18,6 +19,8 @@ pub mod metrics;
 #[cfg(feature = "testing")]
 pub mod mock;
 mod page;
+#[cfg(feature = "reqwest")]
+mod reqwest_transport;
 mod settings;
 pub mod sources;
 mod transport;
@@ -27,6 +30,8 @@ pub use classify::{Endpoint, MAX_RETRY_AFTER, classify, retry_after};
 pub use client::{ApiClient, ApiRequest, ApiResponse};
 pub use erase::{ApiEraser, EraseShape, JobState};
 pub use page::{Page, PageSource, Paginator};
+#[cfg(feature = "reqwest")]
+pub use reqwest_transport::ReqwestTransport;
 pub use settings::{
     ApiSettings, DEFAULT_IDEMPOTENCY_HEADER, InvalidApiSettings, RateSettings, RetrySettings,
 };

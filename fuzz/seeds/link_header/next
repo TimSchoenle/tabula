@@ -1,0 +1,2 @@
+l:=https://api.example/v1/items?page=2
+q:rel=next

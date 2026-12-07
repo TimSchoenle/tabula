@@ -27,4 +27,9 @@ TLS and proxies never pass through this crate.
 
 Features: `serde` and `describe` for `ApiSettings` (see the
 [repository README](../../README.md#configuration)), `testing` for `mock::MockTransport`, a
-scripted transport for testing sections without a network.
+scripted transport for testing sections without a network, and `reqwest` for `ReqwestTransport`
+over a `reqwest::Client` the host builds (redirects off, from `ReqwestTransport::builder`). The
+`reqwest` feature chooses no TLS backend: enable one on the host's own `reqwest` dependency.
+
+`examples/paginate.rs` walks a cursor-paginated API inside an `extract` against the mock
+transport: `cargo run -p tabula-http --example paginate --features testing`.

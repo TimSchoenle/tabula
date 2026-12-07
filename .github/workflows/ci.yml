@@ -331,6 +331,7 @@ jobs:
           - -p tabula-http
           - -p tabula-http --features describe
           - -p tabula-http --features testing
+          - -p tabula-http --features reqwest
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -595,7 +596,7 @@ jobs:
         run: |
           set -euo pipefail
           host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
-          for target in identifiers sealed_part slice_stream ticket volume; do
+          for target in identifiers link_header retry_after sealed_part slice_stream ticket time_windows volume; do
             cargo +nightly fuzz run --target "$host" "$target" \
               "fuzz/corpus/$target" "fuzz/seeds/$target" \
               -- -dict=fuzz/dictionaries/tabula.dict -max_total_time=30
