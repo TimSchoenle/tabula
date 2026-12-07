@@ -4,7 +4,8 @@ The worker and the sweeper of the [tabula](../../README.md) engine.
 
 - `Worker` claims tasks for its `WorkerProfile`, runs plans, extracts, erasures, verification,
   assembly (through the host's `Finisher`), delivery and finalize (through the host's
-  `Finalizer`), and keeps its lease alive while it works. `with_part_keys` seals extract parts at
+  `Finalizer`, in the store's transaction, or its `ExternalFinalizer`, before it), and keeps its
+  lease alive while it works. `with_part_keys` seals extract parts at
   rest; `with_resolver` resolves missing subject identifiers; `with_erasure_ledger` records
   finished erasures.
 - `Sweeper` deletes expired and purged deliverables, the blobs of finished jobs, and orphans,
