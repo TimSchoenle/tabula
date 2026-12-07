@@ -1,0 +1,92 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.artifacts a\n               SET purge_claim = $1, purge_claim_until = $2,\n                   purged_at = COALESCE(a.purged_at, $3), wrapped_key = NULL,\n                   purge_reason = COALESCE(a.purge_reason,\n                                           CASE WHEN a.expires_at <= $3 THEN 'expired'\n                                                ELSE 'exhausted' END)\n               WHERE a.id IN (\n                   SELECT id FROM tabula.artifacts\n                   WHERE blob_deleted_at IS NULL\n                     AND (purge_claim_until IS NULL OR purge_claim_until <= $3)\n                     AND (purged_at IS NOT NULL\n                          OR ((expires_at <= $3 OR downloads >= max_downloads)\n                              AND (last_download_at IS NULL OR last_download_at\n                                  <= $3::timestamptz - make_interval(secs => $4))))\n                   ORDER BY expires_at\n                   LIMIT $5\n                   FOR UPDATE SKIP LOCKED\n               )\n               RETURNING a.id, a.job_id, a.volume, a.store, a.blob_key,\n                         a.purge_reason AS \"reason!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "volume",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "volume"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "store",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "store"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "blob_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "blob_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "reason!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "purge_reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz",
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "3b6c03781d5aa4ae77759ecc2e0a45be4d330c2972fc74585846465005ef7be7"
+}

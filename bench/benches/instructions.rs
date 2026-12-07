@@ -89,7 +89,7 @@ fn assembled() -> (Export, SealedVolume) {
 fn volume_range((export, sealed): (Export, SealedVolume)) -> (usize, Export) {
     let start = sealed.bytes / 2;
     let body = block_on(open_volume_range(
-        &export.blobs,
+        export.blobs.as_ref(),
         &export.keys,
         &sealed,
         start,

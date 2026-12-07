@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
     ArtifactId, ArtifactStore, DownloadGrant, JobId, JobKind, JobStatus, JobStore as _,
-    MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, SubjectRef,
+    MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId, SubjectRef,
     TenantId, TicketDigest, TicketStore, WrappedKey,
 };
 use time::OffsetDateTime;
@@ -70,9 +70,9 @@ pub(crate) async fn insert_artifacts(
         sqlx::query!(
             "INSERT INTO tabula.artifacts
                  (id, job_id, volume, blob_key, wrapped_key, key_id, sha256, bytes, created_at,
-                  expires_at, max_downloads, tenant_id)
+                  expires_at, max_downloads, tenant_id, store)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2))",
+                     (SELECT tenant_id FROM tabula.jobs WHERE id = $2), $12)",
             artifact.id.as_uuid(),
             job,
             i32::try_from(artifact.volume).map_err(corrupt)?,
@@ -84,6 +84,7 @@ pub(crate) async fn insert_artifacts(
             now,
             artifact.expires_at,
             i32::try_from(artifact.max_downloads).map_err(corrupt)?,
+            artifact.store.as_str(),
         )
         .execute(&mut **tx)
         .await
@@ -391,15 +392,17 @@ struct PgOrphanLock {
 impl OrphanLock for PgOrphanLock {
     async fn unreferenced(
         &mut self,
+        store: &StoreId,
         keys: &[String],
         listed_at: OffsetDateTime,
     ) -> Result<Vec<String>, StoreError> {
         sqlx::query_scalar!(
             r#"SELECT k.key AS "key!" FROM unnest($1::text[]) AS k (key)
-               WHERE NOT EXISTS (SELECT 1 FROM tabula.parts p WHERE p.blob_key = k.key)
+               WHERE NOT EXISTS (
+                     SELECT 1 FROM tabula.parts p WHERE p.blob_key = k.key AND p.store = $3)
                  AND NOT EXISTS (
                      SELECT 1 FROM tabula.artifacts a
-                     WHERE a.blob_key = k.key
+                     WHERE a.blob_key = k.key AND a.store = $3
                        AND (a.blob_deleted_at IS NULL OR a.blob_deleted_at >= $2))
                  AND NOT EXISTS (
                      SELECT 1 FROM tabula.jobs j
@@ -407,6 +410,7 @@ impl OrphanLock for PgOrphanLock {
                        AND j.status IN ('queued', 'running'))"#,
             keys,
             listed_at,
+            store.as_str(),
         )
         .fetch_all(&mut *self.tx)
         .await
@@ -509,7 +513,7 @@ impl TicketStore for PgJobStore {
                      AND j.subject_ref = $3
                      AND a.purged_at IS NULL AND a.expires_at > $2
                      AND a.downloads < a.max_downloads
-                   RETURNING a.id, a.job_id, a.volume, a.blob_key,
+                   RETURNING a.id, a.job_id, a.volume, a.store, a.blob_key,
                              a.wrapped_key AS "wrapped_key!", a.key_id, a.sha256, a.bytes"#,
                 ticket.artifact_id,
                 now,
@@ -534,6 +538,7 @@ impl TicketStore for PgJobStore {
                         ticket.subject_ref.clone(),
                     )
                     .map_err(corrupt)?,
+                    store: StoreId::new(row.store).map_err(corrupt)?,
                     blob_key: row.blob_key,
                     wrapped_key: WrappedKey {
                         key_id: row.key_id,
@@ -596,7 +601,7 @@ impl ArtifactStore for PgJobStore {
                    LIMIT $5
                    FOR UPDATE SKIP LOCKED
                )
-               RETURNING a.id, a.job_id, a.volume, a.blob_key,
+               RETURNING a.id, a.job_id, a.volume, a.store, a.blob_key,
                          a.purge_reason AS "reason!""#,
             claim,
             expires(now, lease)?,
@@ -614,6 +619,7 @@ impl ArtifactStore for PgJobStore {
                     artifact: ArtifactId::from_uuid(row.id),
                     job: JobId::from_uuid(row.job_id),
                     volume: u32::try_from(row.volume).map_err(corrupt)?,
+                    store: StoreId::new(row.store).map_err(corrupt)?,
                     blob_key: row.blob_key,
                     reason: PurgeReason::parse(&row.reason).ok_or_else(|| corrupt(&row.reason))?,
                 })

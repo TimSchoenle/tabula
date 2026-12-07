@@ -10,7 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use tabula_core::{
-    ArtifactStore, BlobError, BlobKey, BlobStore, Clock, PurgeClaim, PurgeReason, StoreError,
+    ArtifactStore, BlobError, BlobKey, BlobStore, BlobStores, Clock, OrphanLock, PurgeClaim,
+    PurgeReason, StoreError, StoreId,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -84,25 +85,27 @@ pub enum SweepError {
 /// Purges artifacts and orphan blobs on a timer.
 pub struct Sweeper {
     store: Arc<dyn ArtifactStore>,
-    blobs: Arc<dyn BlobStore>,
+    blobs: BlobStores,
     audit: Arc<dyn PurgeAudit>,
     clock: Arc<dyn Clock>,
     config: SweeperConfig,
 }
 
 impl Sweeper {
-    /// Builds a sweeper.
+    /// Builds a sweeper over the same stores the workers write to: one store (an `Arc` of any
+    /// [`BlobStore`]) or several ([`BlobStores`]). Each artifact is purged in its recorded store,
+    /// and every store is swept for orphans.
     #[must_use]
     pub fn new(
         store: Arc<dyn ArtifactStore>,
-        blobs: Arc<dyn BlobStore>,
+        blobs: impl Into<BlobStores>,
         audit: Arc<dyn PurgeAudit>,
         clock: Arc<dyn Clock>,
         config: SweeperConfig,
     ) -> Self {
         Self {
             store,
-            blobs,
+            blobs: blobs.into(),
             audit,
             clock,
             config,
@@ -212,7 +215,7 @@ impl Sweeper {
 
     async fn purge(&self, claim: &PurgeClaim) -> Result<bool, SweepError> {
         let key = BlobKey::new(claim.blob_key.clone()).map_err(BlobError::from)?;
-        self.blobs.delete(&key).await?;
+        self.blobs.get(&claim.store)?.delete(&key).await?;
         if !self.store.finish_purge(claim, self.clock.now()).await? {
             return Ok(false);
         }
@@ -235,14 +238,55 @@ impl Sweeper {
             return Ok(0);
         };
         let prefix = BlobKey::new("jobs").map_err(BlobError::from)?;
+        let mut deleted = 0;
+        // One store, or one entry, that cannot be read or deleted must not shield the rest.
+        let mut failed: Option<SweepError> = None;
+        for (id, blobs) in self.blobs.iter() {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let pass = Orphans {
+                id,
+                blobs,
+                prefix: &prefix,
+                cutoff,
+                listed_at,
+            };
+            match pass.delete(lock.as_mut(), shutdown, &mut failed).await {
+                Ok(count) => deleted += count,
+                Err(err) => {
+                    failed.get_or_insert(err);
+                }
+            }
+        }
+        failed.map_or(Ok(deleted), Err)
+    }
+}
+
+/// The orphan pass over one store.
+struct Orphans<'a> {
+    id: &'a StoreId,
+    blobs: &'a dyn BlobStore,
+    prefix: &'a BlobKey,
+    cutoff: time::OffsetDateTime,
+    listed_at: time::OffsetDateTime,
+}
+
+impl Orphans<'_> {
+    /// Deletes what this store lists that nothing refers to. A listing or delete failure is kept
+    /// in `failed` and the pass goes on; a store failure ends it.
+    async fn delete(
+        &self,
+        lock: &mut dyn OrphanLock,
+        shutdown: &CancellationToken,
+        failed: &mut Option<SweepError>,
+    ) -> Result<u64, SweepError> {
         let mut keys = self
             .blobs
-            .list_before(&prefix, cutoff)
+            .list_before(self.prefix, self.cutoff)
             .await?
             .chunks(ORPHAN_BATCH);
         let mut deleted = 0;
-        // One entry that cannot be read or deleted must not shield everything listed after it.
-        let mut failed: Option<SweepError> = None;
         while let Some(batch) = keys.next().await {
             if shutdown.is_cancelled() {
                 break;
@@ -252,22 +296,22 @@ impl Sweeper {
                 match key {
                     Ok(key) => found.push(String::from(key)),
                     Err(err) => {
-                        tracing::warn!(error = %err, "tabula could not list a blob");
+                        tracing::warn!(store = %self.id, error = %err, "tabula could not list a blob");
                         failed.get_or_insert(BlobError::from(err).into());
                     }
                 }
             }
-            for key in lock.unreferenced(&found, listed_at).await? {
+            for key in lock.unreferenced(self.id, &found, self.listed_at).await? {
                 let key = BlobKey::new(key).map_err(BlobError::from)?;
                 match self.blobs.delete(&key).await {
                     Ok(()) => deleted += 1,
                     Err(err) => {
-                        tracing::warn!(error = %err, "tabula could not delete an orphan blob");
+                        tracing::warn!(store = %self.id, error = %err, "tabula could not delete an orphan blob");
                         failed.get_or_insert(err.into());
                     }
                 }
             }
         }
-        failed.map_or(Ok(deleted), Err)
+        Ok(deleted)
     }
 }

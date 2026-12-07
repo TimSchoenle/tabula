@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 
 use crate::id::{ArtifactId, JobId, SubjectRef};
 use crate::keys::WrappedKey;
+use crate::placement::StoreId;
 use crate::store::StoreError;
 
 /// Random bytes in a ticket.
@@ -294,6 +295,8 @@ pub struct DownloadGrant {
     pub volume: u32,
     /// The subject the ticket was minted for.
     pub subject: SubjectRef,
+    /// The store holding the sealed volume.
+    pub store: StoreId,
     /// Where the sealed volume is stored.
     pub blob_key: String,
     /// The key that opens it, wrapped.

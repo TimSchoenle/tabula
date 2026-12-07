@@ -8,8 +8,9 @@ use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{
-    ArtifactId, BlobError, BlobKey, BlobStore, ByteStream, Clock, JobId, JobPart, KeyProvider,
-    LeaseId, NewArtifact, SectionError, SectionRegistry, WrappedKey, artifact_prefix,
+    ArtifactId, BlobClass, BlobError, BlobKey, BlobStores, ByteStream, Clock, JobId, JobPart,
+    KeyProvider, LeaseId, NewArtifact, PlaceRequest, SectionError, SectionRegistry, StoreId,
+    WrappedKey, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -203,7 +204,9 @@ pub struct Terms {
 
 /// Writes the job's volumes and returns what to record about them.
 ///
-/// Neither an archive nor a part is held in memory or written to local disk.
+/// Neither an archive nor a part is held in memory or written to local disk. Each part is read
+/// from the store recorded for it, and the volumes go where `blobs` places a
+/// [`BlobClass::Deliverable`] of the job.
 ///
 /// # Errors
 /// [`ArchiveError`] when a part is missing or altered, when storage fails, or when
@@ -213,7 +216,7 @@ pub async fn assemble(
     config: &ArchiveConfig,
     job: ArchiveJob<'_>,
     terms: Terms,
-    blobs: &dyn BlobStore,
+    blobs: &BlobStores,
     keys: &dyn KeyProvider,
     clock: &dyn Clock,
 ) -> Result<Vec<NewArtifact>, ArchiveError> {
@@ -328,6 +331,7 @@ struct Contents<'a> {
 struct Written {
     id: ArtifactId,
     volume: u32,
+    store: StoreId,
     blob_key: String,
     wrapped_key: tabula_core::WrappedKey,
     sha256: String,
@@ -339,6 +343,7 @@ impl Written {
         NewArtifact {
             id: self.id,
             volume: self.volume,
+            store: self.store,
             blob_key: self.blob_key,
             wrapped_key: self.wrapped_key,
             sha256: self.sha256,
@@ -354,9 +359,12 @@ async fn write_volume(
     options: ZipOptions,
     volume: u32,
     contents: &Contents<'_>,
-    (blobs, part_key): (&dyn BlobStore, Option<&PartKey>),
+    (blobs, part_key): (&BlobStores, Option<&PartKey>),
     keys: &dyn KeyProvider,
 ) -> Result<Written, ArchiveError> {
+    let (store_id, target) = blobs
+        .place(&PlaceRequest::new(BlobClass::Deliverable, job.job))
+        .map_err(ArchiveError::Blob)?;
     let id = ArtifactId::new();
     let data_key = generate_data_key();
     let wrapped_key = keys
@@ -392,7 +400,7 @@ async fn write_volume(
         }
     };
     let mut produce = std::pin::pin!(produce);
-    let mut store = std::pin::pin!(blobs.put_stream(&key, body));
+    let mut store = std::pin::pin!(target.put_stream(&key, body));
     // A write that fails on its own abandons the producer at once: it may be waiting on a part
     // read that the closed channel never wakes. When the producer has failed first, the write's
     // error is only the echo of it, so the producer's own error is awaited and kept.
@@ -426,6 +434,7 @@ async fn write_volume(
     Ok(Written {
         id,
         volume,
+        store: store_id,
         blob_key: key.as_str().to_owned(),
         wrapped_key,
         sha256,
@@ -483,7 +492,7 @@ async fn write_contents(
     as_of: OffsetDateTime,
     options: ZipOptions,
     contents: &Contents<'_>,
-    source: (&dyn BlobStore, Option<&PartKey>),
+    source: (&BlobStores, Option<&PartKey>),
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let mut archive = Archive::new(ZipWriter::new(as_of, options));
@@ -593,13 +602,14 @@ fn lost() -> io::Error {
 /// vouches for these bytes.
 async fn write_part(
     planned: &PlannedPart<'_>,
-    (blobs, part_key): (&dyn BlobStore, Option<&PartKey>),
+    (blobs, part_key): (&BlobStores, Option<&PartKey>),
     archive: &mut Archive,
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let record = &planned.part.record;
     let key = blob_key(record.blob_key.clone())?;
-    let stored = blobs.get_stream(&key).await.map_err(|err| match err {
+    let source = blobs.get(&record.store).map_err(ArchiveError::Blob)?;
+    let stored = source.get_stream(&key).await.map_err(|err| match err {
         BlobError::NotFound(_) => ArchiveError::MissingPart,
         err => ArchiveError::Blob(err),
     })?;
@@ -652,8 +662,8 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use tabula_blob::FsBlobStore;
     use tabula_core::{
-        BlobMeta, ErasePolicy, ExportPolicy, ExtractContext, PartRecord, Partition, PlanContext,
-        RowSink, Section, SectionErrorKind, SectionInfo,
+        BlobMeta, BlobStore, ErasePolicy, ExportPolicy, ExtractContext, Location, PartRecord,
+        Partition, Placement, PlanContext, RowSink, Section, SectionErrorKind, SectionInfo,
     };
     use time::macros::datetime;
 
@@ -742,6 +752,8 @@ pub(crate) mod tests {
     struct Scratch {
         dir: PathBuf,
         blobs: FsBlobStore,
+        /// `blobs` as the only store.
+        stores: BlobStores,
         /// The job's part key; `None` writes plaintext parts, as a job planned before parts
         /// were sealed has.
         part_key: Option<(PartKey, WrappedKey)>,
@@ -765,6 +777,7 @@ pub(crate) mod tests {
             let blobs = FsBlobStore::new(&dir).expect("blob store");
             Self {
                 dir,
+                stores: BlobStores::single(Arc::new(blobs.clone())),
                 blobs,
                 part_key: None,
             }
@@ -773,6 +786,7 @@ pub(crate) mod tests {
         async fn part(&self, section: &str, seq: u32, data: Vec<u8>) -> JobPart {
             let key = format!("jobs/j/sections/section-{section}/part-{seq:05}.ndjson");
             let record = PartRecord {
+                store: StoreId::default_store(),
                 sha256: hex(Sha256::digest(&data).as_ref()),
                 rows: 1,
                 bytes: len(&data),
@@ -797,7 +811,7 @@ pub(crate) mod tests {
             registry: &SectionRegistry,
             parts: &[JobPart],
         ) -> Result<Vec<NewArtifact>, ArchiveError> {
-            self.assemble_with(cap, registry, parts, 3, &self.blobs)
+            self.assemble_with(cap, registry, parts, 3, &self.stores)
                 .await
         }
 
@@ -807,7 +821,7 @@ pub(crate) mod tests {
             registry: &SectionRegistry,
             parts: &[JobPart],
             max_downloads: u32,
-            blobs: &dyn BlobStore,
+            blobs: &BlobStores,
         ) -> Result<Vec<NewArtifact>, ArchiveError> {
             let config = ArchiveConfig {
                 prefix: "host".to_owned(),
@@ -1127,7 +1141,7 @@ pub(crate) mod tests {
             ttl: Duration::from_secs(3600),
             max_downloads: 3,
         };
-        let result = assemble(&config, job, terms, &scratch.blobs, &keys, &FixedClock).await;
+        let result = assemble(&config, job, terms, &scratch.stores, &keys, &FixedClock).await;
         assert!(matches!(result, Err(ArchiveError::Key)), "{result:?}");
     }
 
@@ -1158,7 +1172,7 @@ pub(crate) mod tests {
                     &registry,
                     std::slice::from_ref(&part),
                     limit,
-                    &scratch.blobs,
+                    &scratch.stores,
                 )
                 .await
                 .expect_err("limit refused");
@@ -1168,7 +1182,7 @@ pub(crate) mod tests {
         }
         let max = u32::try_from(i32::MAX).expect("fits");
         let artifacts = scratch
-            .assemble_with(1_000_000, &registry, &[part], max, &scratch.blobs)
+            .assemble_with(1_000_000, &registry, &[part], max, &scratch.stores)
             .await
             .expect("largest limit");
         assert_eq!(artifacts[0].max_downloads, max);
@@ -1232,10 +1246,10 @@ pub(crate) mod tests {
     }
 
     /// Reads that never answer, and writes that fail at once.
-    struct StalledReads<'a>(&'a FsBlobStore);
+    struct StalledReads(FsBlobStore);
 
     #[async_trait]
-    impl BlobStore for StalledReads<'_> {
+    impl BlobStore for StalledReads {
         async fn put_stream(
             &self,
             _key: &BlobKey,
@@ -1272,7 +1286,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let registry = registry([TestSection::new("profile")]);
         let part = scratch.part("profile", 0, noise(1, 10)).await;
-        let stalled = StalledReads(&scratch.blobs);
+        let stalled = BlobStores::single(Arc::new(StalledReads(scratch.blobs.clone())));
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             scratch.assemble_with(1_000_000, &registry, &[part], 3, &stalled),
@@ -1280,5 +1294,76 @@ pub(crate) mod tests {
         .await
         .expect("the assembly ended");
         assert!(matches!(result, Err(ArchiveError::Blob(_))), "{result:?}");
+    }
+
+    /// Parts in one store, deliverables in another.
+    #[derive(Debug)]
+    struct ByClass;
+
+    impl Placement for ByClass {
+        fn place(&self, request: &PlaceRequest) -> Location {
+            let id = match request.class {
+                BlobClass::Deliverable => "deliverables",
+                _ => "parts",
+            };
+            Location::new(StoreId::new(id).expect("id"))
+        }
+    }
+
+    /// Pins the recorded store: a part is read from the store its record names, and a volume is
+    /// written where the placement puts deliverables and records that store, even though the
+    /// part's store is the first one listed.
+    #[tokio::test]
+    async fn parts_are_read_from_their_store_and_volumes_go_where_placed() {
+        let scratch = Scratch::new();
+        let registry = registry([TestSection::new("profile")]);
+        let mut part = scratch.part("profile", 0, noise(1, 10)).await;
+        part.record.store = StoreId::new("parts").expect("id");
+        let deliverables = Scratch::plaintext();
+        let stores = BlobStores::new(
+            [
+                (
+                    StoreId::new("deliverables").expect("id"),
+                    Arc::new(deliverables.blobs.clone()) as Arc<dyn BlobStore>,
+                ),
+                (
+                    StoreId::new("parts").expect("id"),
+                    Arc::new(scratch.blobs.clone()) as Arc<dyn BlobStore>,
+                ),
+            ],
+            Arc::new(ByClass),
+        )
+        .expect("stores");
+        let artifacts = scratch
+            .assemble_with(
+                1_000_000,
+                &registry,
+                std::slice::from_ref(&part),
+                3,
+                &stores,
+            )
+            .await
+            .expect("assembled");
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].store.as_str(), "deliverables");
+        let key = BlobKey::new(artifacts[0].blob_key.clone()).expect("key");
+        assert!(deliverables.blobs.head(&key).await.expect("head").is_some());
+        assert_eq!(scratch.blobs.head(&key).await.expect("head"), None);
+
+        part.record.store = StoreId::new("nowhere").expect("id");
+        let err = scratch
+            .assemble_with(
+                1_000_000,
+                &registry,
+                std::slice::from_ref(&part),
+                3,
+                &stores,
+            )
+            .await
+            .expect_err("an unknown store fails");
+        assert!(
+            matches!(err, ArchiveError::Blob(BlobError::UnknownStore(ref id)) if id == "nowhere"),
+            "{err:?}"
+        );
     }
 }

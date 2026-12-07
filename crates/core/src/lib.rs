@@ -12,6 +12,7 @@ pub mod keys;
 pub mod ledger;
 pub mod model;
 pub mod namespace;
+pub mod placement;
 pub mod profile;
 pub mod registry;
 pub mod resolve;
@@ -25,7 +26,8 @@ pub use artifact::{
     ArtifactStore, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, artifact_prefix,
 };
 pub use blob::{
-    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream, slice_stream,
+    BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, KeyStream, PresignGet,
+    PresignOptions, slice_stream,
 };
 pub use clock::Clock;
 pub use deadline::{
@@ -44,6 +46,10 @@ pub use ledger::{
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
 pub use namespace::{
     InvalidIdentifiers, InvalidNamespace, MAX_IDENTIFIERS, Namespace, SubjectIdentifiers,
+};
+pub use placement::{
+    BlobClass, BlobStores, InvalidStoreId, InvalidStores, Location, PlaceRequest, Placement,
+    Single, StoreId,
 };
 pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};

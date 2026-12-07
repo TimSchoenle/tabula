@@ -36,7 +36,7 @@ stable, and the crates are not published: depend on a git tag.
 |---|---|---|
 | `tabula-core` | types, the job and task state machine, the traits below, key validation | none |
 | `tabula-store-pg` | `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
-| `tabula-blob` | `BlobStore`: filesystem; with feature `s3`, any S3-compatible bucket | disk / HTTP |
+| `tabula-blob` | `BlobStore`: filesystem; with features `s3`, `gcs`, `azure`, object storage | disk / HTTP |
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
 | `tabula-testkit` | test helpers for hosts: in-memory stores and the section conformance kit | memory |
@@ -60,7 +60,7 @@ stable, and the crates are not published: depend on a git tag.
 
 A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore` and
 `RestrictionStore` (`tabula_store_pg::PgJobStore` implements all four), and `BlobStore`
-(`tabula_blob`).
+(`tabula_blob`). A `Placement` is optional: see [Blob stores and placement](#blob-stores-and-placement).
 
 ### Testing sections
 
@@ -80,8 +80,11 @@ which run only if the transaction commits. The Postgres-only operator methods (l
 purge on request) have no in-memory version yet.
 
 `tabula_testkit::stores` is the contract both stores are held to:
-`job_store_conformance!(fresh_store)` and `restriction_store_conformance!(fresh_store)` expand
-to one `#[tokio::test]` per check, for a store backend of a host's own.
+`job_store_conformance!(fresh_store)`, `restriction_store_conformance!(fresh_store)` and
+`blob_record_conformance!(fresh_store)` expand to one `#[tokio::test]` per check, for a store
+backend of a host's own. `tabula_testkit::blobs` does the same for blob stores:
+`blob_store_conformance!((fresh_blob_store, guard))` runs on `MemoryBlobStore`, `FsBlobStore` and
+every `ObjectBlobStore` backend.
 
 ### Download tickets
 
@@ -181,12 +184,50 @@ cost that separates them. Typical splits:
 - `FsBlobStore::new(root)` writes atomically and refuses symlinks and paths outside the root. The
   root must belong to the engine alone. A reader that must not write (an API serving downloads)
   uses `open_read_only`.
-- `S3BlobStore::new(&S3Settings)` (feature `s3`) uses single `PutObject` for small blobs and
-  multipart above 8 MiB, with the upload aborted on failure or cancellation. It also does ranged
-  `GetObject`, paginated listing and `DeleteObjects` batches. Give the bucket an
-  `AbortIncompleteMultipartUpload` lifecycle rule as the backstop for an abort that itself failed.
-- Both pass the conformance suite in `crates/blob/tests/conformance.rs`. Run a new backend
-  through it.
+- `ObjectBlobStore` (feature `object`) works over any `object_store` client: `ObjectBlobStore::s3`
+  (feature `s3`, any S3-compatible bucket), `::gcs` (feature `gcs`) and `::azure` (feature
+  `azure`), or `ObjectBlobStore::new` around a client the host builds (`tabula_blob::object_store`
+  re-exports the crate). It uses one put for small blobs and a multipart upload above 8 MiB,
+  aborted on failure or cancellation, ranged gets bound to the object's revision, paginated
+  listing and batched deletes. On S3, give the bucket an `AbortIncompleteMultipartUpload`
+  lifecycle rule as the backstop for an abort that itself failed. On Azure, an aborted upload
+  cannot delete the blocks it already sent: Azure discards uncommitted blocks after seven days,
+  so subject data from a failed large write can stay in the account that long. Each takes an
+  optional key prefix, so one bucket can hold several stores; prefixes in one bucket must not
+  nest (`a` and `a/b`), or one store sees and sweeps the other's blobs.
+- A store can offer capabilities beyond the contract. `BlobStore::presigner` returns the
+  `PresignGet` capability, a short-lived signed GET URL, when the store has one: the S3 and
+  Azure stores do, and the GCS store when given a service account key. The URL is a bearer
+  credential and comes as a `SecretString`. It cannot be made single-use, so mint one per
+  authorised download and keep its lifetime to minutes.
+- The conformance suite (`tabula_testkit::blobs`) runs on `MemoryBlobStore`, `FsBlobStore` and
+  `ObjectBlobStore` over `object_store`'s in-memory client in `crates/blob/tests/stores.rs`, and
+  on S3 against a RustFS container in `conformance.rs`. GCS and Azure have not been run through
+  it yet. Run a new backend through it.
+
+### Blob stores and placement
+
+A worker and a sweeper take one blob store (any `Arc` of a `BlobStore`) or several as
+`BlobStores`: stores under stable `StoreId`s, and a `Placement` that picks the store for each new
+blob from its `BlobClass` (`Part` for extracted rows, `Deliverable` for volumes) and its job.
+`Single` sends everything to one store, `ByClass` picks a policy per class (tiers: parts on
+local disk, volumes in a bucket), and `Shards` spreads jobs over several stores by weighted
+rendezvous hashing of the job id, so a job's blobs stay together, adding a store moves only new
+jobs to it, and weight 0 drains a store. They compose (`ByClass` over `Shards`); a host can write
+its own, such as residency by a region of its own. The store is recorded with every part and
+artifact (`store` columns, migration 0018) and on the download grant, and every read, sweep and
+purge goes to the recorded store, so changing the policy or adding a store never strands a blob.
+Keep a store configured while it still holds blobs; one that is gone fails those reads with
+`BlobError::UnknownStore`. Stores must not overlap (the same bucket and prefix under two ids):
+each would treat the other's blobs as orphans. Workers of a release before stores were named
+read every part from their one store, so drain them before enabling a policy that places parts
+anywhere but `default`. A job's blob sweeps and the orphan pass visit every store. Rows from
+before stores were named are in the store `default`, which `BlobStores::single` uses.
+
+A `Finisher` gets the `BlobStores`: it reads each part from `blobs.get(&part.record.store)` and
+writes volumes where `blobs.place` puts a `Deliverable`, recording that store on each
+`NewArtifact`; `tabula_archive::assemble` does both. To open a volume, pass
+`blobs.get(&grant.store)` to `open_volume`.
 
 ## Contributing
 

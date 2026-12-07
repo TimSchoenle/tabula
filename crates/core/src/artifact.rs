@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 use crate::blob::{BlobKey, InvalidBlobKey};
 use crate::id::{ArtifactId, JobId, LeaseId};
 use crate::keys::WrappedKey;
+use crate::placement::StoreId;
 use crate::store::StoreError;
 
 /// A volume an assemble task wrote, recorded when the task completes.
@@ -17,6 +18,8 @@ pub struct NewArtifact {
     pub id: ArtifactId,
     /// Position among the job's volumes, from 1.
     pub volume: u32,
+    /// The store the sealed volume was written to.
+    pub store: StoreId,
     /// Where the sealed volume is stored.
     pub blob_key: String,
     /// The key that opens it, wrapped.
@@ -85,6 +88,8 @@ pub struct PurgeClaim {
     pub job: JobId,
     /// Its volume number.
     pub volume: u32,
+    /// The store holding the blob.
+    pub store: StoreId,
     /// The blob to delete.
     pub blob_key: String,
     /// Why it is purged.
@@ -97,13 +102,15 @@ pub struct PurgeClaim {
 /// [`StoreError::Backend`] when the backing store fails.
 #[async_trait]
 pub trait OrphanLock: Send {
-    /// The `keys` nothing refers to: no part, no artifact still holding a blob, and no job under
+    /// The `keys` listed in `store` that nothing refers to there: no part or artifact recorded in
+    /// that store under the key (an artifact only while it still holds its blob), and no job under
     /// `jobs/<id>/` that is still queued or running and may yet record them. An artifact whose
     /// blob deletion was recorded at or after `listed_at` still counts: a purge running beside
     /// the sweep deleted that blob after the listing saw it. Runs on the lock's own connection,
     /// so a pool of one connection is enough.
     async fn unreferenced(
         &mut self,
+        store: &StoreId,
         keys: &[String],
         listed_at: OffsetDateTime,
     ) -> Result<Vec<String>, StoreError>;

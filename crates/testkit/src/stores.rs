@@ -1,10 +1,13 @@
-//! A conformance suite for store backends: the contract the worker relies on from a
-//! [`JobStore`] and a [`RestrictionStore`], checked the same way on every backend.
+//! A conformance suite for store backends, checked the same way on every backend.
+//!
+//! It covers the contract the worker relies on from a [`JobStore`], a [`RestrictionStore`] and,
+//! for the blob store each blob was written to, an [`ArtifactStore`] with its [`TicketStore`].
 //!
 //! Each check takes a fresh, empty store and panics with a message naming the broken rule.
-//! [`job_store_conformance!`](crate::job_store_conformance) and
-//! [`restriction_store_conformance!`](crate::restriction_store_conformance) turn every check
-//! into a `#[tokio::test]`; the calling crate needs `tokio` with the `macros` and `rt` features.
+//! [`job_store_conformance!`](crate::job_store_conformance),
+//! [`restriction_store_conformance!`](crate::restriction_store_conformance) and
+//! [`blob_record_conformance!`](crate::blob_record_conformance) turn every check into a
+//! `#[tokio::test]`; the calling crate needs `tokio` with the `macros` and `rt` features.
 //!
 //! ```ignore
 //! tabula_testkit::job_store_conformance!(tabula_testkit::memory::MemoryStore::default());
@@ -23,10 +26,15 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use tabula_core::{
-    ClaimedTask, Completion, CreateOutcome, ExtendOutcome, ExtensionReason, JobId, JobKind,
-    JobStatus, JobStore, LedgerEntry, Namespace, NewJob, NewRestriction, Purpose, Restriction,
-    RestrictionBasis, RestrictionId, RestrictionStore, Settle, SubjectDigest, SubjectIdentifiers,
-    SubjectRef, TaskClass, TaskPhase, TenantId, WorkerId, WorkerProfile, latest_extension,
+    ArtifactId, ArtifactStore, ClaimedTask, Completion, CreateOutcome, ExtendOutcome,
+    ExtensionReason, JobId, JobKind, JobStatus, JobStore, LedgerEntry, Namespace, NewJob,
+    NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId, RestrictionStore,
+    Settle, SubjectDigest, SubjectIdentifiers, SubjectRef, TaskClass, TaskPhase, TenantId,
+    WorkerId, WorkerProfile, latest_extension,
+};
+use tabula_core::{
+    MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId, TaskId, TicketDigest,
+    TicketStore, WrappedKey,
 };
 use time::OffsetDateTime;
 
@@ -664,6 +672,167 @@ pub async fn restrictions_are_kept_per_tenant<S: RestrictionStore + ?Sized>(stor
     assert_eq!(restricted, vec![in_acme.subject.clone()]);
 }
 
+fn store_id(id: &str) -> StoreId {
+    StoreId::new(id).expect("a valid store id")
+}
+
+/// Runs a new export through one section's plan and extract, recording its single part in
+/// `store`, and returns the claimed assemble task.
+async fn assembling_with_part<S: JobStore + ?Sized>(store: &S, part_store: &str) -> ClaimedTask {
+    store
+        .create_job(new_job(JobKind::Export, "s", None), t0())
+        .await
+        .expect("create");
+    let fan_out = |phase: TaskPhase, partition: Option<Partition>| NewTask {
+        id: TaskId::new(),
+        phase,
+        class: class(),
+        section: Some("notes".to_owned()),
+        partition,
+        seq: 0,
+        level: 0,
+    };
+    let plan = claim(store, t0()).await;
+    assert_eq!(plan.phase, TaskPhase::Plan);
+    let done = Completion {
+        next: vec![fan_out(TaskPhase::SectionPlan, None)],
+        ..Completion::default()
+    };
+    complete(store, &plan, done).await;
+    let section = claim(store, t0()).await;
+    assert_eq!(section.phase, TaskPhase::SectionPlan);
+    let partition = Partition {
+        bounds: serde_json::json!({}),
+        cost: 1,
+    };
+    let done = Completion {
+        next: vec![fan_out(TaskPhase::Extract, Some(partition))],
+        ..Completion::default()
+    };
+    complete(store, &section, done).await;
+    let extract = claim(store, t0()).await;
+    assert_eq!(extract.phase, TaskPhase::Extract);
+    let part = PartRecord {
+        store: store_id(part_store),
+        blob_key: format!("jobs/{}/sections/notes/part-00000.ndjson", extract.job_id),
+        sha256: "0".repeat(64),
+        rows: 1,
+        bytes: 1,
+    };
+    let done = Completion {
+        part: Some(part),
+        ..Completion::default()
+    };
+    complete(store, &extract, done).await;
+    let assemble = claim(store, t0()).await;
+    assert_eq!(assemble.phase, TaskPhase::Assemble);
+    assemble
+}
+
+fn volume(job: JobId, store: &str) -> NewArtifact {
+    NewArtifact {
+        id: ArtifactId::new(),
+        volume: 1,
+        store: store_id(store),
+        blob_key: format!("jobs/{job}/archive/l/volume-001.zip.enc"),
+        wrapped_key: WrappedKey {
+            key_id: "k1".to_owned(),
+            bytes: vec![1; 40],
+        },
+        sha256: "0".repeat(64),
+        bytes: 1,
+        expires_at: t0() + Duration::from_secs(3600),
+        max_downloads: 3,
+    }
+}
+
+/// A part comes back with the blob store it was recorded in.
+pub async fn a_part_keeps_its_store<S: JobStore + ?Sized>(store: &S) {
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let parts = store.parts(assemble.job_id).await.expect("parts");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].record.store, store_id("fast-disk"));
+}
+
+/// An artifact's blob store comes back on its download grant and its purge claim, so the blob
+/// is read and deleted where it was written.
+pub async fn an_artifact_keeps_its_store<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + TicketStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let done = Completion {
+        artifacts: vec![volume(assemble.job_id, "bucket")],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    let digest = TicketDigest::new("1".repeat(64)).expect("a valid digest");
+    let minted = store
+        .mint_ticket(
+            assemble.job_id,
+            1,
+            &subject("s"),
+            &digest,
+            Duration::from_secs(60),
+            t0(),
+        )
+        .await
+        .expect("mint");
+    assert_eq!(minted, MintOutcome::Minted);
+    let grant = store
+        .redeem_ticket(&digest, t0())
+        .await
+        .expect("redeem")
+        .expect("a fresh ticket redeems");
+    assert_eq!(grant.store, store_id("bucket"));
+    let after_expiry = t0() + Duration::from_secs(7200);
+    let claims = store
+        .claim_purges(Duration::ZERO, Duration::from_secs(60), after_expiry, 10)
+        .await
+        .expect("claim purges");
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].store, store_id("bucket"));
+}
+
+/// A blob is an orphan in a store that holds no record of it, even when another store's record
+/// has the same key: placement can write one key to several stores over time.
+pub async fn orphans_are_judged_per_store<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let parts = store.parts(assemble.job_id).await.expect("parts");
+    let artifact = volume(assemble.job_id, "bucket");
+    let artifact_key = artifact.blob_key.clone();
+    let done = Completion {
+        artifacts: vec![artifact],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    let keys = vec![parts[0].record.blob_key.clone(), artifact_key.clone()];
+    let mut lock = store
+        .lock_orphans()
+        .await
+        .expect("lock")
+        .expect("no other sweeper holds the lock");
+    let mut in_disk = lock
+        .unreferenced(&store_id("fast-disk"), &keys, t0())
+        .await
+        .expect("unreferenced");
+    in_disk.sort();
+    assert_eq!(in_disk, vec![artifact_key.clone()]);
+    let in_bucket = lock
+        .unreferenced(&store_id("bucket"), &keys, t0())
+        .await
+        .expect("unreferenced");
+    assert_eq!(in_bucket, vec![parts[0].record.blob_key.clone()]);
+    let elsewhere = lock
+        .unreferenced(&store_id("other"), &keys, t0())
+        .await
+        .expect("unreferenced");
+    assert_eq!(elsewhere.len(), 2, "no record names the third store");
+}
+
 /// Generates a `#[tokio::test]` per [`JobStore`](tabula_core::JobStore) check in
 /// [`stores`](crate::stores). The argument is an expression, evaluated once per test, that
 /// yields a fresh, empty store; it may `.await`.
@@ -708,6 +877,22 @@ macro_rules! restriction_store_conformance {
             an_objection_withdraws_a_scheduled_lift,
             a_lift_and_a_new_restriction_commit_together,
             restrictions_are_kept_per_tenant
+        );
+    };
+}
+
+/// Generates a `#[tokio::test]` per check in [`stores`](crate::stores) on recorded blob stores.
+///
+/// The checks cover the blob store recorded with parts and artifacts. The store must implement
+/// [`JobStore`], [`ArtifactStore`] and [`TicketStore`]. The argument is an expression, evaluated
+/// once per test, that yields a fresh, empty store; it may `.await`.
+#[macro_export]
+macro_rules! blob_record_conformance {
+    ($fresh:expr) => {
+        $crate::job_store_conformance!(@each $fresh;
+            a_part_keeps_its_store,
+            an_artifact_keeps_its_store,
+            orphans_are_judged_per_store
         );
     };
 }

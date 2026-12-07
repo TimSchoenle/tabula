@@ -21,3 +21,9 @@ mod restrictions {
 
     tabula_testkit::restriction_store_conformance!(store().await);
 }
+
+mod blob_records {
+    use super::store;
+
+    tabula_testkit::blob_record_conformance!(store().await);
+}

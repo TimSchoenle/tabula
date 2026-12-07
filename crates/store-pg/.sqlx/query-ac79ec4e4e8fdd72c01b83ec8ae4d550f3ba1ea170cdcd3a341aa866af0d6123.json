@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT k.key AS \"key!\" FROM unnest($1::text[]) AS k (key)\n               WHERE NOT EXISTS (\n                     SELECT 1 FROM tabula.parts p WHERE p.blob_key = k.key AND p.store = $3)\n                 AND NOT EXISTS (\n                     SELECT 1 FROM tabula.artifacts a\n                     WHERE a.blob_key = k.key AND a.store = $3\n                       AND (a.blob_deleted_at IS NULL OR a.blob_deleted_at >= $2))\n                 AND NOT EXISTS (\n                     SELECT 1 FROM tabula.jobs j\n                     WHERE j.id::text = split_part(k.key, '/', 2)\n                       AND j.status IN ('queued', 'running'))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ac79ec4e4e8fdd72c01b83ec8ae4d550f3ba1ea170cdcd3a341aa866af0d6123"
+}

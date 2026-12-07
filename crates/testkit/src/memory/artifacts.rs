@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tabula_core::{
     ArtifactId, ArtifactStore, DownloadGrant, JobId, JobStatus, MintOutcome, NewArtifact,
-    OrphanLock, PurgeClaim, PurgeReason, StoreError, SubjectRef, TaskPhase, TaskStatus, TenantId,
-    TicketDigest, TicketStore, WrappedKey,
+    OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId, SubjectRef, TaskPhase, TaskStatus,
+    TenantId, TicketDigest, TicketStore, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -19,6 +19,7 @@ use super::{MemoryStore, State, corrupt, expires};
 pub(super) struct Artifact {
     job: JobId,
     volume: u32,
+    store: StoreId,
     blob_key: String,
     wrapped_key: Option<WrappedKey>,
     sha256: String,
@@ -79,6 +80,7 @@ impl State {
                 Artifact {
                     job,
                     volume: artifact.volume,
+                    store: artifact.store.clone(),
                     blob_key: artifact.blob_key.clone(),
                     wrapped_key: Some(artifact.wrapped_key.clone()),
                     sha256: artifact.sha256.clone(),
@@ -211,6 +213,7 @@ impl TicketStore for MemoryStore {
             job: artifact.job,
             volume: artifact.volume,
             subject,
+            store: artifact.store.clone(),
             blob_key: artifact.blob_key.clone(),
             wrapped_key,
             sha256: artifact.sha256.clone(),
@@ -288,6 +291,7 @@ impl ArtifactStore for MemoryStore {
                 artifact: id,
                 job: artifact.job,
                 volume: artifact.volume,
+                store: artifact.store.clone(),
                 blob_key: artifact.blob_key.clone(),
                 reason,
             });
@@ -344,6 +348,7 @@ impl Drop for MemoryOrphanLock {
 impl OrphanLock for MemoryOrphanLock {
     async fn unreferenced(
         &mut self,
+        store: &StoreId,
         keys: &[String],
         listed_at: OffsetDateTime,
     ) -> Result<Vec<String>, StoreError> {
@@ -354,9 +359,14 @@ impl OrphanLock for MemoryOrphanLock {
         Ok(keys
             .iter()
             .filter(|key| {
-                let in_part = state.parts.values().any(|p| p.blob_key == **key);
+                let in_part = state
+                    .parts
+                    .values()
+                    .any(|p| p.store == *store && p.blob_key == **key);
                 let in_artifact = state.artifacts.values().any(|a| {
-                    a.blob_key == **key && a.blob_deleted_at.is_none_or(|at| at >= listed_at)
+                    a.store == *store
+                        && a.blob_key == **key
+                        && a.blob_deleted_at.is_none_or(|at| at >= listed_at)
                 });
                 let job_running = key.split('/').nth(1).is_some_and(|id| {
                     state.jobs.iter().any(|(job, j)| {
