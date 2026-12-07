@@ -744,6 +744,7 @@ pub(crate) mod tests {
         name: &'static str,
         pub(crate) purpose: String,
         pub(crate) policy: ExportPolicy,
+        pub(crate) erase: ErasePolicy,
     }
 
     impl TestSection {
@@ -752,6 +753,7 @@ pub(crate) mod tests {
                 name,
                 purpose: "purpose".to_owned(),
                 policy: ExportPolicy::Exported,
+                erase: ErasePolicy::Cascade,
             }
         }
     }
@@ -768,7 +770,7 @@ pub(crate) mod tests {
             self.policy.clone()
         }
         fn erase_policy(&self) -> ErasePolicy {
-            ErasePolicy::Cascade
+            self.erase.clone()
         }
         async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
             Ok(Vec::new())

@@ -58,6 +58,14 @@ pub(crate) fn render(
         ] {
             let _ = writeln!(out, "<dt>{label}</dt><dd>{}</dd>", escape(text));
         }
+        if let Some(processor) = &section.processor {
+            let _ = writeln!(
+                out,
+                "<dt>Processor</dt><dd>Held by {}, a third party that processes it for us. \
+                 Erasure removes it there too.</dd>",
+                escape(processor),
+            );
+        }
         out.push_str("</dl>\n");
     }
     out.push_str("</body>\n</html>\n");
@@ -120,5 +128,24 @@ mod tests {
             "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quotes&quot; &#39;n&#39; more"
         ));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn names_the_processor_holding_a_section() {
+        let mut held = TestSection::new("billing");
+        held.erase = tabula_core::ErasePolicy::Processor {
+            name: "Pay & Co <payments>".to_owned(),
+        };
+        let html = render(
+            JobId::new(),
+            datetime!(2026-12-01 0:00 UTC),
+            &crate::manifest::describe(&registry([held, TestSection::new("own")])),
+            1,
+        );
+        assert_eq!(html.matches("<dt>Processor</dt>").count(), 1, "{html}");
+        assert!(
+            html.contains("Held by Pay &amp; Co &lt;payments&gt;, a third party"),
+            "{html}"
+        );
     }
 }

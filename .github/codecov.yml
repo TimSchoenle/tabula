@@ -65,6 +65,9 @@ component_management:
     - component_id: tabula_store_pg
       name: tabula-store-pg
       paths: ['crates/store-pg/**']
+    - component_id: tabula_http
+      name: tabula-http
+      paths: ['crates/http/**']
     - component_id: tabula_testkit
       name: tabula-testkit
       paths: ['crates/testkit/**']

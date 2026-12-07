@@ -1,7 +1,7 @@
 //! `manifest.json`: what an export holds, and the digests to check it against.
 
 use serde::Serialize;
-use tabula_core::{ExportPolicy, JobId, SectionInfo, SectionRegistry};
+use tabula_core::{ErasePolicy, ExportPolicy, JobId, SectionInfo, SectionRegistry};
 use time::OffsetDateTime;
 
 /// Version of the manifest's shape. Raised on any change a reader could trip over.
@@ -50,6 +50,8 @@ pub(crate) struct Described<'a> {
     pub(crate) name: &'a str,
     pub(crate) info: SectionInfo,
     pub(crate) policy: ExportPolicy,
+    /// The processor holding the data, for `ErasePolicy::Processor`; shown in the README only.
+    pub(crate) processor: Option<String>,
 }
 
 /// Asks every section for its description and policy once. The volume plan reserves room for
@@ -63,6 +65,10 @@ pub(crate) fn describe(registry: &SectionRegistry) -> Vec<Described<'_>> {
             name: section.name(),
             info: section.describe(),
             policy: section.export_policy(),
+            processor: match section.erase_policy() {
+                ErasePolicy::Processor { name } => Some(name),
+                _ => None,
+            },
         })
         .collect()
 }

@@ -328,6 +328,9 @@ jobs:
           - -p tabula-archive
           - -p tabula-archive --features describe
           - -p tabula-testkit
+          - -p tabula-http
+          - -p tabula-http --features describe
+          - -p tabula-http --features testing
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -486,10 +489,10 @@ jobs:
           # Outside this checkout, so it would build on the runner's default toolchain.
           cp rust-toolchain.toml "${RUNNER_TEMP}/consumer/"
           cd "${RUNNER_TEMP}/consumer"
-          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive tabula-testkit; do
+          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive tabula-testkit tabula-http; do
             cargo add "$crate" --git "file://${GITHUB_WORKSPACE}"
           done
-          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\n\nfn main() {}\n' > src/main.rs
+          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\nuse tabula_http as _;\n\nfn main() {}\n' > src/main.rs
           cargo build
 
   # The settings types behind the `serde` and `describe` features, and `examples/terrace/`, a
@@ -524,6 +527,7 @@ jobs:
           cargo test --locked -p tabula-store-pg --features describe --test config
           cargo test --locked -p tabula-blob --features describe,s3,gcs,azure --test settings
           cargo test --locked -p tabula-archive --features describe --test settings
+          cargo test --locked -p tabula-http --features describe --test settings
       - name: Test the example
         working-directory: examples/terrace
         run: cargo test --locked
