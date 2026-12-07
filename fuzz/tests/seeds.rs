@@ -67,7 +67,16 @@ macro_rules! seeds {
     };
 }
 
-seeds!(identifiers, sealed_part, slice_stream, ticket, volume);
+seeds!(
+    identifiers,
+    link_header,
+    retry_after,
+    sealed_part,
+    slice_stream,
+    ticket,
+    time_windows,
+    volume,
+);
 
 /// A deterministic input generator standing in for a mutation engine. It has no coverage
 /// feedback, so it explores by combination rather than discovery; what it is good at is hitting
@@ -279,6 +288,163 @@ mod generated {
                 rng.pick(&[0, 1, 65_536, 65_537, 131_072, 200_000, 400_000])
             ),
         })
+    }
+
+    fn retry_after(rng: &mut Rng) -> String {
+        lines(rng, 4, |rng| match rng.below(4) {
+            0 => format!(
+                "n:={}",
+                rng.pick(&["0", "1000000000", "253402300799", "99999999999999"])
+            ),
+            1 => format!(
+                "d:={}",
+                rng.pick(&["0", "999999999", "1000000000", "1000086400", "1000086401"])
+            ),
+            _ => format!(
+                "h:={}",
+                rng.pick(&[
+                    "0",
+                    "86400",
+                    "86401",
+                    "18446744073709551615",
+                    "18446744073709551616",
+                    " 7 ",
+                    "\\t7",
+                    "",
+                    "-1",
+                    "1e3",
+                    "Sun, 06 Nov 1994 08:49:37 GMT",
+                    "Sat, 08 Sep 2001 01:46:40 GMT",
+                    "Sunday, 06-Nov-94 08:49:37 GMT",
+                    "Sun Nov  6 08:49:37 1994",
+                    "Sun, 31 Feb 2001 00:00:00 GMT",
+                    "\\xc3\\xa9",
+                    "\\x01",
+                ])
+            ),
+        })
+    }
+
+    const LINK_TARGETS: &[&str] = &[
+        "?page=2",
+        "/v1/items?page=3",
+        "https://api.example/v1/items?page=4",
+        "//evil.example/x",
+        "a,b",
+        "a;b",
+        "a\\\"b",
+        "",
+        " spaced ",
+        "http://[::1",
+    ];
+
+    const LINK_VALUES: &[&str] = &[
+        "next",
+        "NEXT",
+        "prev",
+        "next last",
+        "prev next",
+        "nextx",
+        "",
+        "a;b",
+        "a, b",
+        "q\\\"uote",
+        "back\\\\slash",
+        "/v1/other",
+    ];
+
+    fn link_header(rng: &mut Rng) -> String {
+        lines(rng, 8, |rng| match rng.below(9) {
+            0 | 1 => format!("l:={}", rng.pick(LINK_TARGETS)),
+            2 | 3 => format!(
+                "p:{}={}",
+                rng.pick(&["rel", "REL", "anchor", "title", "type", "", "re l"]),
+                rng.pick(LINK_VALUES)
+            ),
+            4 | 5 => format!(
+                "q:{}={}",
+                rng.pick(&["rel", "Rel", "anchor", "title"]),
+                rng.pick(LINK_VALUES)
+            ),
+            6 => "h:".to_owned(),
+            7 => format!(
+                "r:={}",
+                rng.pick(&[
+                    "<?p=2>; rel=next",
+                    "<?p=2>; rel=\\\"next",
+                    "<?p=2; rel=next",
+                    "?p=2; rel=next",
+                    "<?p=2>; title=\\\"a, b\\\"; rel=next",
+                    "<?p=2>; anchor=x; rel=next",
+                ])
+            ),
+            _ => format!(
+                "b:={}",
+                rng.pick(&[
+                    "https://api.example/v1/",
+                    "https://api.example",
+                    "not a url"
+                ])
+            ),
+        })
+    }
+
+    const INSTANTS: &[&str] = &[
+        "0",
+        "1",
+        "3600",
+        "86400",
+        "-1",
+        "-62135596800",
+        "253402300799",
+        "6000000",
+        "6000001",
+    ];
+
+    fn time_windows(rng: &mut Rng) -> String {
+        lines(rng, 8, |rng| match rng.below(6) {
+            0 => format!("f:={}", rng.pick(INSTANTS)),
+            1 => format!("a:={}", rng.pick(INSTANTS)),
+            2 => format!(
+                "s:={}",
+                rng.pick(&[
+                    "0",
+                    "1",
+                    "599",
+                    "600",
+                    "601",
+                    "86400",
+                    "9223372036854775807",
+                    "9223372036854775808",
+                ])
+            ),
+            3 => format!("n:={}", rng.pick(&["0", "1", "999999999", "500000000"])),
+            4 => format!(
+                "o:={}",
+                rng.pick(&["0", "60", "-60", "1439", "-1439", "5000"])
+            ),
+            _ => "w:".to_owned(),
+        })
+    }
+
+    #[test]
+    fn retry_after_sweep() {
+        sweep(0x7e7, oracle::retry_after::check, retry_after, iterations());
+    }
+
+    #[test]
+    fn link_header_sweep() {
+        sweep(0x11c, oracle::link_header::check, link_header, iterations());
+    }
+
+    #[test]
+    fn time_windows_sweep() {
+        sweep(
+            0x71e,
+            oracle::time_windows::check,
+            time_windows,
+            iterations(),
+        );
     }
 
     #[test]

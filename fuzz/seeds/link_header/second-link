@@ -1,0 +1,4 @@
+l:=?page=1
+q:rel=prev
+l:=/v1/items?page=3
+q:rel=next last

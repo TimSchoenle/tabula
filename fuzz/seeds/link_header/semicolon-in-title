@@ -1,0 +1,3 @@
+l:=/v1/items?page=2
+q:title=page; rel=prev
+q:rel=next

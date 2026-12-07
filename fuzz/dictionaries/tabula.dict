@@ -23,6 +23,13 @@
 "\x0ae:"
 "\x0au:"
 "\x0av:"
+"\x0ah:="
+"\x0al:="
+"\x0aq:rel="
+"\x0ap:rel="
+"\x0ap:anchor="
+"\x0aw:"
+"\x0af:="
 
 # Name edges
 "default"
@@ -50,3 +57,13 @@
 "{\"tenant\":"
 "\"id\":"
 "null"
+
+# HTTP edges
+"next"
+"rel"
+"anchor"
+"GMT"
+"Sun, 06 Nov 1994 08:49:37 GMT"
+"86400"
+"18446744073709551616"
+"9223372036854775808"

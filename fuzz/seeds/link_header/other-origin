@@ -1,0 +1,3 @@
+b:=https://api.example/v1/
+l:=//evil.example/x
+p:rel=next

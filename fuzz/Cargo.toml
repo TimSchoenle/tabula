@@ -31,6 +31,7 @@ libfuzzer-sys = "0.4"
 [dependencies]
 tabula-archive = { path = "../crates/archive", features = ["testing"] }
 tabula-core = { path = "../crates/core" }
+tabula-http = { path = "../crates/http" }
 
 # Versions restated rather than inherited: this is a workspace of its own, so `workspace = true`
 # has nothing to resolve against. They must not drift below the root manifest's.
@@ -38,6 +39,8 @@ async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
 futures = "0.3"
+http = "1"
+httpdate = "1"
 secrecy = "0.10"
 serde = "1"
 serde_json = "1"
@@ -107,6 +110,27 @@ bench = false
 [[bin]]
 name = "volume"
 path = "fuzz_targets/volume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "retry_after"
+path = "fuzz_targets/retry_after.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_header"
+path = "fuzz_targets/link_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "time_windows"
+path = "fuzz_targets/time_windows.rs"
 test = false
 doc = false
 bench = false

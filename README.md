@@ -251,7 +251,8 @@ writes volumes where `blobs.place` puts a `Deliverable`, recording that store on
 ### Processor APIs
 
 Data a third-party processor holds (payment, email, CRM, support desk) is exported and erased
-through its API with `tabula-http`. The host wraps its own HTTP client as a `Transport`, builds an
+through its API with `tabula-http`. The host wraps its own HTTP client as a `Transport` (feature
+`reqwest` adds `ReqwestTransport` for a `reqwest::Client` with redirects off), builds an
 `ApiClient` per processor from `ApiSettings` (base URL, timeout, body limit, rate, retries), and
 calls `Paginator::run` inside `Section::extract`. Every URL the API returns is pinned to the base
 URL's origin, and errors name the method and path template only. A section whose processor

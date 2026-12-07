@@ -17,6 +17,9 @@ serde = ["dep:serde", "dep:terrace-scalars"]
 describe = ["serde", "dep:terrace-describe"]
 # `tabula_http::mock`: a scripted in-process `Transport` for testing sections without a network.
 testing = []
+# `ReqwestTransport`, a `Transport` over a `reqwest::Client`. No TLS backend is chosen here: the
+# host enables one on its own `reqwest` dependency (`rustls`, `native-tls`), and Cargo unifies it.
+reqwest = ["dep:reqwest"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -35,13 +38,14 @@ time = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 url = "2.5"
+reqwest = { version = "0.13", default-features = false, features = ["stream"], optional = true }
 serde = { workspace = true, optional = true }
 terrace-describe = { workspace = true, optional = true }
 terrace-scalars = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
 
@@ -50,4 +54,12 @@ workspace = true
 
 [[test]]
 name = "api"
+required-features = ["testing"]
+
+[[test]]
+name = "reqwest"
+required-features = ["reqwest"]
+
+[[example]]
+name = "paginate"
 required-features = ["testing"]
