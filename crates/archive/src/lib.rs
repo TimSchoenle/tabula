@@ -25,8 +25,8 @@ mod zip;
 
 pub use aes_zip::{PasswordError, zip_password};
 pub use assemble::{
-    ArchiveConfig, ArchiveError, ArchiveJob, InvalidArchiveConfig, InvalidTerms, MAX_TTL, Terms,
-    assemble, volume_file_name,
+    ArchiveConfig, ArchiveError, ArchiveJob, DEFAULT_COMPRESSION_MEMORY, InvalidArchiveConfig,
+    InvalidTerms, MAX_PARALLEL_ENTRIES, MAX_TTL, Terms, assemble, volume_file_name,
 };
 pub use deliver::{
     DEFAULT_REDIRECT_TTL, Delivery, DeliveryChannel, Download, InvalidDelivery, MAX_REDIRECT_TTL,

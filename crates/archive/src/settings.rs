@@ -7,7 +7,7 @@ use std::time::Duration;
 use secrecy::SecretString;
 use tabula_core::DeliveryFormat;
 
-use crate::assemble::{ArchiveConfig, InvalidArchiveConfig};
+use crate::assemble::{ArchiveConfig, DEFAULT_COMPRESSION_MEMORY, InvalidArchiveConfig};
 use crate::deliver::{DEFAULT_REDIRECT_TTL, DeliveryChannel};
 use crate::key_dir::{KeyRingDir, LoadKeyRingError};
 use crate::keys::{AesKeyRing, InvalidKeyRing};
@@ -35,27 +35,45 @@ pub struct ArchiveSettings {
     #[serde(default)]
     #[cfg_attr(feature = "describe", config(values))]
     pub format: DeliveryFormat,
+    /// Parts of a volume compressed at once, each on its own blocking thread.
+    #[serde(default = "default_parallel_entries")]
+    #[cfg_attr(feature = "describe", config(range(min = 1, max = 64)))]
+    pub parallel_entries: u32,
+    /// About how many bytes compression may hold: 3 MiB per parallel entry at least.
+    #[serde(default = "default_compression_memory")]
+    #[cfg_attr(feature = "describe", config(range(min = 3_145_728)))]
+    pub compression_memory: u64,
 }
 
 const fn default_level() -> u32 {
     DEFAULT_LEVEL
 }
 
+const fn default_parallel_entries() -> u32 {
+    ArchiveSettings::DEFAULT_PARALLEL_ENTRIES
+}
+
+const fn default_compression_memory() -> u64 {
+    DEFAULT_COMPRESSION_MEMORY
+}
+
 impl ArchiveSettings {
     /// The level `compression_level` defaults to.
     pub const DEFAULT_COMPRESSION_LEVEL: u32 = DEFAULT_LEVEL;
+    /// The number `parallel_entries` defaults to: one part after the other.
+    pub const DEFAULT_PARALLEL_ENTRIES: u32 = 1;
 
     /// The archive configuration, for parts of at most `part_max_bytes`.
     ///
     /// # Errors
-    /// [`InvalidArchiveConfig`] for a malformed prefix, a cap below four parts, or a level above
-    /// 9.
+    /// [`InvalidArchiveConfig`] for a malformed prefix, a cap below four parts, a level above
+    /// 9, or parallel compression settings
+    /// [`with_parallel_compression`](ArchiveConfig::with_parallel_compression) refuses.
     pub fn into_config(self, part_max_bytes: u64) -> Result<ArchiveConfig, InvalidArchiveConfig> {
-        Ok(
-            ArchiveConfig::new(&self.prefix, self.volume_max_bytes, part_max_bytes)?
-                .with_compression_level(self.compression_level)?
-                .with_format(self.format),
-        )
+        ArchiveConfig::new(&self.prefix, self.volume_max_bytes, part_max_bytes)?
+            .with_compression_level(self.compression_level)?
+            .with_format(self.format)
+            .with_parallel_compression(self.parallel_entries, self.compression_memory)
     }
 }
 

@@ -4,6 +4,7 @@
 //! Only the framing is written here; compression and CRC-32 come from `flate2`.
 
 use std::io::{self, Write as _};
+use std::sync::Arc;
 
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
@@ -79,10 +80,46 @@ struct Entry {
     zip64: bool,
 }
 
+/// An entry whose header is written and whose data is being appended.
 struct Open {
     name: String,
     offset: u64,
     zip64: bool,
+    /// Data bytes appended so far.
+    appended: u64,
+}
+
+/// How a volume's entries are compressed and encrypted, shared by every [`EntryEncoder`], which
+/// may run on other threads while the [`ZipWriter`] appends finished data.
+#[derive(Clone)]
+pub(crate) struct Encoding {
+    level: u32,
+    /// The AE-2 password every entry is encrypted with, as the bytes of its text.
+    password: Option<Arc<SecretSlice<u8>>>,
+}
+
+impl Encoding {
+    /// Starts one entry's data, writing the AE-2 salt and password verifier to `out` first when
+    /// entries are encrypted.
+    pub(crate) fn encoder(&self, out: &mut Vec<u8>) -> EntryEncoder {
+        let before = out.len();
+        let cipher = self
+            .password
+            .as_ref()
+            .map(|password| EntryCipher::begin(password.expose_secret(), out));
+        EntryEncoder {
+            size: 0,
+            compressed: appended(out, before),
+            crc: Crc::new(),
+            deflate: DeflateEncoder::new(Vec::new(), Compression::new(self.level)),
+            cipher,
+        }
+    }
+}
+
+/// Compresses (and encrypts) one entry's data. Independent of the [`ZipWriter`], so several
+/// entries can be compressed at once and appended in order.
+pub(crate) struct EntryEncoder {
     size: u64,
     compressed: u64,
     crc: Crc,
@@ -90,7 +127,54 @@ struct Open {
     cipher: Option<EntryCipher>,
 }
 
+/// What a finished [`EntryEncoder`] reports for the entry's descriptor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EncodedEntry {
+    crc: u32,
+    size: u64,
+    compressed: u64,
+    encrypted: bool,
+}
+
+impl EntryEncoder {
+    /// Compresses `data`, appending what DEFLATE has produced so far to `out`.
+    pub(crate) fn write(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        self.crc.update(data);
+        self.size += u64::try_from(data.len()).unwrap_or(u64::MAX);
+        self.deflate.write_all(data)?;
+        let produced = self.deflate.get_mut();
+        if let Some(cipher) = &mut self.cipher {
+            cipher.apply(produced);
+        }
+        self.compressed += u64::try_from(produced.len()).unwrap_or(u64::MAX);
+        out.append(produced);
+        Ok(())
+    }
+
+    /// Flushes DEFLATE (and appends the AE-2 MAC) to `out`.
+    pub(crate) fn finish(self, out: &mut Vec<u8>) -> io::Result<EncodedEntry> {
+        let before = out.len();
+        let mut tail = self.deflate.finish()?;
+        let encrypted = self.cipher.is_some();
+        if let Some(mut cipher) = self.cipher {
+            cipher.apply(&mut tail);
+            cipher.finish(&mut tail);
+        }
+        out.extend_from_slice(&tail);
+        Ok(EncodedEntry {
+            // AE-2 records no CRC: the MAC authenticates the data instead.
+            crc: if encrypted { 0 } else { self.crc.sum() },
+            size: self.size,
+            compressed: self.compressed + appended(out, before),
+            encrypted,
+        })
+    }
+}
+
 /// Writes one archive, appending each call's bytes to the caller's buffer.
+///
+/// An entry is [`begin`](Self::begin), then its data from an [`EntryEncoder`] in any number of
+/// [`data`](Self::data) calls, then [`end`](Self::end) with what the encoder reported.
 pub(crate) struct ZipWriter {
     options: ZipOptions,
     dos_time: u16,
@@ -98,8 +182,7 @@ pub(crate) struct ZipWriter {
     offset: u64,
     entries: Vec<Entry>,
     open: Option<Open>,
-    /// The AE-2 password every entry is encrypted with, as the bytes of its text.
-    password: Option<SecretSlice<u8>>,
+    encoding: Encoding,
 }
 
 impl ZipWriter {
@@ -113,26 +196,34 @@ impl ZipWriter {
             offset: 0,
             entries: Vec::new(),
             open: None,
-            password: None,
+            encoding: Encoding {
+                level: options.level,
+                password: None,
+            },
         }
     }
 
     /// Encrypts every entry with AE-2 under `password`.
     pub(crate) fn with_password(mut self, password: &SecretString) -> Self {
-        self.password = Some(SecretSlice::from(
+        self.encoding.password = Some(Arc::new(SecretSlice::from(
             password.expose_secret().as_bytes().to_vec(),
-        ));
+        )));
         self
     }
 
-    /// Starts an entry of `size` uncompressed bytes.
+    /// How this archive's entries are encoded.
+    pub(crate) fn encoding(&self) -> &Encoding {
+        &self.encoding
+    }
+
+    /// Writes the header of an entry of `size` uncompressed bytes.
     pub(crate) fn begin(&mut self, name: &str, size: u64, out: &mut Vec<u8>) -> io::Result<()> {
         if self.open.is_some() {
             return Err(io::Error::other("the previous zip entry is still open"));
         }
         let name_len = u16::try_from(name.len())
             .map_err(|_| io::Error::other("the zip entry name is too long"))?;
-        let encrypted = self.password.is_some();
+        let encrypted = self.encoding.password.is_some();
         let stored = deflate_bound(size).saturating_add(aes_zip::DATA_OVERHEAD);
         let zip64 = self.options.force_zip64 || stored >= U32_MAX;
         let before = out.len();
@@ -161,62 +252,46 @@ impl ZipWriter {
         if encrypted {
             aes_zip::put_extra(out, METHOD_DEFLATE);
         }
-        // The salt and password verifier open the entry's data.
-        let data_start = out.len();
-        let cipher = self
-            .password
-            .as_ref()
-            .map(|password| EntryCipher::begin(password.expose_secret(), out));
         self.open = Some(Open {
             name: name.to_owned(),
             offset: self.offset,
             zip64,
-            size: 0,
-            compressed: appended(out, data_start),
-            crc: Crc::new(),
-            deflate: DeflateEncoder::new(Vec::new(), Compression::new(self.options.level)),
-            cipher,
+            appended: 0,
         });
         self.offset += appended(out, before);
         Ok(())
     }
 
-    /// Adds data to the open entry.
-    pub(crate) fn write(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    /// Appends encoded data of the open entry, as an [`EntryEncoder`] produced it.
+    pub(crate) fn data(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let open = self.open.as_mut().ok_or_else(no_entry)?;
-        open.crc.update(data);
-        open.size += u64::try_from(data.len()).unwrap_or(u64::MAX);
-        open.deflate.write_all(data)?;
-        let produced = open.deflate.get_mut();
-        if let Some(cipher) = &mut open.cipher {
-            cipher.apply(produced);
-        }
-        let len = u64::try_from(produced.len()).unwrap_or(u64::MAX);
-        out.append(produced);
-        open.compressed += len;
+        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        open.appended += len;
+        out.extend_from_slice(data);
         self.offset += len;
         Ok(())
     }
 
     /// Ends the open entry with its descriptor.
-    pub(crate) fn end(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+    ///
+    /// # Errors
+    /// When `encoded` does not describe the data appended since [`begin`](Self::begin), or the
+    /// entry outgrew the size it was begun with.
+    pub(crate) fn end(&mut self, encoded: EncodedEntry, out: &mut Vec<u8>) -> io::Result<()> {
         let open = self.open.take().ok_or_else(no_entry)?;
-        let before = out.len();
-        let mut tail = open.deflate.finish()?;
-        let encrypted = open.cipher.is_some();
-        if let Some(mut cipher) = open.cipher {
-            cipher.apply(&mut tail);
-            cipher.finish(&mut tail);
+        if open.appended != encoded.compressed
+            || encoded.encrypted != self.encoding.password.is_some()
+        {
+            return Err(io::Error::other(
+                "the zip entry's data does not match its encoder",
+            ));
         }
-        let compressed = open.compressed + u64::try_from(tail.len()).unwrap_or(u64::MAX);
-        out.extend_from_slice(&tail);
-        // AE-2 records no CRC: the MAC authenticates the data instead.
-        let crc = if encrypted { 0 } else { open.crc.sum() };
+        let before = out.len();
         put32(out, 0x0807_4b50);
-        put32(out, crc);
+        put32(out, encoded.crc);
         if open.zip64 {
-            put64(out, compressed);
-            put64(out, open.size);
+            put64(out, encoded.compressed);
+            put64(out, encoded.size);
         } else {
             let narrow = |value: u64| {
                 u32::try_from(value)
@@ -224,17 +299,17 @@ impl ZipWriter {
                     .filter(|v| *v != u32::MAX)
                     .ok_or_else(|| io::Error::other("the zip entry outgrew its declared size"))
             };
-            put32(out, narrow(compressed)?);
-            put32(out, narrow(open.size)?);
+            put32(out, narrow(encoded.compressed)?);
+            put32(out, narrow(encoded.size)?);
         }
         self.offset += appended(out, before);
         self.entries.push(Entry {
             name: open.name,
-            encrypted,
+            encrypted: encoded.encrypted,
             offset: open.offset,
-            crc,
-            compressed,
-            size: open.size,
+            crc: encoded.crc,
+            compressed: encoded.compressed,
+            size: encoded.size,
             zip64: open.zip64,
         });
         Ok(())
@@ -410,19 +485,42 @@ mod tests {
 
     const AT: OffsetDateTime = datetime!(2026-12-01 10:20:30 UTC);
 
+    /// Adds one entry, bytes in 1000-byte writes as assembly would feed it.
+    fn add(zip: &mut ZipWriter, name: &str, data: &[u8], out: &mut Vec<u8>) {
+        let size = u64::try_from(data.len()).expect("size");
+        zip.begin(name, size, out).expect("begin");
+        let mut bytes = Vec::new();
+        let mut encoder = zip.encoding().encoder(&mut bytes);
+        for chunk in data.chunks(1000) {
+            encoder.write(chunk, &mut bytes).expect("write");
+        }
+        let entry = encoder.finish(&mut bytes).expect("finish entry");
+        zip.data(&bytes, out).expect("data");
+        zip.end(entry, out).expect("end");
+    }
+
     fn build(options: ZipOptions, entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         let mut zip = ZipWriter::new(AT, options);
         let mut out = Vec::new();
         for (name, data) in entries {
-            let size = u64::try_from(data.len()).expect("size");
-            zip.begin(name, size, &mut out).expect("begin");
-            for chunk in data.chunks(1000) {
-                zip.write(chunk, &mut out).expect("write");
-            }
-            zip.end(&mut out).expect("end");
+            add(&mut zip, name, data, &mut out);
         }
         zip.finish(&mut out).expect("finish");
         out
+    }
+
+    /// The writer refuses an end that does not describe the data appended.
+    #[test]
+    fn an_end_must_match_the_appended_data() {
+        let mut zip = ZipWriter::new(AT, ZipOptions::default());
+        let mut out = Vec::new();
+        zip.begin("a", 3, &mut out).expect("begin");
+        let mut bytes = Vec::new();
+        let mut encoder = zip.encoding().encoder(&mut bytes);
+        encoder.write(b"abc", &mut bytes).expect("write");
+        let entry = encoder.finish(&mut bytes).expect("finish");
+        zip.data(&bytes[1..], &mut out).expect("data");
+        assert!(zip.end(entry, &mut out).is_err());
     }
 
     fn noise(len: usize) -> Vec<u8> {
@@ -541,12 +639,7 @@ mod tests {
             let mut zip = ZipWriter::new(AT, options).with_password(&password);
             let mut out = Vec::new();
             for (name, data) in &entries {
-                zip.begin(name, u64::try_from(data.len()).expect("size"), &mut out)
-                    .expect("begin");
-                for chunk in data.chunks(1000) {
-                    zip.write(chunk, &mut out).expect("write");
-                }
-                zip.end(&mut out).expect("end");
+                add(&mut zip, name, data, &mut out);
             }
             zip.finish(&mut out).expect("finish");
             let bound: u64 = entries
