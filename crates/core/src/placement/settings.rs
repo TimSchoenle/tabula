@@ -15,7 +15,7 @@ use super::{
 /// above 0 takes everything; several are sharded by job ([`Shards`]), and weight 0 drains one.
 /// The top level places jobs without a region. Each entry of `regions` is a level of its own for
 /// jobs tagged with that [`Region`] ([`Residency`]): a job of a region not listed is refused,
-/// never placed by the top level.
+/// never placed by the top level, and that holds when no region is listed at all.
 ///
 /// ```toml
 /// stores = { default = 1 }
@@ -187,9 +187,11 @@ impl PlacementSettings {
             self.part.as_ref(),
             self.deliverable.as_ref(),
         )?;
-        if self.regions.is_empty() {
-            return top.ok_or(InvalidPlacement::Empty);
+        if self.regions.is_empty() && top.is_none() {
+            return Err(InvalidPlacement::Empty);
         }
+        // Always behind `Residency`, even without regions: a job tagged with a region these
+        // settings do not list is refused, never placed in the top-level stores.
         let mut residency = Residency::new();
         for (region, settings) in &self.regions {
             let policy = build_level(
@@ -331,6 +333,24 @@ mod tests {
         assert_eq!(
             settings.validate(&all[1..]),
             Err(InvalidPlacement::UnknownStore(id("default")))
+        );
+    }
+
+    /// Pins residency without regions: settings that list none still refuse a tagged job
+    /// instead of placing it in the top-level stores.
+    #[test]
+    fn a_tagged_job_is_refused_when_no_region_is_listed() {
+        let policy = PlacementSettings::single(id("default"))
+            .build()
+            .expect("policy");
+        let eu = Region::new("eu").expect("region");
+        assert_eq!(
+            place(policy.as_ref(), BlobClass::Part, Some(&eu)),
+            Err(Unplaceable::UnknownRegion(eu))
+        );
+        assert_eq!(
+            place(policy.as_ref(), BlobClass::Part, None),
+            Ok(id("default"))
         );
     }
 
