@@ -68,6 +68,9 @@ component_management:
     - component_id: tabula_http
       name: tabula-http
       paths: ['crates/http/**']
+    - component_id: tabula_axum
+      name: tabula-axum
+      paths: ['crates/axum/**']
     - component_id: tabula_testkit
       name: tabula-testkit
       paths: ['crates/testkit/**']

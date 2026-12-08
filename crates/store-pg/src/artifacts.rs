@@ -596,6 +596,43 @@ impl TicketStore for PgJobStore {
         .transpose()
     }
 
+    async fn deliverables(
+        &self,
+        job: JobId,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Deliverable>, StoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT a.id, a.volume, a.format, a.wrapped_key AS "wrapped_key!", a.key_id
+               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
+               WHERE a.job_id = $1 AND j.tenant_id = $2 AND j.subject_ref = $3
+                 AND a.purged_at IS NULL AND a.expires_at > $4
+                 AND a.downloads < a.max_downloads
+               ORDER BY a.volume"#,
+            job.as_uuid(),
+            subject.tenant().as_str(),
+            subject.id(),
+            now,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Deliverable {
+                    artifact: ArtifactId::from_uuid(row.id),
+                    volume: u32::try_from(row.volume).map_err(corrupt)?,
+                    format: DeliveryFormat::parse(&row.format)
+                        .ok_or_else(|| corrupt(&row.format))?,
+                    wrapped_key: WrappedKey {
+                        key_id: row.key_id,
+                        bytes: row.wrapped_key,
+                    },
+                })
+            })
+            .collect()
+    }
+
     async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError> {
         Self::void_tickets_in(&self.pool, subject)
             .await

@@ -246,6 +246,8 @@ pub struct JobRecord {
     pub id: JobId,
     /// Export or erasure.
     pub kind: JobKind,
+    /// The subject the job is for; `None` for a job without one, or once an erasure forgot it.
+    pub subject: Option<SubjectRef>,
     /// Current status.
     pub status: JobStatus,
     /// The error that failed the job, if it failed.

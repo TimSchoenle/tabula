@@ -41,6 +41,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
 | `tabula-testkit` | test helpers for hosts: in-memory stores and the section conformance kit | memory |
 | `tabula-http` | helpers for sections backed by processor APIs: status mapping, pagination, rate limits, erasure | via the host's client |
+| `tabula-axum` | an axum router for a subject's requests (export, status, cancel, tickets, download) with its OpenAPI 3.1 document | HTTP |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -371,6 +372,22 @@ erases the data declares `ErasePolicy::Processor { name }`, registers an `ApiEra
 synchronous delete, a delete by query, or an asynchronous erasure job whose erase task is
 deferred until the processor reports it done), and the export README names the processor. See
 [crates/http/README.md](crates/http/README.md).
+
+### Request API
+
+`tabula-axum` is an axum router for the subject's side of an export, for a host that does not
+want to write those handlers itself: `POST /exports` requests one (or returns the export in
+progress), `GET /requests/{job}` follows any of the caller's requests with the volumes still
+downloadable, `DELETE /requests/{job}` cancels an export, `POST
+/requests/{job}/volumes/{volume}/tickets` mints a ticket, and `GET /downloads/{ticket}` redeems
+it through `Delivery`, streaming the volume or redirecting to a presigned URL. The host nests the
+router under its own prefix, runs the server, and authenticates callers with its own
+`Authenticate`, which maps a request's head to the subject (and region) it acts for; the router
+checks every job against that subject and answers another subject's job as not found. Errors
+are RFC 9457 problem details that name no subject. `GET /openapi.json` (or
+`RequestApi::openapi()`) is the OpenAPI 3.1 description, derived from the handlers. Erasures are
+not requested here: they are created in the host's own transaction that freezes the subject. See
+[crates/axum/README.md](crates/axum/README.md).
 
 ### Configuration
 

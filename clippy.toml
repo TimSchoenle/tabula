@@ -10,3 +10,6 @@ disallowed-macros = [
 disallowed-methods = [
     { path = "std::thread::sleep", reason = "blocks a tokio worker thread. Use `tokio::time::sleep`" },
 ]
+
+# Product names written as such in docs; `..` keeps clippy's defaults.
+doc-valid-idents = ["OpenAPI", ".."]

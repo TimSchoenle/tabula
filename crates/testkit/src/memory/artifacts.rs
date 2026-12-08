@@ -251,6 +251,36 @@ impl TicketStore for MemoryStore {
         }))
     }
 
+    async fn deliverables(
+        &self,
+        job: JobId,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Deliverable>, StoreError> {
+        let state = self.lock()?;
+        if !state.jobs.get(&job).is_some_and(|j| j.is(subject)) {
+            return Ok(Vec::new());
+        }
+        let mut volumes = state
+            .artifacts
+            .iter()
+            .filter(|(_, a)| a.job == job && a.available(now))
+            .map(|(id, a)| {
+                Ok(Deliverable {
+                    artifact: *id,
+                    volume: a.volume,
+                    format: a.format,
+                    wrapped_key: a
+                        .wrapped_key
+                        .clone()
+                        .ok_or_else(|| corrupt("an available artifact has no key"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        volumes.sort_by_key(|d| d.volume);
+        Ok(volumes)
+    }
+
     async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError> {
         self.lock()?.tickets.retain(|_, t| !t.is(subject));
         Ok(())

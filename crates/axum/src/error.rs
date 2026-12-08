@@ -1,0 +1,94 @@
+//! Errors as RFC 9457 problem details.
+
+use axum::Json;
+use axum::response::{IntoResponse, Response};
+use http::{HeaderValue, StatusCode, header};
+use serde::Serialize;
+use tabula_core::StoreError;
+use utoipa::ToSchema;
+
+/// An error response (`application/problem+json`, RFC 9457). It names no subject, job of
+/// another subject or store detail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Problem {
+    /// A stable URI naming the kind of problem, such as `urn:tabula:problem:not-found`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// A short summary of the kind.
+    pub title: String,
+    /// The HTTP status.
+    pub status: u16,
+    /// What went wrong with this request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The router's errors, each one status and problem kind.
+#[derive(Debug)]
+pub(crate) enum ApiError {
+    Unauthenticated,
+    NotFound,
+    /// A volume that existed but can no longer be downloaded.
+    Gone,
+    NotCancellable,
+    /// The store failed; logged where it happened.
+    Unavailable,
+}
+
+impl ApiError {
+    /// Logs a store failure and turns it into a response that reveals nothing of it.
+    pub(crate) fn store(err: &StoreError) -> Self {
+        tracing::error!(error = %err, "a store call failed while serving a request");
+        Self::Unavailable
+    }
+
+    const fn parts(&self) -> (StatusCode, &'static str, &'static str, Option<&'static str>) {
+        match self {
+            Self::Unauthenticated => (
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Not authenticated",
+                None,
+            ),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not-found", "Not found", None),
+            Self::Gone => (
+                StatusCode::GONE,
+                "gone",
+                "No longer available",
+                Some("the volume expired, was purged or has no downloads left"),
+            ),
+            Self::NotCancellable => (
+                StatusCode::CONFLICT,
+                "not-cancellable",
+                "Not cancellable",
+                Some("an erasure cannot be cancelled"),
+            ),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "Temporarily unavailable",
+                Some("try again later"),
+            ),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, kind, title, detail) = self.parts();
+        let problem = Problem {
+            kind: format!("urn:tabula:problem:{kind}"),
+            title: title.to_owned(),
+            status: status.as_u16(),
+            detail: detail.map(str::to_owned),
+        };
+        let mut response = (status, Json(problem)).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
+}

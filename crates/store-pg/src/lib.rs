@@ -1228,7 +1228,10 @@ struct SummaryRow {
 }
 
 /// The subject a row names, from its `tenant_id` and `subject_ref` columns.
-fn subject_of(tenant: String, subject: Option<String>) -> Result<Option<SubjectRef>, StoreError> {
+pub(crate) fn subject_of(
+    tenant: String,
+    subject: Option<String>,
+) -> Result<Option<SubjectRef>, StoreError> {
     subject
         .map(|id| {
             SubjectRef::in_tenant(TenantId::new(tenant).map_err(corrupt)?, id).map_err(corrupt)
@@ -1241,6 +1244,8 @@ impl SummaryRow {
         let record = ledger::JobRow {
             id: self.id,
             kind: self.kind,
+            tenant_id: self.tenant_id.clone(),
+            subject_ref: self.subject_ref.clone(),
             status: self.status,
             error: self.error,
             tasks_total: self.tasks_total,

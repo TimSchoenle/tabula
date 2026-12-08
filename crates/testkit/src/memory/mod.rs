@@ -273,6 +273,10 @@ impl Job {
         JobRecord {
             id,
             kind: self.kind,
+            subject: self
+                .subject
+                .as_ref()
+                .and_then(|id| SubjectRef::in_tenant(self.tenant.clone(), id.clone()).ok()),
             status: self.status,
             error: self.error.clone(),
             tasks_total: self.tasks_total,

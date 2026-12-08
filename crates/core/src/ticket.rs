@@ -364,6 +364,16 @@ pub trait TicketStore: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<Option<Deliverable>, StoreError>;
 
+    /// Every volume of `job` that can still be downloaded, by volume number, as
+    /// [`deliverable`](Self::deliverable) would return each. Empty when the job does not belong
+    /// to `subject`.
+    async fn deliverables(
+        &self,
+        job: JobId,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Deliverable>, StoreError>;
+
     /// Deletes every unspent ticket of `subject`, for a host that ends the sessions they were
     /// minted from.
     async fn void_tickets(&self, subject: &SubjectRef) -> Result<(), StoreError>;

@@ -142,6 +142,8 @@ and the database. Either reads everything the process can, by design.
   restricted purpose, or check `RestrictionCache` (treating `StaleRestrictions` as restricted)
   where a join is not possible; the engine records restrictions but enforces nothing.
 - Authenticate the subject before minting a ticket, and keep ticket and URL lifetimes short.
+  `tabula-axum` carries the ticket in the download path: keep that path out of access logs, or
+  accept that a logged ticket is already spent or expires within `RequestPolicy::ticket_ttl`.
 - Review sections for logging of row data, and run the conformance kit against them.
 
 ## Known gaps
