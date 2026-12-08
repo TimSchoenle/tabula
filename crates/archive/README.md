@@ -3,7 +3,8 @@
 Encrypted ZIP64 export volumes for the [tabula](../../README.md) engine.
 
 - `assemble` turns a job's NDJSON parts into ZIP64 volumes with `manifest.json` and
-  `README.html`, sealed as they are written. `ArchiveConfig::with_parallel_compression`
+  `README.html`, sealed as they are written. `ArchiveConfig::with_encoding` writes the parts as
+  JSON arrays or CSV instead of NDJSON (`ExportEncoding`). `ArchiveConfig::with_parallel_compression`
   compresses several parts of a volume at once within a memory ceiling; the archive is the same.
 - `open_volume` and `open_volume_range` authenticate every chunk before releasing it.
 - `ArchiveConfig::with_format(DeliveryFormat::AesZip)` writes AE-2 encrypted ZIPs instead, under
