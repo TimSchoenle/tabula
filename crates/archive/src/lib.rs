@@ -18,6 +18,7 @@ pub mod metrics;
 mod part;
 mod plan;
 mod readme;
+mod report;
 mod seal;
 #[cfg(feature = "serde")]
 mod settings;
@@ -37,8 +38,12 @@ pub use encode::ExportEncoding;
 pub use key_dir::{CURRENT_FILE, KeyRingDir, LoadKeyRingError, Reload, ReloadingKeyRing};
 pub use keys::{AesKeyRing, InvalidKeyRing};
 pub use part::{PartKey, sealed_part_len};
+pub use report::{
+    InvalidReportKey, ReportError, ReportKey, SignedReport, audit_report, verify_report,
+};
 pub use seal::{OpenError, SealedVolume, open_volume, open_volume_range};
 #[cfg(feature = "serde")]
 pub use settings::{
     ArchiveSettings, ChannelKind, DeliverySettings, KeyRingSettings, KeyRingSettingsError,
+    ReportKeySettings,
 };

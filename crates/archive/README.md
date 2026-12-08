@@ -12,6 +12,8 @@ Encrypted ZIP64 export volumes for the [tabula](../../README.md) engine.
 - `Delivery` serves a redeemed download grant: streamed by the host, or as a redirect to a
   presigned URL of the blob store for an AES ZIP.
 - `PartKey` seals extract parts at rest under one data key per job.
+- `audit_report` signs a job's audit trail with Ed25519 (`ReportKey`); `verify_report` checks
+  one.
 - `AesKeyRing` is a `KeyProvider` over AES-256 key-encryption keys with rotation;
   `ReloadingKeyRing` loads one from a directory (a mounted Kubernetes Secret) and picks up
   changes without a restart. See [docs/operations.md](../../docs/operations.md#key-encryption-keys).

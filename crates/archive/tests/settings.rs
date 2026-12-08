@@ -36,7 +36,7 @@ mod configured {
 
     use tabula_archive::{
         ArchiveSettings, DeliveryChannel, DeliverySettings, ExportEncoding, KeyRingSettings,
-        KeyRingSettingsError, Terms,
+        KeyRingSettingsError, ReportKeySettings, Terms,
     };
     use tabula_core::DeliveryFormat;
 
@@ -195,5 +195,21 @@ mod configured {
         );
         settings.load().expect("a usable ring");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_report_key_reads_its_seed_and_never_writes_it() {
+        let settings: ReportKeySettings =
+            serde_json::from_str(&format!(r#"{{"id":"audit-2027","seed":"{KEY}"}}"#))
+                .expect("reads");
+        assert_eq!(
+            serde_json::to_string(&settings).expect("writes"),
+            r#"{"id":"audit-2027"}"#
+        );
+        let key = settings.into_key().expect("a usable key");
+        assert_eq!(key.id(), "audit-2027");
+        let short: ReportKeySettings =
+            serde_json::from_str(r#"{"id":"k","seed":"AAAA"}"#).expect("reads");
+        assert!(short.into_key().is_err(), "a seed of 3 bytes");
     }
 }

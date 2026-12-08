@@ -89,7 +89,8 @@ pub fn artifact_prefix(job: JobId, lease: LeaseId) -> Result<BlobKey, InvalidBlo
 }
 
 /// Why an artifact is purged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PurgeReason {
     /// Past its expiry.
     Expired,

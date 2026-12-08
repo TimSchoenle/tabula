@@ -4,6 +4,7 @@
 //! defined here. The integration guide is `README.md`.
 
 pub mod artifact;
+pub mod audit;
 pub mod blob;
 pub mod clock;
 #[cfg(feature = "describe")]
@@ -29,6 +30,7 @@ pub use artifact::{
     ArtifactStore, DeliveryFormat, NewArtifact, OrphanLock, PurgeClaim, PurgeReason,
     artifact_prefix,
 };
+pub use audit::{AuditAction, AuditEvent, AuditStore};
 pub use blob::{
     BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, InvalidDownloadName,
     KeyStream, PresignGet, PresignOptions, slice_stream,

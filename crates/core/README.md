@@ -4,7 +4,8 @@ Types, the job and task state machine, and the traits of the [tabula](../../READ
 I/O: stores, blob backends and hosts implement the traits defined here.
 
 - Sections: `Section`, `SectionEraser`, `SectionRegistry`, their contexts and policies.
-- Stores: `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore`, `StoreTx`.
+- Stores: `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore`, `AuditStore`,
+  `StoreTx`.
 - Blobs: `BlobStore`, `BlobKey`, `KeyFanout`, and placement over several stores (`BlobStores`,
   `Placement`, `Single`, `ByClass`, `Shards`, `Residency` by job `Region`, `PlacementSettings`).
 - Keys: `KeyProvider`, `WrappedKey`; tickets: `TicketHasher`; the erasure ledger's `LedgerKey`.

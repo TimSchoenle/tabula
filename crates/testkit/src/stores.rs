@@ -26,16 +26,17 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use tabula_core::{
-    ArtifactId, ArtifactStore, ClaimedTask, Completion, CreateOutcome, ExtendOutcome,
-    ExtensionReason, JobId, JobKind, JobStatus, JobStore, LedgerEntry, Namespace, NewJob,
-    NewRestriction, Purpose, Region, Restriction, RestrictionBasis, RestrictionId,
-    RestrictionStore, Settle, SubjectDigest, SubjectIdentifiers, SubjectRef, TaskClass, TaskPhase,
-    TenantId, WorkerId, WorkerProfile, latest_extension,
+    ArtifactId, ArtifactStore, AuditAction, AuditEvent, AuditStore, ClaimedTask, Completion,
+    CreateOutcome, ExtendOutcome, ExtensionReason, JobId, JobKind, JobStatus, JobStore,
+    LedgerEntry, Namespace, NewJob, NewRestriction, Purpose, Region, Restriction, RestrictionBasis,
+    RestrictionId, RestrictionStore, Settle, SubjectDigest, SubjectIdentifiers, SubjectRef,
+    TaskClass, TaskPhase, TenantId, WorkerId, WorkerProfile, latest_extension,
 };
 use tabula_core::{
     Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
     TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
+use tabula_core::{FailureKind, PurgeReason};
 use time::OffsetDateTime;
 
 /// The fixed time the checks start at.
@@ -934,6 +935,309 @@ where
     assert_eq!(elsewhere.len(), 2, "no record names the third store");
 }
 
+/// A job's trail with each event's time and action, sorted by both: the order of events one
+/// change records is the store's own. Checks that `seq` rises and that every event is the job's.
+async fn trail<S: AuditStore + ?Sized>(store: &S, job: JobId) -> Vec<(OffsetDateTime, String)> {
+    let events = store.job_audit(job).await.expect("audit");
+    assert!(
+        events.windows(2).all(|w| w[0].seq < w[1].seq),
+        "seq rises: {events:?}"
+    );
+    assert!(events.iter().all(|e| e.job == job), "only the job's events");
+    let mut trail: Vec<(OffsetDateTime, String)> = events
+        .iter()
+        .map(|e: &AuditEvent| {
+            let action = serde_json::to_string(&e.action).expect("serializes");
+            (e.at, action)
+        })
+        .collect();
+    trail.sort();
+    trail
+}
+
+fn expected(mut events: Vec<(OffsetDateTime, AuditAction)>) -> Vec<(OffsetDateTime, String)> {
+    let mut trail: Vec<(OffsetDateTime, String)> = events
+        .drain(..)
+        .map(|(at, action)| (at, serde_json::to_string(&action).expect("serializes")))
+        .collect();
+    trail.sort();
+    trail
+}
+
+fn status(from: JobStatus, to: JobStatus) -> AuditAction {
+    AuditAction::JobStatus {
+        from,
+        to,
+        error: None,
+    }
+}
+
+/// An export's trail records its creation, start, part, volume, success, download and purge,
+/// each at the time of the call that made it.
+pub async fn an_export_leaves_its_trail<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + TicketStore + AuditStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "disk").await;
+    let job = assemble.job_id;
+    let artifact = volume(job, "disk");
+    let (id, expires_at) = (artifact.id, artifact.expires_at);
+    let done = Completion {
+        artifacts: vec![artifact],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    let later = t0() + Duration::from_secs(60);
+    let digest = TicketDigest::new("3".repeat(64)).expect("a valid digest");
+    let minted = store
+        .mint_ticket(
+            job,
+            1,
+            &subject("s"),
+            &digest,
+            Duration::from_secs(60),
+            later,
+        )
+        .await
+        .expect("mint");
+    assert_eq!(minted, MintOutcome::Minted);
+    store
+        .redeem_ticket(&digest, later)
+        .await
+        .expect("redeem")
+        .expect("a fresh ticket redeems");
+    let expired = t0() + Duration::from_secs(7200);
+    let claims = store
+        .claim_purges(Duration::ZERO, Duration::from_secs(60), expired, 10)
+        .await
+        .expect("claim purges");
+    assert_eq!(claims.len(), 1);
+
+    let job_status = store.job(job).await.expect("job").expect("exists").status;
+    let mut events = vec![
+        (
+            t0(),
+            AuditAction::JobCreated {
+                kind: JobKind::Export,
+                external_ref: "conformance".to_owned(),
+                deadline: None,
+                region: None,
+            },
+        ),
+        (t0(), status(JobStatus::Queued, JobStatus::Running)),
+        (
+            t0(),
+            AuditAction::PartRecorded {
+                section: "notes".to_owned(),
+                seq: 0,
+                rows: 1,
+                bytes: 1,
+            },
+        ),
+        (
+            t0(),
+            AuditAction::ArtifactCreated {
+                artifact: id,
+                volume: 1,
+                bytes: 1,
+                expires_at,
+            },
+        ),
+        (
+            later,
+            AuditAction::ArtifactDownloaded {
+                artifact: id,
+                volume: 1,
+                downloads: 1,
+            },
+        ),
+        (
+            expired,
+            AuditAction::ArtifactPurged {
+                artifact: id,
+                volume: 1,
+                reason: PurgeReason::Expired,
+            },
+        ),
+    ];
+    assert_eq!(
+        job_status,
+        JobStatus::Succeeded,
+        "an export succeeds with its volumes"
+    );
+    events.push((t0(), status(JobStatus::Running, JobStatus::Succeeded)));
+    assert_eq!(trail(store, job).await, expected(events));
+}
+
+/// An erasure's trail records each erased partition, each verified section and the success.
+pub async fn an_erasure_leaves_its_trail<S: JobStore + AuditStore + ?Sized>(store: &S) {
+    let created = new_job(JobKind::Erase, "s1", None);
+    let job = created.id;
+    store.create_job(created, t0()).await.expect("create");
+    let task = |phase: TaskPhase, seq: u32| NewTask {
+        id: TaskId::new(),
+        phase,
+        class: class(),
+        section: Some("notes".to_owned()),
+        partition: (phase == TaskPhase::Erase).then(|| Partition {
+            bounds: serde_json::json!({}),
+            cost: 1,
+        }),
+        seq,
+        level: 0,
+    };
+    let plan = claim(store, t0()).await;
+    let done = Completion {
+        next: vec![task(TaskPhase::Erase, 0), task(TaskPhase::Erase, 1)],
+        ..Completion::default()
+    };
+    complete(store, &plan, done).await;
+    for _ in 0..2 {
+        let erase = claim(store, t0()).await;
+        assert_eq!(erase.phase, TaskPhase::Erase);
+        complete(store, &erase, Completion::default()).await;
+    }
+    let verify = claim(store, t0()).await;
+    assert_eq!(verify.phase, TaskPhase::Verify);
+    let done = Completion {
+        next: vec![task(TaskPhase::SectionVerify, 0)],
+        ..Completion::default()
+    };
+    complete(store, &verify, done).await;
+    let section = claim(store, t0()).await;
+    assert_eq!(section.phase, TaskPhase::SectionVerify);
+    complete(store, &section, Completion::default()).await;
+    let finalize = claim(store, t0()).await;
+    assert_eq!(finalize.phase, TaskPhase::Finalize);
+    let mut tx = store.begin().await.expect("begin");
+    let settled = store
+        .complete_finalize(tx.as_mut(), finalize.id, finalize.lease, t0())
+        .await
+        .expect("finalize");
+    assert_eq!(settled, Settle::Applied);
+    store.commit(tx).await.expect("commit");
+
+    let erased = |seq| AuditAction::SectionErased {
+        section: "notes".to_owned(),
+        seq,
+    };
+    let events = vec![
+        (
+            t0(),
+            AuditAction::JobCreated {
+                kind: JobKind::Erase,
+                external_ref: "conformance".to_owned(),
+                deadline: None,
+                region: None,
+            },
+        ),
+        (t0(), status(JobStatus::Queued, JobStatus::Running)),
+        (t0(), erased(0)),
+        (t0(), erased(1)),
+        (
+            t0(),
+            AuditAction::SectionVerified {
+                section: "notes".to_owned(),
+            },
+        ),
+        (t0(), status(JobStatus::Running, JobStatus::Succeeded)),
+    ];
+    assert_eq!(trail(store, job).await, expected(events));
+}
+
+/// A deadline extension, a task failing for good and the job failing with it are recorded.
+pub async fn an_extension_and_a_failure_are_recorded<S: JobStore + AuditStore + ?Sized>(store: &S) {
+    let deadline = t0() + time::Duration::days(30);
+    let created = new_job(JobKind::Export, "s1", Some(deadline));
+    let job = created.id;
+    store.create_job(created, t0()).await.expect("create");
+    let reason = ExtensionReason::new("many linked accounts").expect("a valid reason");
+    let latest = latest_extension(deadline);
+    let extended = store
+        .extend_deadline(job, latest, &reason, t0())
+        .await
+        .expect("extend");
+    assert_eq!(extended, ExtendOutcome::Extended);
+    let later = t0() + Duration::from_secs(5);
+    let plan = claim(store, later).await;
+    let failed = store
+        .fail(
+            plan.id,
+            plan.lease,
+            FailureKind::Permanent,
+            "source unavailable",
+            None,
+            later,
+        )
+        .await
+        .expect("fail");
+    assert_eq!(failed, Settle::Applied);
+
+    let events = vec![
+        (
+            t0(),
+            AuditAction::JobCreated {
+                kind: JobKind::Export,
+                external_ref: "conformance".to_owned(),
+                deadline: Some(deadline),
+                region: None,
+            },
+        ),
+        (
+            t0(),
+            AuditAction::DeadlineExtended {
+                deadline: latest,
+                original: deadline,
+                reason: "many linked accounts".to_owned(),
+            },
+        ),
+        (later, status(JobStatus::Queued, JobStatus::Running)),
+        (
+            later,
+            AuditAction::TaskFailed {
+                phase: TaskPhase::Plan,
+                section: None,
+                error: Some("source unavailable".to_owned()),
+            },
+        ),
+        (
+            later,
+            AuditAction::JobStatus {
+                from: JobStatus::Running,
+                to: JobStatus::Failed,
+                error: Some("source unavailable".to_owned()),
+            },
+        ),
+    ];
+    assert_eq!(trail(store, job).await, expected(events));
+}
+
+/// Sweeping deletes the events before the cutoff, of every job, and later events keep rising.
+pub async fn the_trail_sweeps_by_time<S: JobStore + AuditStore + ?Sized>(store: &S) {
+    let first = new_job(JobKind::Export, "s1", None);
+    let first_id = first.id;
+    store.create_job(first, t0()).await.expect("create");
+    let later = t0() + Duration::from_secs(3600);
+    let second = new_job(JobKind::Export, "s2", None);
+    let second_id = second.id;
+    store.create_job(second, later).await.expect("create");
+    let before = store.job_audit(second_id).await.expect("audit");
+    assert_eq!(store.sweep_audit(later).await.expect("sweep"), 1);
+    assert_eq!(
+        store.job_audit(first_id).await.expect("audit"),
+        Vec::<AuditEvent>::new()
+    );
+    assert_eq!(store.job_audit(second_id).await.expect("audit"), before);
+    store.cancel_job(second_id, later).await.expect("cancel");
+    let after = store.job_audit(second_id).await.expect("audit");
+    assert_eq!(after.len(), 2);
+    assert!(
+        after[1].seq > before[0].seq,
+        "seq keeps rising after a sweep"
+    );
+    assert_eq!(store.sweep_audit(later).await.expect("sweep"), 0);
+}
+
 /// Generates a `#[tokio::test]` per [`JobStore`](tabula_core::JobStore) check in
 /// [`stores`](crate::stores). The argument is an expression, evaluated once per test, that
 /// yields a fresh, empty store; it may `.await`.
@@ -996,6 +1300,24 @@ macro_rules! blob_record_conformance {
             an_artifact_keeps_its_store,
             an_artifact_keeps_its_format_and_offers_its_key,
             orphans_are_judged_per_store
+        );
+    };
+}
+
+/// Generates a `#[tokio::test]` per [`AuditStore`](tabula_core::AuditStore) check in
+/// [`stores`](crate::stores).
+///
+/// The store must implement [`JobStore`], [`ArtifactStore`],
+/// [`TicketStore`] and [`AuditStore`]. The argument is an expression, evaluated once per test,
+/// that yields a fresh, empty store; it may `.await`.
+#[macro_export]
+macro_rules! audit_store_conformance {
+    ($fresh:expr) => {
+        $crate::job_store_conformance!(@each $fresh;
+            an_export_leaves_its_trail,
+            an_erasure_leaves_its_trail,
+            an_extension_and_a_failure_are_recorded,
+            the_trail_sweeps_by_time
         );
     };
 }
