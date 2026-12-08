@@ -935,7 +935,10 @@ async fn compress_part(
     };
     if export == ExportEncoding::Ndjson {
         // The entry is the part as stored, which `read_part` already checks against its record.
-        read_part(planned.part, sources, async |chunk| deflater.feed(chunk).await).await?;
+        read_part(planned.part, sources, async |chunk| {
+            deflater.feed(chunk).await
+        })
+        .await?;
         return deflater.finish().await;
     }
     let mut converter = Converter::new(export, planned.columns.clone());
