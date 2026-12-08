@@ -99,8 +99,9 @@ impl WebhookSecret {
     }
 }
 
-/// One receiver of job events.
-#[derive(Clone, Debug)]
+/// One receiver of job events. `Debug` shows only the URL's scheme, host and port: its path or
+/// query may carry a token.
+#[derive(Clone)]
 pub struct WebhookEndpoint {
     /// Names the endpoint's cursor in the outbox. Keep it when the URL changes, or the endpoint
     /// starts over from the events recorded after the change.
@@ -114,6 +115,27 @@ pub struct WebhookEndpoint {
     pub events: BTreeSet<EventKind>,
     /// Sends only this tenant's events; `None` sends every tenant's.
     pub tenant: Option<TenantId>,
+}
+
+impl std::fmt::Debug for WebhookEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookEndpoint")
+            .field("id", &self.id)
+            .field("url", &redacted(&self.url))
+            .field("secret", &self.secret)
+            .field("events", &self.events)
+            .field("tenant", &self.tenant)
+            .finish()
+    }
+}
+
+/// `scheme://host[:port]/…`: what a log may show of a receiver's URL.
+fn redacted(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}/…", url.scheme()),
+        None => format!("{}://{host}/…", url.scheme()),
+    }
 }
 
 impl WebhookEndpoint {
@@ -544,8 +566,10 @@ mod settings {
         pub concurrency: u32,
     }
 
-    /// One receiver, as configuration names it.
-    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    /// One receiver, as configuration names it. `Debug` redacts the URL as
+    /// [`WebhookEndpoint`] does; serializing writes it whole, so written configuration reads
+    /// back the same.
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
     pub struct WebhookEndpointSettings {
@@ -564,6 +588,21 @@ mod settings {
         /// Sends only this tenant's events; unset sends every tenant's.
         #[serde(default)]
         pub tenant: Option<String>,
+    }
+
+    impl std::fmt::Debug for WebhookEndpointSettings {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let url = Url::parse(&self.url).map_or_else(
+                |_| "(does not parse)".to_owned(),
+                |url| super::redacted(&url),
+            );
+            f.debug_struct("WebhookEndpointSettings")
+                .field("url", &url)
+                .field("secret", &self.secret)
+                .field("events", &self.events)
+                .field("tenant", &self.tenant)
+                .finish()
+        }
     }
 
     mod defaults {
