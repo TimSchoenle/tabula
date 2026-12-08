@@ -72,9 +72,9 @@ pub use resolve::{ResolveContext, SubjectResolver};
 pub use restriction::{
     InvalidPurpose, InvalidRestrictionCursor, MAX_RESTRICTION_PAGE, NewRestriction, Purpose,
     Restriction, RestrictionBasis, RestrictionChange, RestrictionCursor, RestrictionFeed,
-    RestrictionId, RestrictionStore, check_restriction_page,
+    RestrictionId, RestrictionPage, RestrictionStore, check_restriction_page,
 };
-pub use restriction_cache::{RestrictionCache, StaleRestrictions};
+pub use restriction_cache::{RestrictionCache, RestrictionCacheError, StaleRestrictions};
 pub use section::{
     EraseContext, ErasePolicy, ExportPolicy, ExtractContext, PlanContext, RowSink, Section,
     SectionEraser, SectionError, SectionErrorKind, SectionInfo,

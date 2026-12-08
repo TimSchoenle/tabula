@@ -2192,3 +2192,60 @@ async fn the_event_listener_takes_no_work_connection() {
         .expect("no one else holds the endpoint");
     cursor.commit().await.expect("commit");
 }
+
+/// A restriction committed while an older transaction still runs is held back, and the page
+/// says so, until that transaction ends.
+#[tokio::test]
+async fn the_feed_says_when_it_holds_a_change_back() {
+    use tabula_core::{
+        NewRestriction, Purpose, RestrictionBasis, RestrictionFeed, RestrictionStore, SubjectRef,
+    };
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 1);
+    let mut older = pool.begin().await.expect("begin");
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *older)
+        .await
+        .expect("take a transaction id");
+    let new = NewRestriction {
+        subject: SubjectRef::new("held").expect("valid subject"),
+        purpose: Purpose::new("ads").expect("valid purpose"),
+        basis: RestrictionBasis::Restriction,
+        external_ref: None,
+    };
+    let mut tx = RestrictionStore::begin(&store).await.expect("begin");
+    let id = store
+        .restrict(tx.as_mut(), &new, t0())
+        .await
+        .expect("restrict");
+    RestrictionStore::commit(&store, tx).await.expect("commit");
+
+    let page = store
+        .restriction_changes(None, None, 100)
+        .await
+        .expect("changes");
+    assert!(page.changes.is_empty(), "behind the older transaction");
+    assert!(page.held_back);
+
+    older.commit().await.expect("commit");
+    // Transactions of other tests on the same server may hold it back a little longer.
+    let mut page = page;
+    for _ in 0..50 {
+        page = store
+            .restriction_changes(None, None, 100)
+            .await
+            .expect("changes");
+        if !page.held_back {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!page.held_back);
+    assert_eq!(
+        page.changes
+            .iter()
+            .map(|c| c.restriction.id)
+            .collect::<Vec<_>>(),
+        vec![id]
+    );
+}

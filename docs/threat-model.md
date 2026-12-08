@@ -139,7 +139,7 @@ and the database. Either reads everything the process can, by design.
 - Give each blob store its own bucket or a non-overlapping prefix, private, and set the
   provider's lifecycle rule for incomplete uploads.
 - Join `tabula.processing_restrictions` in every statement that selects whom to process for a
-  restricted purpose, or check `RestrictionCache` (treating `StaleRestrictions` as restricted)
+  restricted purpose, or check `RestrictionCache` (treating a `RestrictionCacheError` as restricted)
   where a join is not possible; the engine records restrictions but enforces nothing.
 - Authenticate the subject before minting a ticket, and keep ticket and URL lifetimes short.
   `tabula-axum` carries the ticket in the download path: keep that path out of access logs, or

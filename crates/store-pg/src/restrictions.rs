@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use tabula_core::{
     NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionChange, RestrictionCursor,
-    RestrictionFeed, RestrictionId, RestrictionStore, StoreError, StoreTx, SubjectRef, TenantId,
-    check_restriction_page,
+    RestrictionFeed, RestrictionId, RestrictionPage, RestrictionStore, StoreError, StoreTx,
+    SubjectRef, TenantId, check_restriction_page,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -292,6 +292,7 @@ struct ChangeRow {
     lift_due_at: Option<OffsetDateTime>,
     lift_note: Option<String>,
     external_ref: Option<String>,
+    ready: bool,
 }
 
 #[async_trait]
@@ -301,30 +302,41 @@ impl RestrictionFeed for PgJobStore {
         tenant: Option<&TenantId>,
         after: Option<RestrictionCursor>,
         limit: u32,
-    ) -> Result<Vec<RestrictionChange>, StoreError> {
+    ) -> Result<RestrictionPage, StoreError> {
         let limit = check_restriction_page(limit)?;
         let (txn, seq) = after.map_or((i64::MIN, i64::MIN), RestrictionCursor::parts);
-        // Only rows whose last change is older than every running transaction: those can no
-        // longer be joined by a change that sorts before them.
-        let rows = sqlx::query_as!(
+        // Only rows whose last change is older than every running transaction are handed out:
+        // those can no longer be joined by a change that sorts before them. The others sort
+        // last, so one more row tells whether a committed change is held back.
+        let mut rows = sqlx::query_as!(
             ChangeRow,
-            "SELECT changed_txn, changed_seq, id, tenant_id, subject_ref, purpose, basis, since, \
-                    lifted_at, lift_due_at, lift_note, external_ref \
-             FROM tabula.processing_restrictions \
-             WHERE ($1::text IS NULL OR tenant_id = $1) \
-               AND (changed_txn, changed_seq) > ($2, $3) \
-               AND changed_txn < pg_snapshot_xmin(pg_current_snapshot())::text::bigint \
-             ORDER BY changed_txn, changed_seq \
-             LIMIT $4",
+            r#"SELECT changed_txn AS "changed_txn!", changed_seq AS "changed_seq!", id,
+                      tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at,
+                      lift_note, external_ref,
+                      changed_txn < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
+                          AS "ready!"
+               FROM tabula.processing_restrictions
+               WHERE ($1::text IS NULL OR tenant_id = $1)
+                 AND (changed_txn, changed_seq) > ($2, $3)
+               ORDER BY changed_txn, changed_seq
+               LIMIT $4"#,
             tenant.map(TenantId::as_str),
             txn,
             seq,
-            i64::from(limit),
+            i64::from(limit) + 1,
         )
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        rows.into_iter()
+        let ready = rows
+            .iter()
+            .take(limit as usize)
+            .take_while(|row| row.ready)
+            .count();
+        let held_back = ready < limit as usize && rows.len() > ready;
+        rows.truncate(ready);
+        let changes = rows
+            .into_iter()
             .map(|row| {
                 let cursor = RestrictionCursor::new(row.changed_txn, row.changed_seq);
                 let restriction = Restriction::try_from(Row {
@@ -344,6 +356,7 @@ impl RestrictionFeed for PgJobStore {
                     restriction,
                 })
             })
-            .collect()
+            .collect::<Result<_, StoreError>>()?;
+        Ok(RestrictionPage { changes, held_back })
     }
 }

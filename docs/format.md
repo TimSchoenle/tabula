@@ -254,11 +254,13 @@ retried.
 
 `tabula.processing_restrictions` carries, from migration 0026, `changed_txn` and `changed_seq`
 (the transaction and the sequence number, from `tabula.restriction_changes_seq`, of the row's last
-change) and `changed_at` (when it happened, by the store's clock). A trigger moves both numbers
-forward whenever `basis`, `lifted_at`, `lift_due_at` or `lift_note` change; rows that existed
-before the migration took positions in the migrating transaction. The feed reads rows ordered by
-`(changed_txn, changed_seq)` and only below `pg_snapshot_xmin`, as the event outbox does. Its
-cursor is the last row's pair written as `<changed_txn>.<changed_seq>`. The memory store writes
+change) and `changed_at` (when it happened, by the store's clock; a writer that leaves it unset
+gets `lifted_at`, else `since`). A trigger sets both numbers on insert and moves them forward
+whenever `basis`, `lifted_at`, `lift_due_at` or `lift_note` change; rows that existed before the
+migration took positions in migration 0027's batches. The feed reads rows ordered by
+`(changed_txn, changed_seq)` and hands out only those below `pg_snapshot_xmin`, as the event
+outbox does; when a committed row above it would be next, the page says it held changes back
+(`RestrictionPage::held_back`). Its cursor is the last row's pair written as `<changed_txn>.<changed_seq>`. The memory store writes
 `0.<n>`, `n` counting changes. Rows are never deleted, so the feed never has to report a removal.
 
 ## Download tickets
