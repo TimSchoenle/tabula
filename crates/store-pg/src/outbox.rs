@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::postgres::PgListener;
+use sqlx::postgres::{PgListener, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
     AuditAction, AuditEvent, EndpointCursor, EndpointId, EventOutbox, JobId, OutboxEvent,
@@ -100,7 +100,14 @@ impl EventOutbox for PgJobStore {
         };
         if guard.is_none() {
             let setup = async {
-                let mut listener = PgListener::connect_with(&self.pool).await?;
+                // Its own connection, outside the work pool: a listener holds its connection for
+                // good, and with `wait_for_work`'s it could take every connection of a small pool.
+                let own = PgPoolOptions::new()
+                    .max_connections(1)
+                    .max_lifetime(None)
+                    .idle_timeout(None)
+                    .connect_lazy_with((*self.pool.connect_options()).clone());
+                let mut listener = PgListener::connect_with(&own).await?;
                 listener.listen(EVENTS_CHANNEL).await?;
                 Ok::<_, sqlx::Error>(listener)
             };

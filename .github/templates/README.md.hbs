@@ -218,13 +218,16 @@ The audit trail doubles as an outbox. `EventKind` names what a receiver hears ab
 posts each event to every endpoint that wants it, signed as
 [Standard Webhooks](https://www.standardwebhooks.com/) do (`webhook-id`, `webhook-timestamp`,
 `webhook-signature: v1,<HMAC-SHA256>` with a `whsec_` secret per endpoint). Each endpoint keeps
-its own cursor in the store, so one slow or failing receiver never holds back another. A failed
+its own cursor in the store, and up to `WebhookPolicy::concurrency` endpoints (4 by default) are
+served at once, so one slow or failing receiver does not hold back another. A failed
 delivery is retried with exponential backoff (`WebhookPolicy`: 8 attempts from 30 seconds up to
 6 hours by default) while newer events keep flowing, and then given up on and kept for the
 operator. Delivery is at least once: a receiver deduplicates on `webhook-id`. Every replica may
 run a dispatcher; an endpoint is served by one replica at a time, and Postgres wakes the
 dispatcher with `LISTEN tabula_events` instead of polling. A new endpoint starts at the events
-recorded after it first runs, never replaying history. `WebhookSettings` (`serde` feature) builds
+recorded after it first runs, except that on Postgres it may also get events committed just
+before, while an older transaction was still running; deduplicating on `webhook-id` covers
+both. `WebhookSettings` (`serde` feature) builds
 the dispatcher from configuration.
 
 ### Tenants
@@ -373,7 +376,7 @@ host's keys. tabula never depends on terrace-config itself.
 | `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
 | `ReportKeySettings` | archive | The id and Ed25519 seed audit reports are signed with. |
 | `ApiSettings` | http | A processor API: base URL, timeout, body limit, rate, retries. |
-| `WebhookSettings` | http | Webhook endpoints by id (URL, secret, event kinds, tenant), attempts, backoff, timeout, batch, poll; `build` makes the dispatcher. |
+| `WebhookSettings` | http | Webhook endpoints by id (URL, secret, event kinds, tenant), attempts, backoff, timeout, batch, poll, concurrency; `build` makes the dispatcher. |
 
 Durations are written `30s`, `15m`, `7d` or `1h30m` (terrace-scalars). Every type refuses unknown
 keys. Secrets (S3 and Azure keys, a GCS service account, inline key-encryption keys, webhook secrets) are marked

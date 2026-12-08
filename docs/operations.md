@@ -138,7 +138,8 @@ new blobs to it, and keep the old one configured until it is empty.
 
 The audit trail grows by a handful of rows per part and volume and is never pruned by the
 engine. Call `AuditStore::sweep_audit(now - retention)` on a schedule, with the retention the
-host's record-keeping requires; nothing else depends on old events.
+host's record-keeping requires. Webhook delivery also reads events until they are delivered or
+given up on, so see [Webhooks](#webhooks) before picking the retention.
 
 Generate the report signing seed once (`openssl rand -base64 32`), keep it in the secret store
 next to the key-encryption keys, and publish the public key (`ReportKey::public_key`) with its
@@ -150,12 +151,16 @@ the old public key for as long as reports signed with it may be checked.
 Run `WebhookDispatcher::run` on every replica that should deliver; each endpoint is served by
 one replica at a time and moves on when that replica stops. Generate a secret per endpoint
 (`echo "whsec_$(openssl rand -base64 32)"`) and give the same value to the receiver. Watch
-`tabula_webhook_deliveries_total{endpoint, outcome}`: a rising `given_up` count means a receiver
-is down for longer than the retry window. Given-up deliveries stay in `tabula.event_retries`
-with their last error. Removing an endpoint from configuration leaves its cursor behind; delete
+`tabula_webhook_deliveries_total{endpoint, outcome}`: `given_up` counts deliveries whose last
+attempt failed, whether the receiver was down or kept refusing them (a 401 from a wrong secret
+counts too). Given-up deliveries stay in `tabula.event_retries` with their last error, which
+says which. Removing an endpoint from configuration leaves its cursor behind; delete
 its `tabula.event_cursors` row (retries go with it) when it will not come back. Sweeping the
-audit trail also drops undelivered events older than the cutoff, so keep the retention longer
-than the retry window.
+audit trail also drops undelivered events older than the cutoff, with their pending retries. An
+event is first sent when the dispatcher reaches it, which a backlog or an outage of the
+dispatchers delays, and then retried for up to the retry window (about 2 hours by default). Keep
+the retention longer than the longest such delay plus the retry window, and before a sweep check
+that no pending retry (`retry_at` not null) and no cursor lags behind the cutoff.
 
 ## Legacy data
 

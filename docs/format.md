@@ -223,8 +223,9 @@ it. A statement trigger sends `NOTIFY tabula_events` after each insert.
 
 `tabula.event_cursors` holds one row per consumer (`endpoint`, `txn`, `seq`): the last position
 it moved past. `tabula.event_retries` holds deliveries that failed (`endpoint`, `seq`,
-`attempts`, `retry_at`, `last_error`); `retry_at` is null once a delivery is given up on. Both
-are removed with the events they point at when the trail is swept.
+`attempts`, `retry_at`, `last_error`); `retry_at` is null once a delivery is given up on.
+Sweeping the trail removes the retries of the events it removes; cursors stay until the operator
+deletes them, and deleting a cursor removes its retries.
 
 ### Webhook requests
 

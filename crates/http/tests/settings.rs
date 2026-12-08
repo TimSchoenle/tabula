@@ -77,9 +77,11 @@ fn webhook_settings_read_endpoints_and_never_write_secrets() {
             },
         },
         "retry_base": "1m",
+        "concurrency": 2,
     }))
     .expect("reads");
     assert_eq!(settings.policy().retry_base, Duration::from_secs(60));
+    assert_eq!(settings.policy().concurrency, 2);
     assert_eq!(settings.policy().max_attempts, 8, "the default");
     let endpoints = settings.endpoints().expect("endpoints");
     assert_eq!(endpoints.len(), 1);
