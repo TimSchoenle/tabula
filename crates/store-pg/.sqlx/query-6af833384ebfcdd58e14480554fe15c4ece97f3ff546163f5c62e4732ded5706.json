@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, kind, status, error, tasks_total, tasks_done, deadline,\n                    original_deadline, deadline_extended_at, extension_reason\n             FROM tabula.jobs WHERE id = $1",
+  "query": "SELECT id, kind, tenant_id, subject_ref, status, error, tasks_total, tasks_done,\n                    deadline, original_deadline, deadline_extended_at, extension_reason\n             FROM tabula.jobs\n             WHERE deadline IS NOT NULL AND status IN ('queued', 'running') AND deadline < $1\n             ORDER BY deadline, id\n             LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,28 @@
       },
       {
         "ordinal": 2,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "subject_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -37,7 +59,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 5,
         "name": "error",
         "type_info": "Text",
         "origin": {
@@ -48,7 +70,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 6,
         "name": "tasks_total",
         "type_info": "Int8",
         "origin": {
@@ -59,7 +81,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 7,
         "name": "tasks_done",
         "type_info": "Int8",
         "origin": {
@@ -70,7 +92,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "deadline",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "original_deadline",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "deadline_extended_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +125,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "extension_reason",
         "type_info": "Text",
         "origin": {
@@ -116,12 +138,15 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Timestamptz",
+        "Int8"
       ]
     },
     "nullable": [
       false,
       false,
+      false,
+      true,
       false,
       true,
       false,
@@ -132,5 +157,5 @@
       true
     ]
   },
-  "hash": "cf1c1e05b56022aef92b73a0afb30febf095a2cb8b16292685e35776ab591645"
+  "hash": "6af833384ebfcdd58e14480554fe15c4ece97f3ff546163f5c62e4732ded5706"
 }

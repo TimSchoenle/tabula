@@ -1,0 +1,45 @@
+[package]
+name = "tabula-axum"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "An axum router for data-subject requests: request an export, follow it, mint tickets and download, with its OpenAPI 3.1 description."
+# Not on crates.io until 1.0; consumers depend on a git tag.
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+# The router only: the host runs the server, so no `tokio`, `http1` or `http2` feature here.
+axum = { version = "0.8", default-features = false, features = ["json"] }
+futures = { workspace = true }
+http = "1"
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tabula-archive = { path = "../archive" }
+tabula-core = { path = "../core" }
+time = { workspace = true }
+tracing = { workspace = true }
+# The OpenAPI description is derived from the handlers and response types, so it cannot drift
+# from them.
+utoipa = { version = "6", features = ["uuid", "time"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+http-body-util = "0.1"
+secrecy = { workspace = true }
+serde_json = { workspace = true }
+tabula-core = { path = "../core" }
+time = { workspace = true }
+tabula-testkit = { path = "../testkit" }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

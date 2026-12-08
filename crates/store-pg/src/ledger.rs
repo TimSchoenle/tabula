@@ -14,6 +14,8 @@ use crate::{PgJobStore, abandon, backend, corrupt, to_u64};
 pub(crate) struct JobRow {
     pub id: Uuid,
     pub kind: String,
+    pub tenant_id: String,
+    pub subject_ref: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub tasks_total: i64,
@@ -42,6 +44,7 @@ impl JobRow {
         Ok(JobRecord {
             id: JobId::from_uuid(self.id),
             kind: JobKind::parse(&self.kind).ok_or_else(|| corrupt(&self.kind))?,
+            subject: crate::subject_of(self.tenant_id, self.subject_ref)?,
             status: JobStatus::parse(&self.status).ok_or_else(|| corrupt(&self.status))?,
             error: self.error,
             tasks_total: to_u64(self.tasks_total),
@@ -56,8 +59,8 @@ impl PgJobStore {
     pub(crate) async fn job_record(&self, job: JobId) -> Result<Option<JobRecord>, StoreError> {
         sqlx::query_as!(
             JobRow,
-            "SELECT id, kind, status, error, tasks_total, tasks_done, deadline,
-                    original_deadline, deadline_extended_at, extension_reason
+            "SELECT id, kind, tenant_id, subject_ref, status, error, tasks_total, tasks_done,
+                    deadline, original_deadline, deadline_extended_at, extension_reason
              FROM tabula.jobs WHERE id = $1",
             job.as_uuid(),
         )
@@ -75,8 +78,8 @@ impl PgJobStore {
     ) -> Result<Vec<JobRecord>, StoreError> {
         sqlx::query_as!(
             JobRow,
-            r#"SELECT id, kind, status, error, tasks_total, tasks_done, deadline,
-                    original_deadline, deadline_extended_at, extension_reason
+            r#"SELECT id, kind, tenant_id, subject_ref, status, error, tasks_total, tasks_done,
+                    deadline, original_deadline, deadline_extended_at, extension_reason
              FROM tabula.jobs
              WHERE deadline IS NOT NULL AND status IN ('queued', 'running') AND deadline < $1
              ORDER BY deadline, id

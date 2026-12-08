@@ -1023,6 +1023,26 @@ where
         }
     );
     assert_eq!(at(2, &owner, t0()).await.expect("deliverable"), None);
+    assert_eq!(
+        store
+            .deliverables(job, &owner, t0())
+            .await
+            .expect("deliverables"),
+        vec![offered.clone()]
+    );
+    assert_eq!(
+        store
+            .deliverables(job, &subject("other"), t0())
+            .await
+            .expect("deliverables"),
+        Vec::new(),
+        "another subject's job lists nothing"
+    );
+    assert_eq!(
+        store.job(job).await.expect("job").map(|j| j.subject),
+        Some(Some(owner.clone())),
+        "the record names its subject"
+    );
     let other = subject("other");
     assert_eq!(
         at(1, &other, t0()).await.expect("deliverable"),

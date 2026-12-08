@@ -1,0 +1,72 @@
+//! The JSON bodies the router answers with.
+
+use serde::Serialize;
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+/// One of the caller's requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct RequestView {
+    /// The request's id.
+    pub id: Uuid,
+    /// `export` or `erase`.
+    pub kind: &'static str,
+    /// `queued`, `running`, `succeeded`, `failed` or `cancelled`.
+    pub status: &'static str,
+    /// When the subject must have an answer, extensions included.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub deadline: Option<OffsetDateTime>,
+    /// Whether the deadline was extended (Art. 12(3)).
+    pub deadline_extended: bool,
+    /// Tasks finished so far.
+    pub tasks_done: u64,
+    /// Tasks enqueued so far; it grows while the request is planned.
+    pub tasks_total: u64,
+    /// The volumes of a finished export that can still be downloaded.
+    pub volumes: Vec<VolumeView>,
+}
+
+/// A volume of an export that can still be downloaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct VolumeView {
+    /// The volume's number, from 1.
+    pub volume: u32,
+    /// `sealed`, opened by this service only, or `aes_zip`, a password-protected ZIP.
+    pub format: &'static str,
+}
+
+/// The answer to an export request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ExportCreated {
+    /// The export: the new one, or the one already in progress.
+    pub request: RequestView,
+    /// Whether this call created it.
+    pub created: bool,
+}
+
+/// A single-use download ticket.
+///
+/// `Debug` leaves out the ticket and the path that carries it.
+#[derive(Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct TicketView {
+    /// The ticket: a bearer credential for one download. Shown once; not stored in clear.
+    pub ticket: String,
+    /// The download path relative to where the router is mounted: `downloads/{ticket}`.
+    pub download: String,
+    /// When the ticket stops being redeemable.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for TicketView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TicketView")
+            .field("ticket", &"<redacted>")
+            .field("download", &"downloads/<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
