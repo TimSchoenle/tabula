@@ -40,9 +40,9 @@ pub struct ArchiveSettings {
     #[serde(default = "default_parallel_entries")]
     #[cfg_attr(feature = "describe", config(range(min = 1, max = 64)))]
     pub parallel_entries: u32,
-    /// About how many bytes compression may hold: 2 MiB per parallel entry at least.
+    /// About how many bytes compression may hold: 3 MiB per parallel entry at least.
     #[serde(default = "default_compression_memory")]
-    #[cfg_attr(feature = "describe", config(range(min = 2_097_152)))]
+    #[cfg_attr(feature = "describe", config(range(min = 3_145_728)))]
     pub compression_memory: u64,
     /// How rows are written into part entries: `ndjson` as stored, `json` as one array per
     /// part, or `csv` with a header row.
