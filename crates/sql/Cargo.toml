@@ -1,0 +1,38 @@
+[package]
+name = "tabula-sql"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative sections over the host's Postgres tables, and a check that every table holding subject data is covered."
+# Not on crates.io until 1.0; consumers depend on a git tag.
+publish = false
+
+[features]
+# Opt-in: the tests need Postgres (a container, or `TABULA_TEST_DATABASE_URL`).
+integration = []
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tabula-core = { path = "../core" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tabula-store-pg = { path = "../store-pg" }
+tabula-testkit = { path = "../testkit" }
+time = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+# The store-pg harness, compiled in by path.
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers = { workspace = true, features = ["reusable-containers"] }
+
+[lints]
+workspace = true

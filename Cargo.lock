@@ -3552,6 +3552,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabula-sql"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "serde_json",
+ "sqlx",
+ "tabula-core",
+ "tabula-store-pg",
+ "tabula-testkit",
+ "testcontainers",
+ "testcontainers-modules",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "tabula-store-pg"
 version = "0.1.0"
 dependencies = [
