@@ -148,7 +148,7 @@ impl TicketStore for MemoryStore {
         now: OffsetDateTime,
     ) -> Result<MintOutcome, StoreError> {
         let expires_at = expires(now, ttl)?;
-        let mut state = self.lock_at(now)?;
+        let mut state = self.lock()?;
         let owner = state.jobs.get(&job).is_some_and(|j| j.is(subject));
         let found = state
             .artifacts
