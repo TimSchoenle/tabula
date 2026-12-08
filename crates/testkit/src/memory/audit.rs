@@ -13,6 +13,7 @@ use tabula_core::{
     TaskPhase, TaskStatus,
 };
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 
 use super::{MemoryStore, State};
 
@@ -47,6 +48,8 @@ pub(super) struct AuditGuard<'a> {
     state: MutexGuard<'a, State>,
     before: Snapshot,
     now: OffsetDateTime,
+    /// Woken when the call recorded an event.
+    events: &'a Notify,
 }
 
 impl Deref for AuditGuard<'_> {
@@ -66,8 +69,12 @@ impl DerefMut for AuditGuard<'_> {
 impl Drop for AuditGuard<'_> {
     fn drop(&mut self) {
         let events = changes(&self.before, &self.state);
+        let recorded = !events.is_empty();
         for (job, action) in events {
             self.state.append(job, self.now, action);
+        }
+        if recorded {
+            self.events.notify_waiters();
         }
     }
 }
@@ -77,7 +84,12 @@ impl MemoryStore {
     pub(super) fn lock_at(&self, now: OffsetDateTime) -> Result<AuditGuard<'_>, StoreError> {
         let state = self.lock()?;
         let before = Snapshot::of(&state);
-        Ok(AuditGuard { state, before, now })
+        Ok(AuditGuard {
+            state,
+            before,
+            now,
+            events: &self.events,
+        })
     }
 }
 
@@ -123,6 +135,7 @@ fn job_changes(before: &Snapshot, state: &State, events: &mut Vec<(JobId, AuditA
                     events.push((
                         *id,
                         AuditAction::JobStatus {
+                            kind: Some(job.kind),
                             from: status,
                             to: job.status,
                             error: (job.status == JobStatus::Failed)

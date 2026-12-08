@@ -17,7 +17,10 @@ struct EventRow {
 
 impl EventRow {
     fn into_event(self, job: JobId) -> Result<AuditEvent, StoreError> {
-        let tagged = serde_json::json!({ "action": self.action, "detail": self.detail });
+        let tagged = serde_json::Value::Object(serde_json::Map::from_iter([
+            ("action".to_owned(), serde_json::Value::String(self.action)),
+            ("detail".to_owned(), self.detail),
+        ]));
         let action: AuditAction = serde_json::from_value(tagged)
             .map_err(|err| corrupt(format!("audit event {}: {err}", self.seq)))?;
         Ok(AuditEvent {

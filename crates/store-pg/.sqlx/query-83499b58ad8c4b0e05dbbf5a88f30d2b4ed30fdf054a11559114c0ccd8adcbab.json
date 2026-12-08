@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.event_retries (endpoint, seq, attempts, retry_at, last_error)\n             SELECT $1, e.seq, $3, $4, $5 FROM tabula.job_events e WHERE e.seq = $2\n             ON CONFLICT (endpoint, seq) DO UPDATE\n             SET attempts = EXCLUDED.attempts, retry_at = EXCLUDED.retry_at,\n                 last_error = EXCLUDED.last_error",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int4",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "83499b58ad8c4b0e05dbbf5a88f30d2b4ed30fdf054a11559114c0ccd8adcbab"
+}

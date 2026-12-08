@@ -22,10 +22,12 @@ TLS and proxies never pass through this crate.
   carry an idempotency key made of the job and the section, so a replay reuses the processor's
   job; the job shape refuses to run without one unless the processor deduplicates starts itself
   (`EraseShape::replay_safe_start`).
+- `WebhookDispatcher`: posts job events from the store's `EventOutbox` to endpoints, signed as
+  Standard Webhooks do, with a cursor per endpoint and exponential backoff for failures.
 - `metrics`: `tabula_api_requests_total`, `tabula_api_request_duration_seconds`,
-  `tabula_api_rate_limit_wait_seconds`.
+  `tabula_api_rate_limit_wait_seconds`, `tabula_webhook_deliveries_total`.
 
-Features: `serde` and `describe` for `ApiSettings` (see the
+Features: `serde` and `describe` for `ApiSettings` and `WebhookSettings` (see the
 [repository README](../../README.md#configuration)), `testing` for `mock::MockTransport`, a
 scripted transport for testing sections without a network, and `reqwest` for `ReqwestTransport`
 over a `reqwest::Client` the host builds (redirects off, from `ReqwestTransport::builder`). The

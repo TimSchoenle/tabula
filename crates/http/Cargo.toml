@@ -14,7 +14,7 @@ publish = false
 # Serialize/Deserialize on `ApiSettings`, durations written as `30s`.
 serde = ["dep:serde", "dep:terrace-scalars"]
 # `terrace_describe::Describe` on the same types, for terrace-config.
-describe = ["serde", "dep:terrace-describe"]
+describe = ["serde", "dep:terrace-describe", "tabula-core/describe"]
 # `tabula_http::mock`: a scripted in-process `Transport` for testing sections without a network.
 testing = []
 # `ReqwestTransport`, a `Transport` over a `reqwest::Client`. No TLS backend is chosen here: the
@@ -23,19 +23,25 @@ reqwest = ["dep:reqwest"]
 
 [dependencies]
 async-trait = { workspace = true }
+# Webhook signatures (`webhook.rs`): base64 HMAC-SHA256, as Standard Webhooks specifies.
+base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 # Only the clock and the direct (unkeyed) limiter: the keyed limiter's `dashmap` is not needed.
 governor = { version = "0.10", default-features = false, features = ["std"] }
+hmac = { workspace = true }
 http = "1"
 httpdate = "1"
 metrics = { workspace = true }
 rand = { workspace = true }
+secrecy = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tabula-core = { path = "../core" }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["macros", "time"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
 reqwest = { version = "0.13", default-features = false, features = ["stream"], optional = true }
@@ -45,8 +51,8 @@ terrace-scalars = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+tabula-testkit = { path = "../testkit" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
-tokio-util = { workspace = true }
 uuid = { workspace = true }
 
 [lints]

@@ -213,6 +213,39 @@ Times are RFC 3339 strings. `AuditEvent` serializes as `{"seq", "job", "tenant",
 The signature is plain Ed25519 (RFC 8032) over the body's exact bytes, under the key published
 as `key_id`; nothing is prefixed or hashed first.
 
+### Event outbox
+
+Each `job_events` row also carries `txn`, the id of the transaction that wrote it. Consumers read
+events in `(txn, seq)` order and only from transactions older than every transaction still
+running (`pg_snapshot_xmin`), so an event committed late never lands behind a cursor that already
+moved on. `job.status` details carry the job's `kind` from migration 0025 on; earlier rows lack
+it. A statement trigger sends `NOTIFY tabula_events` after each insert.
+
+`tabula.event_cursors` holds one row per consumer (`endpoint`, `txn`, `seq`): the last position
+it moved past. `tabula.event_retries` holds deliveries that failed (`endpoint`, `seq`,
+`attempts`, `retry_at`, `last_error`); `retry_at` is null once a delivery is given up on.
+Sweeping the trail removes the retries of the events it removes; cursors stay until the operator
+deletes them, and deleting a cursor removes its retries.
+
+### Webhook requests
+
+`WebhookDispatcher` posts `application/json`:
+
+```json
+{
+  "type": "job.ready",
+  "timestamp": "2027-01-15T08:00:00Z",
+  "data": { "job_id": "…", "tenant": "default", "seq": 42,
+            "detail": { "kind": "export", "from": "running", "to": "succeeded", "error": null } }
+}
+```
+
+`detail` is the audit event's detail. Headers: `webhook-id: evt_<seq>` (stable across retries),
+`webhook-timestamp` (Unix seconds of the attempt), `webhook-signature: v1,<base64>`, the
+HMAC-SHA256 of `<id>.<timestamp>.<body>` under the decoded `whsec_` secret, as Standard Webhooks
+specify. A 2xx answer settles the delivery; anything else, or no answer within the timeout, is
+retried.
+
 ## Download tickets
 
 `tabula.download_tickets` keeps a ticket's digest only: 64 lowercase hex characters, SHA-256 of the ticket by

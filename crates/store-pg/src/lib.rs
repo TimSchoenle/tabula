@@ -20,6 +20,7 @@ mod artifacts;
 mod audit;
 mod export;
 mod ledger;
+mod outbox;
 mod restrictions;
 
 use std::any::Any;
@@ -46,6 +47,7 @@ pub use export::{
     CHECKSUM_FILE, MigrationFormat, SqlMigration, UnknownMigrationFormat, export_migrations,
     migrations,
 };
+pub use outbox::EVENTS_CHANNEL;
 
 /// Channel notified whenever tasks are enqueued.
 pub const NOTIFY_CHANNEL: &str = "tabula_tasks";
@@ -297,6 +299,8 @@ pub struct PgJobStore {
     database: Arc<str>,
     config: PgStoreConfig,
     listener: Mutex<Option<PgListener>>,
+    /// Listens for new audit events, for `wait_for_events`.
+    events_listener: Mutex<Option<PgListener>>,
 }
 
 impl PgJobStore {
@@ -308,6 +312,7 @@ impl PgJobStore {
             pool,
             config,
             listener: Mutex::new(None),
+            events_listener: Mutex::new(None),
         }
     }
 

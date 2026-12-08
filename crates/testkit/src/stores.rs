@@ -36,7 +36,7 @@ use tabula_core::{
     Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
     TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
-use tabula_core::{FailureKind, PurgeReason};
+use tabula_core::{EndpointCursor, EndpointId, EventOutbox, FailureKind, OutboxEvent, PurgeReason};
 use time::OffsetDateTime;
 
 /// The fixed time the checks start at.
@@ -964,8 +964,9 @@ fn expected(mut events: Vec<(OffsetDateTime, AuditAction)>) -> Vec<(OffsetDateTi
     trail
 }
 
-fn status(from: JobStatus, to: JobStatus) -> AuditAction {
+fn status(kind: JobKind, from: JobStatus, to: JobStatus) -> AuditAction {
     AuditAction::JobStatus {
+        kind: Some(kind),
         from,
         to,
         error: None,
@@ -1028,7 +1029,10 @@ where
                 region: None,
             },
         ),
-        (t0(), status(JobStatus::Queued, JobStatus::Running)),
+        (
+            t0(),
+            status(JobKind::Export, JobStatus::Queued, JobStatus::Running),
+        ),
         (
             t0(),
             AuditAction::PartRecorded {
@@ -1077,7 +1081,10 @@ where
         JobStatus::Succeeded,
         "an export succeeds with its volumes"
     );
-    events.push((t0(), status(JobStatus::Running, JobStatus::Succeeded)));
+    events.push((
+        t0(),
+        status(JobKind::Export, JobStatus::Running, JobStatus::Succeeded),
+    ));
     assert_eq!(trail(store, job).await, expected(events));
 }
 
@@ -1142,7 +1149,10 @@ pub async fn an_erasure_leaves_its_trail<S: JobStore + AuditStore + ?Sized>(stor
                 region: None,
             },
         ),
-        (t0(), status(JobStatus::Queued, JobStatus::Running)),
+        (
+            t0(),
+            status(JobKind::Erase, JobStatus::Queued, JobStatus::Running),
+        ),
         (t0(), erased(0)),
         (t0(), erased(1)),
         (
@@ -1151,7 +1161,10 @@ pub async fn an_erasure_leaves_its_trail<S: JobStore + AuditStore + ?Sized>(stor
                 section: "notes".to_owned(),
             },
         ),
-        (t0(), status(JobStatus::Running, JobStatus::Succeeded)),
+        (
+            t0(),
+            status(JobKind::Erase, JobStatus::Running, JobStatus::Succeeded),
+        ),
     ];
     assert_eq!(trail(store, job).await, expected(events));
 }
@@ -1201,7 +1214,10 @@ pub async fn an_extension_and_a_failure_are_recorded<S: JobStore + AuditStore + 
                 reason: "many linked accounts".to_owned(),
             },
         ),
-        (later, status(JobStatus::Queued, JobStatus::Running)),
+        (
+            later,
+            status(JobKind::Export, JobStatus::Queued, JobStatus::Running),
+        ),
         (
             later,
             AuditAction::TaskFailed {
@@ -1213,6 +1229,7 @@ pub async fn an_extension_and_a_failure_are_recorded<S: JobStore + AuditStore + 
         (
             later,
             AuditAction::JobStatus {
+                kind: Some(JobKind::Export),
                 from: JobStatus::Running,
                 to: JobStatus::Failed,
                 error: Some("source unavailable".to_owned()),
@@ -1246,6 +1263,150 @@ pub async fn the_trail_sweeps_by_time<S: JobStore + AuditStore + ?Sized>(store: 
         "seq keeps rising after a sweep"
     );
     assert_eq!(store.sweep_audit(later).await.expect("sweep"), 0);
+}
+
+fn endpoint(id: &str) -> EndpointId {
+    EndpointId::new(id).expect("a valid endpoint id")
+}
+
+async fn lock<S: EventOutbox + ?Sized>(store: &S, id: &str) -> Box<dyn EndpointCursor> {
+    store
+        .lock_endpoint(&endpoint(id))
+        .await
+        .expect("lock")
+        .expect("no other cursor holds the endpoint")
+}
+
+/// The next events, waiting a little for transactions elsewhere (on Postgres, of other tests
+/// on the same server) that hold back what the outbox may hand out.
+async fn next_events(cursor: &mut dyn EndpointCursor, at_least: usize) -> Vec<OutboxEvent> {
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events = cursor.next(100).await.expect("next");
+        if events.len() >= at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    events
+}
+
+/// A consumer seen for the first time is sent what is recorded from then on, never missing an
+/// event, and a cursor that moved past an event does not hand it out again.
+///
+/// A store may also
+/// hand a new consumer events committed just before it was first seen (on Postgres, while an
+/// older transaction elsewhere was still running), but nothing older.
+pub async fn a_new_endpoint_starts_after_existing_events<S>(store: &S)
+where
+    S: JobStore + EventOutbox + ?Sized,
+{
+    let before = new_job(JobKind::Export, "s1", None);
+    let before_id = before.id;
+    store.create_job(before, t0()).await.expect("create");
+    let cursor = lock(store, "crm").await;
+    cursor.commit().await.expect("commit");
+
+    let job = new_job(JobKind::Erase, "s2", None);
+    let id = job.id;
+    store.create_job(job, t0()).await.expect("create");
+    let mut cursor = lock(store, "crm").await;
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        events = cursor.next(100).await.expect("next");
+        if events.iter().any(|e| e.event.job == id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let created: Vec<JobId> = events.iter().map(|e| e.event.job).collect();
+    assert_eq!(
+        created.last(),
+        Some(&id),
+        "the later job is sent: {events:?}"
+    );
+    assert!(
+        created.iter().all(|job| *job == id || *job == before_id),
+        "nothing else is sent: {events:?}"
+    );
+    assert!(
+        events.windows(2).all(|w| w[0].position < w[1].position),
+        "in order"
+    );
+    let last = events.last().expect("an event").position;
+    cursor.advance(last).await.expect("advance");
+    cursor.commit().await.expect("commit");
+
+    let mut cursor = lock(store, "crm").await;
+    assert_eq!(
+        cursor.next(100).await.expect("next"),
+        Vec::new(),
+        "moved past"
+    );
+    cursor.commit().await.expect("commit");
+}
+
+/// One cursor per endpoint at a time; another endpoint is independent.
+pub async fn an_endpoint_is_held_by_one_cursor<S: EventOutbox + ?Sized>(store: &S) {
+    let first = lock(store, "crm").await;
+    assert!(
+        store
+            .lock_endpoint(&endpoint("crm"))
+            .await
+            .expect("lock")
+            .is_none(),
+        "a held endpoint is not handed out twice"
+    );
+    let other = lock(store, "billing").await;
+    first.commit().await.expect("commit");
+    let again = lock(store, "crm").await;
+    again.commit().await.expect("commit");
+    other.commit().await.expect("commit");
+}
+
+/// A deferred delivery comes due at its time, a given-up one never does, and a delivered one
+/// is gone.
+pub async fn deferred_deliveries_come_due_and_settle<S>(store: &S)
+where
+    S: JobStore + EventOutbox + ?Sized,
+{
+    let cursor = lock(store, "crm").await;
+    cursor.commit().await.expect("commit");
+    store
+        .create_job(new_job(JobKind::Export, "s1", None), t0())
+        .await
+        .expect("create");
+    let mut cursor = lock(store, "crm").await;
+    let events = next_events(cursor.as_mut(), 1).await;
+    assert_eq!(events.len(), 1);
+    let seq = events[0].event.seq;
+    let soon = t0() + Duration::from_secs(10);
+    cursor
+        .defer(seq, 1, Some(soon), "status 503")
+        .await
+        .expect("defer");
+    cursor.advance(events[0].position).await.expect("advance");
+    assert_eq!(cursor.due(t0(), 10).await.expect("due"), Vec::new());
+    let due = cursor.due(soon, 10).await.expect("due");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].event, events[0].event);
+    assert_eq!(due[0].attempts, 1);
+
+    cursor.defer(seq, 2, None, "gave up").await.expect("defer");
+    let much_later = t0() + Duration::from_hours(24);
+    assert_eq!(
+        cursor.due(much_later, 10).await.expect("due"),
+        Vec::new(),
+        "a given-up delivery is not retried"
+    );
+    cursor
+        .defer(seq, 3, Some(soon), "again")
+        .await
+        .expect("defer");
+    assert_eq!(cursor.due(soon, 10).await.expect("due").len(), 1);
+    cursor.delivered(seq).await.expect("delivered");
+    assert_eq!(cursor.due(much_later, 10).await.expect("due"), Vec::new());
+    cursor.commit().await.expect("commit");
 }
 
 /// Generates a `#[tokio::test]` per [`JobStore`](tabula_core::JobStore) check in
@@ -1328,6 +1489,22 @@ macro_rules! audit_store_conformance {
             an_erasure_leaves_its_trail,
             an_extension_and_a_failure_are_recorded,
             the_trail_sweeps_by_time
+        );
+    };
+}
+
+/// Generates a `#[tokio::test]` per [`EventOutbox`](tabula_core::EventOutbox) check in
+/// [`stores`](crate::stores).
+///
+/// The store must implement [`JobStore`] and [`EventOutbox`]. The argument is an expression,
+/// evaluated once per test, that yields a fresh, empty store; it may `.await`.
+#[macro_export]
+macro_rules! event_outbox_conformance {
+    ($fresh:expr) => {
+        $crate::job_store_conformance!(@each $fresh;
+            a_new_endpoint_starts_after_existing_events,
+            an_endpoint_is_held_by_one_cursor,
+            deferred_deliveries_come_due_and_settle
         );
     };
 }

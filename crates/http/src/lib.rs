@@ -24,6 +24,7 @@ mod reqwest_transport;
 mod settings;
 pub mod sources;
 mod transport;
+pub mod webhook;
 mod windows;
 
 pub use classify::{Endpoint, MAX_RETRY_AFTER, classify, retry_after};
@@ -36,6 +37,10 @@ pub use settings::{
     ApiSettings, DEFAULT_IDEMPOTENCY_HEADER, InvalidApiSettings, RateSettings, RetrySettings,
 };
 pub use transport::{BodyStream, Transport, TransportError, TransportErrorKind, full_body};
+pub use webhook::{
+    DispatchReport, InvalidWebhookSecret, InvalidWebhooks, WebhookDispatcher, WebhookEndpoint,
+    WebhookPolicy, WebhookSecret,
+};
 pub use windows::{MAX_WINDOWS, Window, time_windows};
 
 pub use http;
