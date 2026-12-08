@@ -765,7 +765,8 @@ async fn feed_after<S: RestrictionFeed + ?Sized>(
         changes = store
             .restriction_changes(tenant, after, 100)
             .await
-            .expect("changes");
+            .expect("changes")
+            .changes;
         if changes.len() >= at_least {
             break;
         }
@@ -802,7 +803,8 @@ where
         store
             .restriction_changes(None, cursor, 100)
             .await
-            .expect("changes"),
+            .expect("changes")
+            .changes,
         Vec::new(),
         "nothing is handed out twice"
     );
@@ -1519,6 +1521,75 @@ where
     );
 }
 
+/// Each write of one transaction leaves its own event, at its own time.
+pub async fn one_transaction_leaves_each_write_in_the_trail<S>(store: &S)
+where
+    S: RestrictionStore + AuditStore + ?Sized,
+{
+    let hour = time::Duration::HOUR;
+    let plain = new_restriction("r2", "ads.targeting", RestrictionBasis::Restriction);
+    let mut tx = store.begin().await.expect("begin");
+    let id = store
+        .restrict(tx.as_mut(), &plain, t0())
+        .await
+        .expect("restrict");
+    store
+        .schedule_lift(
+            tx.as_mut(),
+            id,
+            "dispute resolved",
+            t0() + time::Duration::DAY,
+            t0() + hour,
+        )
+        .await
+        .expect("schedule")
+        .expect("in force");
+    store
+        .lift(tx.as_mut(), id, "consent renewed", t0() + hour * 2)
+        .await
+        .expect("lift")
+        .expect("in force");
+    store.commit(tx).await.expect("commit");
+
+    let purpose = plain.purpose.clone();
+    let mut got: Vec<_> = store
+        .restriction_audit(id)
+        .await
+        .expect("audit")
+        .iter()
+        .map(|e| (e.at, serde_json::to_string(&e.action).expect("serializes")))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        expected(vec![
+            (
+                t0(),
+                AuditAction::RestrictionCreated {
+                    restriction: id,
+                    purpose: purpose.clone(),
+                    basis: RestrictionBasis::Restriction,
+                },
+            ),
+            (
+                t0() + hour,
+                AuditAction::RestrictionLiftScheduled {
+                    restriction: id,
+                    purpose: purpose.clone(),
+                    due: t0() + time::Duration::DAY,
+                },
+            ),
+            (
+                t0() + hour * 2,
+                AuditAction::RestrictionLifted {
+                    restriction: id,
+                    purpose,
+                },
+            ),
+        ])
+    );
+}
+
 fn endpoint(id: &str) -> EndpointId {
     EndpointId::new(id).expect("a valid endpoint id")
 }
@@ -1746,7 +1817,8 @@ macro_rules! audit_store_conformance {
             an_erasure_leaves_its_trail,
             an_extension_and_a_failure_are_recorded,
             the_trail_sweeps_by_time,
-            a_restriction_leaves_its_trail
+            a_restriction_leaves_its_trail,
+            one_transaction_leaves_each_write_in_the_trail
         );
     };
 }

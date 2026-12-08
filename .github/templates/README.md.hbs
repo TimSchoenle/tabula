@@ -170,13 +170,16 @@ A service whose data lives elsewhere cannot join. It has three ways in, from che
   pages of at most 10,000, ordered by id, for a batch job to exclude.
 - `RestrictionFeed::restriction_changes(tenant, after, limit)` hands out every restriction
   changed since a `RestrictionCursor`, as it now stands, in commit order: a consumer that
-  applies every page holds exactly the restrictions in force as of its last read. The cursor is
-  text (`txn.seq`), so the consumer keeps it next to its copy.
+  applies every page holds exactly the restrictions in force as of its last read. A page also
+  says whether it held committed changes back behind a transaction still running; such a read
+  has not reached the end. The cursor is text (`txn.seq`), so the consumer keeps it next to its
+  copy.
 - `RestrictionCache` keeps that copy in memory and answers `is_restricted` without a query. Call
-  `refresh` on a timer, and also on a `restriction.changed` webhook for faster updates. It
-  refuses to answer (`StaleRestrictions`) once its last complete refresh is older than the
-  `max_age` it was given, so a service that lost the store fails visibly instead of answering
-  from an old copy; treating that as restricted is the safe reading.
+  `refresh` on a timer, and also on a `restriction.changed` webhook for faster updates; a
+  refresh applies what it read all at once. The cache refuses to answer
+  (`RestrictionCacheError`) once its last complete refresh is older than the `max_age` it was
+  given, and for a tenant it does not copy, so a service that lost the store fails visibly
+  instead of answering from an old copy; treating a refusal as restricted is the safe reading.
 
 ### Subject identifiers and the erasure ledger
 

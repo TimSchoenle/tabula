@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT changed_txn, changed_seq, id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref FROM tabula.processing_restrictions WHERE ($1::text IS NULL OR tenant_id = $1) AND (changed_txn, changed_seq) > ($2, $3) AND changed_txn < pg_snapshot_xmin(pg_current_snapshot())::text::bigint ORDER BY changed_txn, changed_seq LIMIT $4",
+  "query": "SELECT changed_txn AS \"changed_txn!\", changed_seq AS \"changed_seq!\", id,\n                      tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at,\n                      lift_note, external_ref,\n                      changed_txn < pg_snapshot_xmin(pg_current_snapshot())::text::bigint\n                          AS \"ready!\"\n               FROM tabula.processing_restrictions\n               WHERE ($1::text IS NULL OR tenant_id = $1)\n                 AND (changed_txn, changed_seq) > ($2, $3)\n               ORDER BY changed_txn, changed_seq\n               LIMIT $4",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "changed_txn",
+        "name": "changed_txn!",
         "type_info": "Int8",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "changed_seq",
+        "name": "changed_seq!",
         "type_info": "Int8",
         "origin": {
           "Table": {
@@ -134,6 +134,12 @@
             "name": "external_ref"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "ready!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -156,8 +162,9 @@
       true,
       true,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "a2cc04d9bfefd54c4d599cc13c16792a634b3ac2dc2b653da65043c5093b37cf"
+  "hash": "5b0d1e26a13411494e3f6baf9e6f518a8db6a100f6decc2913086e161e1b0e04"
 }

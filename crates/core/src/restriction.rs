@@ -361,12 +361,24 @@ pub struct RestrictionChange {
     pub restriction: Restriction,
 }
 
+/// One read of a [`RestrictionFeed`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestrictionPage {
+    /// The changes, in order.
+    pub changes: Vec<RestrictionChange>,
+    /// Whether a change committed before this read sorts after `changes` but is held back,
+    /// because a transaction that began before it is still running. A short page that holds
+    /// changes back has not reached the end of the feed: read on later.
+    pub held_back: bool,
+}
+
 /// Every restriction change, in commit order, for a service that keeps a local copy.
 ///
 /// The feed holds the latest state of each restriction: one changed twice between two reads is
 /// returned once, as it stands, at the position of its last change. A change committed after a
 /// read never lands behind the cursor that read returned, so a consumer that applies every page
-/// in order holds exactly the restrictions in force as of its last read.
+/// in order holds exactly the restrictions in force as of its last read that was short and held
+/// nothing back.
 ///
 /// # Errors
 /// [`StoreError::Backend`] when storage fails, [`StoreError::Corrupt`] for a stored value that
@@ -380,7 +392,7 @@ pub trait RestrictionFeed: Send + Sync {
         tenant: Option<&TenantId>,
         after: Option<RestrictionCursor>,
         limit: u32,
-    ) -> Result<Vec<RestrictionChange>, StoreError>;
+    ) -> Result<RestrictionPage, StoreError>;
 }
 
 /// Checks a page size against [`MAX_RESTRICTION_PAGE`], for stores.
