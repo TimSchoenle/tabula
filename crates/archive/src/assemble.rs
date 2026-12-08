@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::{StreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use sha2::{Digest as _, Sha256};
 use tabula_core::{
     ArtifactId, BlobClass, BlobError, BlobKey, BlobStores, ByteStream, Clock, DeliveryFormat,
@@ -23,7 +23,9 @@ use crate::part::PartKey;
 use crate::plan::{self, PlannedPart};
 use crate::readme::{self, README_NAME};
 use crate::seal::{Sealer, context, sealed_len};
-use crate::zip::{DEFAULT_LEVEL, ZipOptions, ZipWriter, entry_bound};
+use crate::zip::{
+    DEFAULT_LEVEL, EncodedEntry, Encoding, EntryEncoder, ZipOptions, ZipWriter, entry_bound,
+};
 
 /// Sealed chunks buffered between the archive writer and the blob store.
 const CHANNEL_DEPTH: usize = 4;
@@ -32,6 +34,13 @@ const FLUSH_BYTES: usize = 64 * 1024;
 /// Smallest volume cap, in largest parts.
 const MIN_PARTS_PER_VOLUME: u64 = 4;
 
+/// Most parts one volume compresses at once.
+pub const MAX_PARALLEL_ENTRIES: u32 = 64;
+/// The default memory ceiling of compression, [`ArchiveConfig::with_parallel_compression`].
+pub const DEFAULT_COMPRESSION_MEMORY: u64 = 64 * 1024 * 1024;
+/// Memory each part being compressed needs at least: its input batch and one queued chunk.
+const MEMORY_PER_ENTRY: u64 = 2 * DEFLATE_BATCH as u64;
+
 /// Settings of every archive a host writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveConfig {
@@ -39,6 +48,17 @@ pub struct ArchiveConfig {
     volume_max_bytes: u64,
     compression_level: u32,
     format: DeliveryFormat,
+    parallel_entries: u32,
+    compression_memory: u64,
+}
+
+/// How a volume's parts are compressed side by side.
+#[derive(Clone, Copy, Debug)]
+struct Parallel {
+    /// Parts compressed at once.
+    entries: usize,
+    /// Encoded chunks of about [`DEFLATE_BATCH`] each that a part waiting its turn may queue.
+    queue: usize,
 }
 
 /// Error returned for archive settings that cannot work.
@@ -57,6 +77,17 @@ pub enum InvalidArchiveConfig {
         /// The rejected cap.
         cap: u64,
         /// The smallest accepted cap.
+        minimum: u64,
+    },
+    /// The number of parts compressed at once is 0 or above [`MAX_PARALLEL_ENTRIES`].
+    #[error("parallel entries {0} is outside 1..={MAX_PARALLEL_ENTRIES}")]
+    ParallelEntries(u32),
+    /// The memory ceiling cannot hold the parts compressed at once.
+    #[error("a compression memory of {memory} bytes is below {minimum}, 2 MiB per parallel entry")]
+    CompressionMemory {
+        /// The rejected ceiling.
+        memory: u64,
+        /// The smallest accepted ceiling.
         minimum: u64,
     },
 }
@@ -90,7 +121,64 @@ impl ArchiveConfig {
             volume_max_bytes,
             compression_level: DEFAULT_LEVEL,
             format: DeliveryFormat::Sealed,
+            parallel_entries: 1,
+            compression_memory: DEFAULT_COMPRESSION_MEMORY,
         })
+    }
+
+    /// Compresses up to `entries` parts of a volume at once, each on its own blocking thread,
+    /// within about `memory` bytes. The default, 1 entry, compresses one part after the other.
+    ///
+    /// DEFLATE is nearly all of assembly's CPU time, so a volume of several parts assembles up
+    /// to `entries` times faster on as many cores. The output is the same archive either way:
+    /// parts keep their order. The part being appended streams straight into the volume; a part
+    /// compressed ahead of its turn queues its output and stops once its share of `memory` is
+    /// full, so memory stays bounded however large the parts are. `memory` covers each part's
+    /// 1 MiB input batch and its queued output; DEFLATE's own state, a few hundred KiB per
+    /// part, comes on top. Assembly runs on the runtime's blocking pool, whose size caps the
+    /// threads actually used.
+    ///
+    /// # Errors
+    /// [`InvalidArchiveConfig::ParallelEntries`] for 0 or more than [`MAX_PARALLEL_ENTRIES`]
+    /// entries, [`InvalidArchiveConfig::CompressionMemory`] for less than 2 MiB per entry.
+    pub fn with_parallel_compression(
+        mut self,
+        entries: u32,
+        memory: u64,
+    ) -> Result<Self, InvalidArchiveConfig> {
+        if !(1..=MAX_PARALLEL_ENTRIES).contains(&entries) {
+            return Err(InvalidArchiveConfig::ParallelEntries(entries));
+        }
+        let minimum = MEMORY_PER_ENTRY * u64::from(entries);
+        if memory < minimum {
+            return Err(InvalidArchiveConfig::CompressionMemory { memory, minimum });
+        }
+        self.parallel_entries = entries;
+        self.compression_memory = memory;
+        Ok(self)
+    }
+
+    /// Parts of a volume compressed at once.
+    #[must_use]
+    pub const fn parallel_entries(&self) -> u32 {
+        self.parallel_entries
+    }
+
+    /// About how much memory compression may hold, in bytes.
+    #[must_use]
+    pub const fn compression_memory(&self) -> u64 {
+        self.compression_memory
+    }
+
+    fn parallel(&self) -> Parallel {
+        let entries = u64::from(self.parallel_entries.max(1));
+        // Each part keeps one batch of input; the rest of its share is queued output.
+        let share = self.compression_memory / entries;
+        let queue = (share.saturating_sub(DEFLATE_BATCH as u64) / DEFLATE_BATCH as u64).max(1);
+        Parallel {
+            entries: usize::try_from(entries).unwrap_or(1),
+            queue: usize::try_from(queue).unwrap_or(1),
+        }
     }
 
     /// Sets how volumes are packaged. [`DeliveryFormat::Sealed`], the default, seals each volume
@@ -184,6 +272,9 @@ pub enum ArchiveError {
     /// The blob store stopped reading the volume; its own error says why.
     #[error("the blob writer stopped")]
     WriterStopped,
+    /// A part's compression stopped before its entry was finished; its own error says why.
+    #[error("a part's compression stopped")]
+    CompressorStopped,
 }
 
 impl From<ArchiveError> for SectionError {
@@ -327,7 +418,7 @@ pub async fn assemble(
         written.push(
             write_volume(
                 job,
-                (config.zip_options(), config.format),
+                config,
                 volume,
                 &contents,
                 (blobs, part_key.as_ref()),
@@ -439,7 +530,7 @@ impl Written {
 
 async fn write_volume(
     job: ArchiveJob<'_>,
-    (options, format): (ZipOptions, DeliveryFormat),
+    config: &ArchiveConfig,
     volume: u32,
     contents: &Contents<'_>,
     (blobs, part_key): (&BlobStores, Option<&PartKey>),
@@ -450,7 +541,8 @@ async fn write_volume(
         .map_err(ArchiveError::Blob)?;
     let id = ArtifactId::new();
     let prefix = artifact_prefix(job.job, job.lease).map_err(|e| ArchiveError::Blob(e.into()))?;
-    let mut zip = ZipWriter::new(job.as_of, options);
+    let format = config.format;
+    let mut zip = ZipWriter::new(job.as_of, config.zip_options());
     let (wrapped_key, sealer, key) = if format == DeliveryFormat::AesZip {
         let secret = generate_password();
         let wrapped_key = keys
@@ -481,7 +573,14 @@ async fn write_volume(
             sha256: Sha256::new(),
             bytes: 0,
         };
-        let result = write_contents(zip, contents, (blobs, part_key), &mut sink).await;
+        let result = write_contents(
+            zip,
+            contents,
+            (blobs, part_key),
+            config.parallel(),
+            &mut sink,
+        )
+        .await;
         match result {
             Ok(()) => sink.finish().await,
             Err(err) => {
@@ -598,118 +697,96 @@ async fn write_contents(
     zip: ZipWriter,
     contents: &Contents<'_>,
     source: (&BlobStores, Option<&PartKey>),
+    parallel: Parallel,
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
+    let encoding = zip.encoding().clone();
     let mut archive = Archive::new(zip);
     for (name, data) in [
         (MANIFEST_NAME, contents.manifest),
         (README_NAME, contents.readme.as_bytes()),
     ] {
         archive.begin(name, len(data))?;
-        archive.write(data, sink).await?;
-        archive.end(sink).await?;
+        let mut bytes = Vec::new();
+        let mut encoder = encoding.encoder(&mut bytes);
+        encoder.write(data, &mut bytes)?;
+        let entry = encoder.finish(&mut bytes)?;
+        archive.data(&bytes, sink).await?;
+        archive.end(entry)?;
     }
+
+    // Each part is compressed by its own task, up to `parallel.entries` at once, into a queue of
+    // at most `parallel.queue` chunks; the archive takes the parts' queues in order. The part at
+    // the head is drained as it is compressed, so it never waits on the others, and a part behind
+    // it stops once its queue is full: memory stays bounded however large the parts are.
+    let mut queues = Vec::with_capacity(contents.parts.len());
+    let mut compressors = Vec::with_capacity(contents.parts.len());
     for planned in &contents.parts {
-        write_part(planned, source, &mut archive, sink).await?;
+        let (tx, rx) = mpsc::channel(parallel.queue);
+        queues.push(rx);
+        compressors.push(compress_part(planned, source, &encoding, tx));
     }
+    let compress = stream::iter(compressors)
+        .buffer_unordered(parallel.entries)
+        .try_for_each(|()| std::future::ready(Ok(())));
+    let append = async {
+        for (planned, queue) in contents.parts.iter().zip(queues) {
+            archive.begin(&planned.path, planned.part.record.bytes)?;
+            let entry = drain(queue, &mut archive, sink).await?;
+            archive.end(entry)?;
+        }
+        Ok::<_, ArchiveError>(archive)
+    };
+    // The appender ends on its own when a compressor fails (its queue closes), and every
+    // compressor ends once the appender is gone (its queue's receiver drops), so joining both
+    // cannot hang. Whichever failed first is the cause: the appender's `CompressorStopped` is the
+    // echo of a compressor's error, and a compressor that could not send is the echo of the
+    // appender's.
+    let (compressed, appended) = futures::future::join(compress, append).await;
+    let archive = match (compressed, appended) {
+        (Ok(()), Ok(archive)) => archive,
+        (_, Err(err)) if !matches!(err, ArchiveError::CompressorStopped) => return Err(err),
+        (Err(err), _) | (Ok(()), Err(err)) => return Err(err),
+    };
     archive.finish(sink).await
+}
+
+/// What a part's compressor sends the archive: a chunk of encoded data, then the entry's
+/// descriptor fields.
+enum Encoded {
+    Data(Vec<u8>),
+    Done(EncodedEntry),
+}
+
+/// Appends a part's encoded chunks as they arrive and returns its descriptor fields.
+async fn drain(
+    mut queue: mpsc::Receiver<Encoded>,
+    archive: &mut Archive,
+    sink: &mut VolumeSink,
+) -> Result<EncodedEntry, ArchiveError> {
+    while let Some(message) = queue.recv().await {
+        match message {
+            Encoded::Data(chunk) => archive.data(&chunk, sink).await?,
+            Encoded::Done(entry) => return Ok(entry),
+        }
+    }
+    // The compressor stopped without finishing; its own error is reported instead of this.
+    Err(ArchiveError::CompressorStopped)
 }
 
 /// Input gathered before it is compressed: large enough that moving the work to a blocking
 /// thread costs little next to the work itself.
 const DEFLATE_BATCH: usize = 1024 * 1024;
 
-/// The archive being written. DEFLATE is nearly all of assembly's CPU time, so each batch is
-/// compressed on a blocking thread rather than on the runtime's workers, which would otherwise
-/// stall every other task they run for the length of an export.
-struct Archive {
-    /// The writer and its output, lent to the blocking thread while a batch compresses; `None`
-    /// only if that thread panicked.
-    state: Option<(ZipWriter, Vec<u8>)>,
-    batch: Vec<u8>,
-}
-
-impl Archive {
-    fn new(zip: ZipWriter) -> Self {
-        Self {
-            state: Some((zip, Vec::new())),
-            batch: Vec::with_capacity(DEFLATE_BATCH),
-        }
-    }
-
-    fn state(&mut self) -> io::Result<&mut (ZipWriter, Vec<u8>)> {
-        self.state.as_mut().ok_or_else(lost)
-    }
-
-    fn begin(&mut self, name: &str, size: u64) -> io::Result<()> {
-        let (zip, out) = self.state()?;
-        zip.begin(name, size, out)
-    }
-
-    /// Adds data to the open entry, compressing once a batch is full.
-    async fn write(&mut self, mut data: &[u8], sink: &mut VolumeSink) -> Result<(), ArchiveError> {
-        while !data.is_empty() {
-            let room = DEFLATE_BATCH - self.batch.len();
-            let (now, rest) = data.split_at(room.min(data.len()));
-            self.batch.extend_from_slice(now);
-            data = rest;
-            if self.batch.len() == DEFLATE_BATCH {
-                self.deflate(sink).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Compresses what the batch holds on a blocking thread, then passes on full output.
-    async fn deflate(&mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
-        if self.batch.is_empty() {
-            return Ok(());
-        }
-        let (mut zip, mut out) = self.state.take().ok_or_else(lost)?;
-        let mut batch = std::mem::take(&mut self.batch);
-        let (zip, out, batch, written) = tokio::task::spawn_blocking(move || {
-            let written = zip.write(&batch, &mut out);
-            batch.clear();
-            (zip, out, batch, written)
-        })
-        .await
-        .map_err(|_| io::Error::other("the compression thread panicked"))?;
-        self.state = Some((zip, out));
-        self.batch = batch;
-        written?;
-        let (_, out) = self.state()?;
-        if out.len() >= FLUSH_BYTES {
-            sink.send(out).await?;
-        }
-        Ok(())
-    }
-
-    async fn end(&mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
-        self.deflate(sink).await?;
-        let (zip, out) = self.state()?;
-        zip.end(out)?;
-        Ok(())
-    }
-
-    async fn finish(mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
-        self.deflate(sink).await?;
-        let (zip, mut out) = self.state.take().ok_or_else(lost)?;
-        zip.finish(&mut out)?;
-        sink.send(&mut out).await
-    }
-}
-
-fn lost() -> io::Error {
-    io::Error::other("the archive was lost to a failed compression")
-}
-
-/// Copies a part into the archive, checking it against its record on the way: the manifest
-/// vouches for these bytes.
-async fn write_part(
+/// Reads a part, checks it against its record, and compresses it batch by batch on blocking
+/// threads, sending the encoded chunks to the archive. DEFLATE is nearly all of assembly's CPU
+/// time, so it stays off the runtime's workers, which would otherwise stall every other task
+/// they run for the length of an export.
+async fn compress_part(
     planned: &PlannedPart<'_>,
     (blobs, part_key): (&BlobStores, Option<&PartKey>),
-    archive: &mut Archive,
-    sink: &mut VolumeSink,
+    encoding: &Encoding,
+    queue: mpsc::Sender<Encoded>,
 ) -> Result<(), ArchiveError> {
     let record = &planned.part.record;
     let key = blob_key(record.blob_key.clone())?;
@@ -726,25 +803,121 @@ async fn write_part(
     };
     let mut sha256 = Sha256::new();
     let mut read = 0u64;
-    archive.begin(&planned.path, record.bytes)?;
-    while let Some(chunk) = body.next().await {
-        // A part that fails to authenticate is not the one recorded.
-        let chunk = chunk.map_err(|err| match err.kind() {
-            io::ErrorKind::InvalidData => ArchiveError::PartMismatch,
-            _ => ArchiveError::Write(err),
-        })?;
-        read = read.saturating_add(len(&chunk));
-        if read > record.bytes {
-            return Err(ArchiveError::PartMismatch);
+    let mut out = Vec::new();
+    let mut encoder = Some(encoding.encoder(&mut out));
+    let mut batch = Vec::with_capacity(DEFLATE_BATCH);
+    loop {
+        let chunk = body.next().await;
+        if let Some(chunk) = chunk {
+            // A part that fails to authenticate is not the one recorded.
+            let chunk = chunk.map_err(|err| match err.kind() {
+                io::ErrorKind::InvalidData => ArchiveError::PartMismatch,
+                _ => ArchiveError::Write(err),
+            })?;
+            read = read.saturating_add(len(&chunk));
+            if read > record.bytes {
+                return Err(ArchiveError::PartMismatch);
+            }
+            sha256.update(&chunk);
+            let mut data = &chunk[..];
+            while !data.is_empty() {
+                let room = DEFLATE_BATCH - batch.len();
+                let (now, rest) = data.split_at(room.min(data.len()));
+                batch.extend_from_slice(now);
+                data = rest;
+                if batch.len() == DEFLATE_BATCH {
+                    deflate(&mut encoder, &mut batch, &mut out).await?;
+                    send(&queue, Encoded::Data(std::mem::take(&mut out))).await?;
+                }
+            }
+        } else {
+            deflate(&mut encoder, &mut batch, &mut out).await?;
+            let encoder = encoder.take().ok_or_else(lost)?;
+            let entry = encoder.finish(&mut out)?;
+            if read != record.bytes || hex(sha256.finalize().as_ref()) != record.sha256 {
+                return Err(ArchiveError::PartMismatch);
+            }
+            send(&queue, Encoded::Data(out)).await?;
+            return send(&queue, Encoded::Done(entry)).await;
         }
-        sha256.update(&chunk);
-        archive.write(&chunk, sink).await?;
     }
-    archive.end(sink).await?;
-    if read != record.bytes || hex(sha256.finalize().as_ref()) != record.sha256 {
-        return Err(ArchiveError::PartMismatch);
+}
+
+/// Compresses what `batch` holds on a blocking thread, appending the output to `out`.
+async fn deflate(
+    encoder: &mut Option<EntryEncoder>,
+    batch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), ArchiveError> {
+    if batch.is_empty() {
+        return Ok(());
     }
+    let mut taken = encoder.take().ok_or_else(lost)?;
+    let mut input = std::mem::take(batch);
+    let mut output = std::mem::take(out);
+    let (taken, input, output, written) = tokio::task::spawn_blocking(move || {
+        let written = taken.write(&input, &mut output);
+        input.clear();
+        (taken, input, output, written)
+    })
+    .await
+    .map_err(|_| io::Error::other("the compression thread panicked"))?;
+    *encoder = Some(taken);
+    *batch = input;
+    *out = output;
+    written?;
     Ok(())
+}
+
+async fn send(queue: &mpsc::Sender<Encoded>, message: Encoded) -> Result<(), ArchiveError> {
+    if matches!(&message, Encoded::Data(chunk) if chunk.is_empty()) {
+        return Ok(());
+    }
+    queue
+        .send(message)
+        .await
+        .map_err(|_| ArchiveError::WriterStopped)
+}
+
+/// The archive being written: the writer and the output not yet sent on.
+struct Archive {
+    zip: ZipWriter,
+    out: Vec<u8>,
+}
+
+impl Archive {
+    fn new(zip: ZipWriter) -> Self {
+        Self {
+            zip,
+            out: Vec::new(),
+        }
+    }
+
+    fn begin(&mut self, name: &str, size: u64) -> io::Result<()> {
+        self.zip.begin(name, size, &mut self.out)
+    }
+
+    /// Appends encoded data of the open entry, passing on full output.
+    async fn data(&mut self, data: &[u8], sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        self.zip.data(data, &mut self.out)?;
+        if self.out.len() >= FLUSH_BYTES {
+            sink.send(&mut self.out).await?;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, entry: EncodedEntry) -> io::Result<()> {
+        self.zip.end(entry, &mut self.out)
+    }
+
+    async fn finish(mut self, sink: &mut VolumeSink) -> Result<(), ArchiveError> {
+        self.zip.finish(&mut self.out)?;
+        sink.send(&mut self.out).await
+    }
+}
+
+fn lost() -> io::Error {
+    io::Error::other("the entry was lost to a failed compression")
 }
 
 /// Lowercase hex of `bytes`.
@@ -866,6 +1039,8 @@ pub(crate) mod tests {
         /// were sealed has.
         part_key: Option<(PartKey, WrappedKey)>,
         format: DeliveryFormat,
+        /// Parts compressed at once, and the memory they share.
+        parallel: (u32, u64),
     }
 
     const JOB: u128 = 7;
@@ -890,6 +1065,7 @@ pub(crate) mod tests {
                 blobs,
                 part_key: None,
                 format: DeliveryFormat::Sealed,
+                parallel: (1, DEFAULT_COMPRESSION_MEMORY),
             }
         }
 
@@ -938,7 +1114,11 @@ pub(crate) mod tests {
                 volume_max_bytes: cap,
                 compression_level: DEFAULT_LEVEL,
                 format: self.format,
-            };
+                parallel_entries: 1,
+                compression_memory: DEFAULT_COMPRESSION_MEMORY,
+            }
+            .with_parallel_compression(self.parallel.0, self.parallel.1)
+            .expect("parallel settings");
             let job = ArchiveJob {
                 job: JobId::from_uuid(uuid::Uuid::from_u128(JOB)),
                 lease: LeaseId::new(),
@@ -1154,6 +1334,96 @@ pub(crate) mod tests {
             .await
             .expect_err("missing part");
         assert_eq!(SectionError::from(err).kind, SectionErrorKind::Permanent);
+    }
+
+    /// Pins parallel compression: parts compressed side by side make the same archive, byte
+    /// for byte, as one after the other, including parts larger than a part's queue share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_compression_writes_the_same_archive() {
+        let mut scratch = Scratch::new();
+        let registry = registry([TestSection::new("profile")]);
+        let mut parts = Vec::new();
+        for (seq, size) in [
+            (0, 3 << 20),
+            (1, 10),
+            (2, 5 << 20),
+            (3, 70_000),
+            (4, 2 << 20),
+        ] {
+            parts.push(scratch.part("profile", seq, noise(seq + 1, size)).await);
+        }
+        let mut archives = Vec::new();
+        // One after the other; four at once in the least memory they accept, so parts behind
+        // the head fill their one-chunk queue and wait; and more entries than parts.
+        for parallel in [
+            (1, DEFAULT_COMPRESSION_MEMORY),
+            (4, 8 << 20),
+            (16, 64 << 20),
+        ] {
+            scratch.parallel = parallel;
+            let artifacts = scratch
+                .assemble(1 << 30, &registry, &parts)
+                .await
+                .expect("assemble");
+            assert_eq!(artifacts.len(), 1);
+            archives.push(scratch.open(&artifacts[0]).await);
+        }
+        assert!(archives.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(
+            read_entry(&archives[1], "sections/profile/part-00003.ndjson"),
+            noise(3, 5 << 20)
+        );
+    }
+
+    /// A part that fails while others compress fails the volume with its own error, not with
+    /// the appender's echo of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_part_among_parallel_ones_reports_its_own_error() {
+        let mut scratch = Scratch::new();
+        scratch.parallel = (4, DEFAULT_COMPRESSION_MEMORY);
+        let registry = registry([TestSection::new("profile")]);
+        let mut parts = Vec::new();
+        for seq in 0..4 {
+            parts.push(scratch.part("profile", seq, noise(seq + 1, 2 << 20)).await);
+        }
+        parts[2].record.blob_key.push_str(".gone");
+        let result = scratch.assemble(1 << 30, &registry, &parts).await;
+        assert!(
+            matches!(result, Err(ArchiveError::MissingPart)),
+            "{result:?}"
+        );
+        parts[2] = scratch.part("profile", 2, noise(3, 2 << 20)).await;
+        parts[3].record.sha256 = "0".repeat(64);
+        let result = scratch.assemble(1 << 30, &registry, &parts).await;
+        assert!(
+            matches!(result, Err(ArchiveError::PartMismatch)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_settings_are_checked_and_shared_out() {
+        let config = ArchiveConfig::new("host", 1 << 30, 1 << 20).expect("config");
+        assert_eq!(
+            config.clone().with_parallel_compression(0, 1 << 30),
+            Err(InvalidArchiveConfig::ParallelEntries(0))
+        );
+        assert_eq!(
+            config.clone().with_parallel_compression(65, 1 << 30),
+            Err(InvalidArchiveConfig::ParallelEntries(65))
+        );
+        assert_eq!(
+            config.clone().with_parallel_compression(4, (8 << 20) - 1),
+            Err(InvalidArchiveConfig::CompressionMemory {
+                memory: (8 << 20) - 1,
+                minimum: 8 << 20
+            })
+        );
+        let parallel = config
+            .with_parallel_compression(4, 64 << 20)
+            .expect("valid")
+            .parallel();
+        assert_eq!((parallel.entries, parallel.queue), (4, 15));
     }
 
     /// Pins zip-slip: a section name that is not a plain identifier must never become a path.

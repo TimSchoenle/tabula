@@ -69,7 +69,7 @@ fn four_parts_at(level: u32) -> (Export, u32) {
 // toggles collection per thread, so the compressor's entry point is a second toggle.
 #[library_benchmark(
     config = LibraryBenchmarkConfig::default()
-        .tool(Callgrind::with_args(["--toggle-collect=<tabula_archive::zip::ZipWriter>::write"]))
+        .tool(Callgrind::with_args(["--toggle-collect=<tabula_archive::zip::EntryEncoder>::write"]))
 )]
 #[bench::level_1(args = (1), setup = four_parts_at, teardown = discard)]
 #[bench::level_6(args = (6), setup = four_parts_at, teardown = discard)]

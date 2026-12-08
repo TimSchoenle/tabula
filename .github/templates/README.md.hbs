@@ -314,7 +314,7 @@ host's keys. tabula never depends on terrace-config itself.
 | `SweeperConfig` | runtime | `interval` and `orphan_grace` are required. |
 | `PgStoreConfig` | store-pg | Every field has a default. |
 | `BlobStoreSettings` | blob | One store: `backend` plus its section (`root`, `s3`, `gcs`, `azure`); `open` builds it. |
-| `ArchiveSettings` | archive | Volume prefix, size cap, compression level; `into_config` takes the part size. |
+| `ArchiveSettings` | archive | Volume prefix, size cap, compression level, parts compressed at once and their memory ceiling; `into_config` takes the part size. |
 | `Terms` | archive | Volume lifetime and download count. |
 | `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
 | `ApiSettings` | http | A processor API: base URL, timeout, body limit, rate, retries. |

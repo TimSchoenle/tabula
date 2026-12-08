@@ -31,6 +31,6 @@ pull request's base and fails a bench whose instruction count grows by more than
 - `ticket_digest`: a download ticket's digest under SHA-256 and under HMAC-SHA-256.
 
 Assembly compresses on Tokio's blocking pool. Callgrind toggles collection per thread, so the
-`assemble` bench adds the compressor (`ZipWriter::write`) as a second entry point; without it
+`assemble` bench adds the compressor (`EntryEncoder::write`) as a second entry point; without it
 the counts would leave out the compression. In the gungraun benches, setup and the drop of
 whatever setup built happen outside the measurement (`teardown = discard`).

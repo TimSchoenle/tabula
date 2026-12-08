@@ -58,6 +58,11 @@ mod configured {
         let settings: ArchiveSettings =
             serde_json::from_str(r#"{"prefix":"acme","volume_max_bytes":4096}"#).expect("reads");
         assert_eq!(settings.compression_level, 6);
+        assert_eq!(settings.parallel_entries, 1);
+        assert_eq!(
+            settings.compression_memory,
+            tabula_archive::DEFAULT_COMPRESSION_MEMORY
+        );
         assert!(settings.clone().into_config(1_024).is_ok());
         assert!(settings.into_config(1_025).is_err(), "below four parts");
         let level: ArchiveSettings = serde_json::from_str(
@@ -65,6 +70,14 @@ mod configured {
         )
         .expect("reads");
         assert!(level.into_config(1).is_err(), "level above 9");
+        let parallel: ArchiveSettings = serde_json::from_str(
+            r#"{"prefix":"acme","volume_max_bytes":4096,"parallel_entries":4,"compression_memory":1048576}"#,
+        )
+        .expect("reads");
+        assert!(
+            parallel.into_config(1).is_err(),
+            "less than 2 MiB per entry"
+        );
     }
 
     #[test]
