@@ -30,7 +30,7 @@ pull request's base and fails a bench whose instruction count grows by more than
   criterion): what serving a resumed download costs.
 - `ticket_digest`: a download ticket's digest under SHA-256 and under HMAC-SHA-256.
 
-Assembly compresses on Tokio's blocking pool. Callgrind toggles collection per thread, so the
-`assemble` bench adds the compressor (`EntryEncoder::write`) as a second entry point; without it
-the counts would leave out the compression. In the gungraun benches, setup and the drop of
+Assembly compresses every entry, parts and metadata alike, on Tokio's blocking pool. Callgrind
+toggles collection per thread, so the `assemble` bench adds the compressor (`EntryEncoder::write`)
+as a second entry point; without it the counts would leave out the compression. In the gungraun benches, setup and the drop of
 whatever setup built happen outside the measurement (`teardown = discard`).
