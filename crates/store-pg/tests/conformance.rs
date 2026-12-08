@@ -45,3 +45,9 @@ mod catalog {
 
     tabula_testkit::section_catalog_conformance!(store().await);
 }
+
+mod holds {
+    use super::store;
+
+    tabula_testkit::legal_hold_conformance!(store().await);
+}

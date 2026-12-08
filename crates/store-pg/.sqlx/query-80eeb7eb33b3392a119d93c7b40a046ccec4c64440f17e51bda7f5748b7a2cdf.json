@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tabula.erasure_exemptions WHERE job_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "80eeb7eb33b3392a119d93c7b40a046ccec4c64440f17e51bda7f5748b7a2cdf"
+}

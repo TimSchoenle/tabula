@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT section, hold_id, basis FROM tabula.erasure_exemptions WHERE job_id = $1 ORDER BY section",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "section",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_exemptions",
+            "name": "section"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hold_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_exemptions",
+            "name": "hold_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "basis",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.erasure_exemptions",
+            "name": "basis"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c65cbd21b7fd989f818f213c7fe510d21ecc3fce1ac4a39ab5f8378a0c08fbf0"
+}

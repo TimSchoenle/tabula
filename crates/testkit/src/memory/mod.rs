@@ -16,6 +16,7 @@ mod artifacts;
 mod audit;
 mod blob;
 mod catalog;
+mod holds;
 mod outbox;
 mod restrictions;
 
@@ -39,6 +40,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 pub use blob::MemoryBlobStore;
+pub use holds::MemoryHoldTx;
 pub use restrictions::MemoryRestrictionTx;
 
 use artifacts::Artifact;
@@ -230,6 +232,9 @@ struct State {
     retries: BTreeMap<(String, u64), outbox::Deferred>,
     /// The section catalog, by name.
     sections: BTreeMap<String, tabula_core::CatalogEntry>,
+    /// Legal holds, by id, and the sections each erasure left for them, by job.
+    holds: BTreeMap<tabula_core::HoldId, tabula_core::LegalHold>,
+    exemptions: BTreeMap<JobId, Vec<tabula_core::Exemption>>,
 }
 
 #[derive(Debug)]

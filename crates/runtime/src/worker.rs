@@ -1,17 +1,18 @@
 //! The worker loop: claim within the profile, run each task under a heartbeat, settle, shut down.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
     BlobClass, BlobError, BlobKey, BlobStores, ClaimedTask, Clock, Completion, EraseContext,
-    ErasePolicy, ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart, JobStore,
-    KeyProvider, LeaseId, LedgerEntry, LedgerKey, Namespace, NewArtifact, NewTask, PlaceRequest,
-    PlanContext, ProfileError, ResolveContext, Section, SectionEraser, SectionError,
-    SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef,
-    SubjectResolver, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile, artifact_prefix,
+    ErasePolicy, Exemption, ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobKind, JobPart,
+    JobStore, KeyProvider, LeaseId, LedgerEntry, LedgerKey, LegalHoldStore, Namespace, NewArtifact,
+    NewTask, PlaceRequest, PlanContext, ProfileError, ResolveContext, Section, SectionEraser,
+    SectionError, SectionErrorKind, SectionRegistry, Settle, StoreError, StoreTx,
+    SubjectIdentifiers, SubjectRef, SubjectResolver, TaskClass, TaskId, TaskPhase, WorkerId,
+    WorkerProfile, artifact_prefix,
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
@@ -441,6 +442,7 @@ struct Inner {
     part_keys: Option<Arc<dyn KeyProvider>>,
     resolver: Option<Arc<dyn SubjectResolver>>,
     ledger: Option<Arc<LedgerKey>>,
+    holds: Option<Arc<dyn LegalHoldStore>>,
     plan_gate: Option<Arc<dyn PlanGate>>,
 }
 
@@ -495,6 +497,7 @@ impl Worker {
                 part_keys: None,
                 resolver: None,
                 ledger: None,
+                holds: None,
                 plan_gate: None,
             },
         }
@@ -534,6 +537,18 @@ impl Worker {
     #[must_use]
     pub fn with_erasure_ledger(mut self, key: Arc<LedgerKey>) -> Self {
         self.inner.ledger = Some(key);
+        self
+    }
+
+    /// Honours legal holds (Art. 17(3) GDPR) when an erasure is planned. A hold on every section
+    /// fails the erasure before anything is deleted, naming the hold; a hold on some sections
+    /// leaves them, and every section that must be erased after one of them, in place, and
+    /// records each as an [`Exemption`](tabula_core::Exemption) of the job. A held section
+    /// removed by a cascade fails the erasure: the cascade would remove it anyway. Without a hold
+    /// store every erasure erases every section.
+    #[must_use]
+    pub fn with_legal_holds(mut self, holds: Arc<dyn LegalHoldStore>) -> Self {
+        self.inner.holds = Some(holds);
         self
     }
 
@@ -1176,7 +1191,7 @@ impl Inner {
                 }
                 Ok(Completion::default())
             }
-            TaskPhase::Verify => Ok(self.plan_verification()),
+            TaskPhase::Verify => self.plan_verification(task).await,
             TaskPhase::SectionVerify => {
                 let section = self.section_of(task)?;
                 let eraser = self.eraser_for(section.name())?;
@@ -1474,13 +1489,21 @@ impl Inner {
             .flatten()
             .map(|name| self.section_for(name))
             .collect::<Result<Vec<_>, _>>()?;
+        let exemptions = self.exemptions_for(subject).await?;
         let identifiers = self.resolve(task, &erased, cancel).await?;
         self.end_exports(subject).await?;
+        if let Some(holds) = &self.holds {
+            let list: Vec<Exemption> = exemptions.values().cloned().collect();
+            holds
+                .record_exemptions(task.job_id, &list, self.clock.now())
+                .await
+                .map_err(|e| store_failure(&e))?;
+        }
         let mut next = Vec::new();
         for (level, names) in self.registry.erase_levels().iter().enumerate() {
             let level = u32::try_from(level)
                 .map_err(|_| SectionError::permanent("too many erase levels"))?;
-            for name in names {
+            for name in names.iter().filter(|name| !exemptions.contains_key(*name)) {
                 next.push(NewTask {
                     id: TaskId::new(),
                     phase: TaskPhase::Erase,
@@ -1506,13 +1529,95 @@ impl Inner {
         })
     }
 
+    /// The sections the subject's active legal holds keep, each with the hold that keeps it:
+    /// the held sections, then every section that must be erased after a held one, until none
+    /// is added. Fails permanently for a hold on every section, and for a held section removed
+    /// by a cascade.
+    async fn exemptions_for(
+        &self,
+        subject: &SubjectRef,
+    ) -> Result<BTreeMap<String, Exemption>, SectionError> {
+        let Some(store) = &self.holds else {
+            return Ok(BTreeMap::new());
+        };
+        let holds = store
+            .active_holds(subject, self.clock.now())
+            .await
+            .map_err(|e| store_failure(&e))?;
+        if let Some(hold) = holds.iter().find(|hold| hold.covers_all()) {
+            return Err(SectionError::permanent(format!(
+                "the subject is under legal hold {} ({}); nothing was erased",
+                hold.id, hold.basis
+            )));
+        }
+        let mut exempt = BTreeMap::new();
+        for hold in &holds {
+            // A section without an eraser has nothing erased and needs no exemption.
+            let held = self
+                .registry
+                .iter()
+                .filter(|s| hold.covers(s.name()) && self.registry.eraser(s.name()).is_some());
+            for section in held {
+                if matches!(section.erase_policy(), ErasePolicy::Cascade) {
+                    return Err(SectionError::permanent(format!(
+                        "legal hold {} keeps section {}, which a cascade removes with another \
+                         section; hold every section, or the section it cascades from",
+                        hold.id,
+                        section.name()
+                    )));
+                }
+                exempt
+                    .entry(section.name().to_owned())
+                    .or_insert_with(|| Exemption {
+                        section: section.name().to_owned(),
+                        hold: hold.id,
+                        basis: hold.basis,
+                    });
+            }
+        }
+        // A section erased after a held one would remove or orphan what the hold keeps.
+        loop {
+            let added: Vec<Exemption> = self
+                .registry
+                .erase_levels()
+                .iter()
+                .flatten()
+                .filter(|name| !exempt.contains_key(*name))
+                .filter_map(|name| {
+                    let eraser = self.registry.eraser(name)?;
+                    let held = eraser.after().iter().find_map(|a| exempt.get(*a))?;
+                    Some(Exemption {
+                        section: name.clone(),
+                        ..held.clone()
+                    })
+                })
+                .collect();
+            if added.is_empty() {
+                return Ok(exempt);
+            }
+            for exemption in added {
+                exempt.insert(exemption.section.clone(), exemption);
+            }
+        }
+    }
+
     /// One [`TaskPhase::SectionVerify`] task per section whose data must be gone, each in the
-    /// section's class.
-    fn plan_verification(&self) -> Completion {
+    /// section's class. A section the erasure left for a legal hold is not verified.
+    async fn plan_verification(&self, task: &ClaimedTask) -> Result<Completion, SectionError> {
+        let exempt: BTreeSet<String> = match &self.holds {
+            Some(holds) => holds
+                .exemptions(task.job_id)
+                .await
+                .map_err(|e| store_failure(&e))?
+                .into_iter()
+                .map(|e| e.section)
+                .collect(),
+            None => BTreeSet::new(),
+        };
         let next = self
             .registry
             .iter()
-            .filter(|section| verifies(section.as_ref()))
+            .filter(|section| verifies(section.as_ref()) && !exempt.contains(section.name()))
             .map(|section| NewTask {
                 id: TaskId::new(),
                 phase: TaskPhase::SectionVerify,
@@ -1525,10 +1630,10 @@ impl Inner {
                 level: 0,
             })
             .collect();
-        Completion {
+        Ok(Completion {
             next,
             ..Completion::default()
-        }
+        })
     }
 
     /// Cancels the subject's running exports, makes their artifacts unreadable and deletes

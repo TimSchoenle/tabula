@@ -56,6 +56,7 @@ fn engine_with(f: &Fixture, gone_after: Duration, gone: GonePolicy, refresh: Dur
             clock: std::sync::Arc::new(Wall),
             ledger: None,
             resolver: None,
+            holds: None,
         },
         config,
     )

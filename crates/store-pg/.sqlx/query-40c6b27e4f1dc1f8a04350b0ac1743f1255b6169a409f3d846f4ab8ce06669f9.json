@@ -1,0 +1,150 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, tenant_id, subject_ref, sections, basis, reason, until, external_ref, placed_at, released_at, release_note FROM tabula.legal_holds WHERE tenant_id = $1 AND subject_ref = $2 AND released_at IS NULL AND (until IS NULL OR until > $3) ORDER BY placed_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "subject_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "sections",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "sections"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "basis",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "basis"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "until",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "until"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "external_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "external_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "placed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "placed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "released_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "released_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "release_note",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.legal_holds",
+            "name": "release_note"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "40c6b27e4f1dc1f8a04350b0ac1743f1255b6169a409f3d846f4ab8ce06669f9"
+}
