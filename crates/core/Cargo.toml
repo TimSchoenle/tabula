@@ -30,7 +30,7 @@ terrace-scalars = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Holds the published patterns to the parsers they describe.
-regex = "1"
+regex = "=1.13.2"
 
 [features]
 # Serialize/Deserialize on the settings types (`WorkerProfile`), with durations written as `15m`.
