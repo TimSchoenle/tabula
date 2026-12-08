@@ -231,7 +231,7 @@ pub struct AppendRowsRequest {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AppendRowsResponse {
-    /// Rows accepted for the task so far.
+    /// Rows of this batch accepted: all of them, or 0 when the batch was a replay.
     #[prost(uint64, tag = "1")]
     pub rows: u64,
 }

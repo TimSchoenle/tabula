@@ -230,7 +230,7 @@ message AppendRowsRequest {
 }
 
 message AppendRowsResponse {
-  // Rows accepted for the task so far.
+  // Rows of this batch accepted: all of them, or 0 when the batch was a replay.
   uint64 rows = 1;
 }
 
