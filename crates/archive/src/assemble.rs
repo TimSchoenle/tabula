@@ -916,7 +916,8 @@ async fn measure_part(
 /// compresses it batch by batch on blocking threads, sending the encoded chunks to the archive.
 /// DEFLATE is nearly all of assembly's CPU time, so it stays off the runtime's workers, which
 /// would otherwise stall every other task they run for the length of an export. The converted
-/// data is checked against what [`measure`] found, since the manifest already lists it.
+/// data is checked against what [`measure`] found, since the manifest already lists it; NDJSON
+/// entries are the parts as stored, so their record already is that check.
 async fn compress_part(
     planned: &PlannedPart<'_>,
     sources: Sources<'_>,
@@ -932,6 +933,11 @@ async fn compress_part(
         out,
         queue: &queue,
     };
+    if export == ExportEncoding::Ndjson {
+        // The entry is the part as stored, which `read_part` already checks against its record.
+        read_part(planned.part, sources, async |chunk| deflater.feed(chunk).await).await?;
+        return deflater.finish().await;
+    }
     let mut converter = Converter::new(export, planned.columns.clone());
     let mut sha256 = Sha256::new();
     let mut written = 0u64;
