@@ -34,6 +34,10 @@ use tabula_core::{
     WorkerProfile, latest_extension,
 };
 use tabula_core::{
+    CatalogEntry, ErasePolicy, ExportPolicy, Protocol, RegisterRefusal, Registration,
+    SectionCatalog, SectionInfo, SectionSpec, StoreError,
+};
+use tabula_core::{
     Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
     TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
@@ -1753,6 +1757,156 @@ where
     cursor.commit().await.expect("commit");
 }
 
+fn catalog_spec(version: u32) -> SectionSpec {
+    let mut spec = SectionSpec::new(
+        "orders",
+        version,
+        SectionInfo::new("orders", "contract", "10 years", "none"),
+        ExportPolicy::Exported,
+        ErasePolicy::Explicit,
+    )
+    .expect("a valid section name");
+    spec.erasable = true;
+    spec
+}
+
+fn registration(version: u32, owner: &str) -> Registration {
+    Registration::new(
+        catalog_spec(version),
+        owner,
+        Protocol::new(1, 0),
+        "conformance",
+    )
+}
+
+/// A registration creates the section, a later one refreshes it and keeps its first time, and
+/// the catalog lists it.
+pub async fn a_section_registers_and_refreshes<S>(store: &S)
+where
+    S: SectionCatalog,
+{
+    let first = store
+        .register(registration(1, "billing"), t0())
+        .await
+        .expect("register")
+        .expect("a new section is accepted");
+    assert_eq!(first.registered_at, t0());
+    let later = t0() + Duration::from_secs(60);
+    let mut next = registration(1, "billing");
+    next.spec.info = SectionInfo::new("orders and refunds", "contract", "10 years", "none");
+    "conformance/2".clone_into(&mut next.sdk);
+    let refreshed = store
+        .register(next, later)
+        .await
+        .expect("register")
+        .expect("a compatible change at the same version is accepted");
+    assert_eq!(
+        refreshed.registered_at,
+        t0(),
+        "the first registration time is kept"
+    );
+    assert_eq!(refreshed.last_seen, later);
+    let listed = store.sections().await.expect("sections");
+    assert_eq!(
+        listed,
+        vec![refreshed],
+        "the catalog holds the last registration"
+    );
+}
+
+/// Another owner, a lower version, and a policy change at the same version are refused and
+/// change nothing.
+pub async fn a_registration_is_refused_by_owner_and_version<S>(store: &S)
+where
+    S: SectionCatalog,
+{
+    let entry = store
+        .register(registration(2, "billing"), t0())
+        .await
+        .expect("register")
+        .expect("accepted");
+    let later = t0() + Duration::from_secs(60);
+    let refused = |r: Result<Result<CatalogEntry, RegisterRefusal>, StoreError>| {
+        r.expect("register").expect_err("refused")
+    };
+    assert_eq!(
+        refused(store.register(registration(2, "crm"), later).await),
+        RegisterRefusal::OtherOwner
+    );
+    assert_eq!(
+        refused(store.register(registration(1, "billing"), later).await),
+        RegisterRefusal::OlderVersion { current: 2 }
+    );
+    let mut cascade = registration(2, "billing");
+    cascade.spec.erase_policy = ErasePolicy::Cascade;
+    assert_eq!(
+        refused(store.register(cascade.clone(), later).await),
+        RegisterRefusal::Incompatible { version: 2 }
+    );
+    assert_eq!(
+        store.sections().await.expect("sections"),
+        vec![entry],
+        "a refusal writes nothing"
+    );
+    cascade.spec.version = 3;
+    let upgraded = store
+        .register(cascade, later)
+        .await
+        .expect("register")
+        .expect("a new version may change the policy");
+    assert_eq!(upgraded.spec.erase_policy, ErasePolicy::Cascade);
+}
+
+/// A section unseen past the cutoff is marked gone once; claiming or registering again brings
+/// it back. Only its owner's claims count.
+pub async fn an_unseen_section_goes_and_comes_back<S>(store: &S)
+where
+    S: SectionCatalog,
+{
+    store
+        .register(registration(1, "billing"), t0())
+        .await
+        .expect("register")
+        .expect("accepted");
+    let cutoff = t0() + Duration::from_secs(1);
+    let now = t0() + Duration::from_secs(600);
+    assert_eq!(
+        store.mark_gone(cutoff, now).await.expect("mark gone"),
+        vec!["orders".to_owned()]
+    );
+    assert!(
+        store
+            .mark_gone(cutoff, now)
+            .await
+            .expect("mark gone")
+            .is_empty(),
+        "a gone section is not marked twice"
+    );
+    let gone = store.sections().await.expect("sections");
+    assert_eq!(gone[0].gone_at, Some(now));
+    assert!(
+        !store.seen("orders", "crm", now).await.expect("seen"),
+        "only the owner counts"
+    );
+    assert!(
+        !store.seen("refunds", "billing", now).await.expect("seen"),
+        "unknown section"
+    );
+    let back = now + Duration::from_secs(1);
+    assert!(store.seen("orders", "billing", back).await.expect("seen"));
+    let live = store.sections().await.expect("sections");
+    assert!(live[0].is_live(), "a claim brings it back");
+    assert_eq!(live[0].last_seen, back);
+    assert!(
+        store
+            .mark_gone(back, back)
+            .await
+            .expect("mark gone")
+            .is_empty(),
+        "seen at the cutoff is not unseen"
+    );
+}
+
 /// Generates a `#[tokio::test]` per [`JobStore`](tabula_core::JobStore) check in
 /// [`stores`](crate::stores). The argument is an expression, evaluated once per test, that
 /// yields a fresh, empty store; it may `.await`.
@@ -1855,6 +2009,22 @@ macro_rules! event_outbox_conformance {
             a_new_endpoint_starts_after_existing_events,
             an_endpoint_is_held_by_one_cursor,
             deferred_deliveries_come_due_and_settle
+        );
+    };
+}
+
+/// Generates a `#[tokio::test]` per [`SectionCatalog`](tabula_core::SectionCatalog) check in
+/// [`stores`](crate::stores).
+///
+/// The argument is an expression, evaluated once per test, that yields a fresh, empty store; it
+/// may `.await`.
+#[macro_export]
+macro_rules! section_catalog_conformance {
+    ($fresh:expr) => {
+        $crate::job_store_conformance!(@each $fresh;
+            a_section_registers_and_refreshes,
+            a_registration_is_refused_by_owner_and_version,
+            an_unseen_section_goes_and_comes_back
         );
     };
 }

@@ -39,3 +39,9 @@ mod outbox {
 
     tabula_testkit::event_outbox_conformance!(store().await);
 }
+
+mod catalog {
+    use super::store;
+
+    tabula_testkit::section_catalog_conformance!(store().await);
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.sections\n             SET last_seen = GREATEST(last_seen, $3), gone_at = NULL\n             WHERE name = $1 AND owner = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4ccc2278370fab7dbd8866ca8f7bc9878d865c4a8f7165c4e193d7e164205464"
+}

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.sections\n                 (name, version, owner, spec, protocol_major, protocol_minor, sdk, registered_at,\n                  last_seen, gone_at)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)\n             ON CONFLICT (name) DO UPDATE SET\n                 version = EXCLUDED.version, spec = EXCLUDED.spec,\n                 protocol_major = EXCLUDED.protocol_major,\n                 protocol_minor = EXCLUDED.protocol_minor, sdk = EXCLUDED.sdk,\n                 last_seen = EXCLUDED.last_seen, gone_at = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Int8",
+        "Int8",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fdc40263d488e53e831634b849ab2778c8f9bb80be2936fc0139c0edc56100f5"
+}

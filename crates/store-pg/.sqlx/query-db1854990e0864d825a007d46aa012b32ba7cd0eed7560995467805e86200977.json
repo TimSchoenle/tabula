@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name, owner, spec, protocol_major, protocol_minor, sdk, registered_at,\n                    last_seen, gone_at\n             FROM tabula.sections ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "spec",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "spec"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "protocol_major",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "protocol_major"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "protocol_minor",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "protocol_minor"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "sdk",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "sdk"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "registered_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "registered_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "last_seen",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "last_seen"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "gone_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.sections",
+            "name": "gone_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "db1854990e0864d825a007d46aa012b32ba7cd0eed7560995467805e86200977"
+}

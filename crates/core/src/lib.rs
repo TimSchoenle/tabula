@@ -6,6 +6,7 @@
 pub mod artifact;
 pub mod audit;
 pub mod blob;
+pub mod catalog;
 pub mod clock;
 #[cfg(feature = "describe")]
 pub mod config;
@@ -36,6 +37,11 @@ pub use audit::{AuditAction, AuditEvent, AuditStore};
 pub use blob::{
     BlobError, BlobKey, BlobMeta, BlobStore, ByteStream, InvalidBlobKey, InvalidDownloadName,
     KeyStream, PresignGet, PresignOptions, slice_stream,
+};
+pub use catalog::{
+    CatalogEntry, GonePolicy, InvalidSectionName, MAX_SECTION_NAME_LEN, Protocol,
+    REMOTE_CLASS_PREFIX, RegisterRefusal, Registration, SectionCatalog, SectionSpec,
+    apply_registration,
 };
 pub use clock::Clock;
 pub use deadline::{
