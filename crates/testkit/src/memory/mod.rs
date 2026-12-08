@@ -936,7 +936,7 @@ impl JobStore for MemoryStore {
         lease: Duration,
         now: OffsetDateTime,
     ) -> Result<Heartbeat, StoreError> {
-        let mut state = self.lock_at(now)?;
+        let mut state = self.lock()?;
         Ok(match state.owned(task, lease_id) {
             Some((_, _, false)) => {
                 state.cancel_leased(task);
@@ -1200,7 +1200,7 @@ impl JobStore for MemoryStore {
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let until = expires(now, hold)?;
-        let mut state = self.lock_at(now)?;
+        let mut state = self.lock()?;
         let Some(job) = state.jobs.get_mut(&sweep.job) else {
             return Ok(false);
         };
@@ -1236,7 +1236,7 @@ impl JobStore for MemoryStore {
         now: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let retry_at = expires(now, delay)?;
-        let mut state = self.lock_at(now)?;
+        let mut state = self.lock()?;
         if let Some(job) = state.jobs.get_mut(&sweep.job)
             && job.blob_sweeps == sweep.done
         {
