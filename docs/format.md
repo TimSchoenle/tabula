@@ -102,9 +102,10 @@ The plaintext of a volume is a ZIP64 archive, written in one pass:
 - `sections/<section>/part-<seq>.<ext>` holds one part, in the archive's encoding
   (`ExportEncoding`): `ndjson` copies the part as stored; `json` writes `[`, then each row on
   its own line after `\n` (the first) or `,\n`, then `\n]\n` (`[]\n` for no rows); `csv`
-  writes RFC 4180 with CRLF line ends, a header row of the part's top-level keys in first
-  appearance order (none for an empty part), strings as they are, `null` and missing keys as
-  empty cells, and other values as compact JSON. `<ext>` is the encoding's name. A section's
+  writes RFC 4180 with CRLF line ends, a header row of the part's top-level keys (none for an empty part), each
+  row's new keys sorted and appended in row order, strings as they are, `null` and missing keys
+  as empty cells, and other values as their JSON text from the part, so numbers keep every
+  digit. `<ext>` is the encoding's name. A section's
   parts may spread over several volumes; a part never splits.
 - `manifest.json` and `README.html` are in every volume.
 
