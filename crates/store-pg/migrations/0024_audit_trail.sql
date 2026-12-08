@@ -24,8 +24,9 @@ BEGIN
     IF TG_OP = 'INSERT' THEN
         INSERT INTO tabula.job_events (tenant_id, job_id, at, action, detail)
         VALUES (NEW.tenant_id, NEW.id, NEW.created_at, 'job.created', jsonb_build_object(
-            'kind', NEW.kind, 'external_ref', NEW.external_ref, 'deadline', NEW.deadline,
-            'region', NEW.region));
+            -- No external_ref: it is host text that may name the subject, and the trail outlives
+            -- erasure.
+            'kind', NEW.kind, 'deadline', NEW.deadline, 'region', NEW.region));
         RETURN NULL;
     END IF;
     IF NEW.status IS DISTINCT FROM OLD.status THEN

@@ -180,7 +180,7 @@ foreign key ties it to the rows it describes. Actions and their detail keys:
 
 | `action` | `detail` |
 |---|---|
-| `job.created` | `kind`, `external_ref`, `deadline`, `region` |
+| `job.created` | `kind`, `deadline`, `region` |
 | `job.status` | `from`, `to`, `error` (when `to` is `failed`) |
 | `job.deadline_extended` | `deadline`, `original`, `reason` |
 | `part.recorded` | `section`, `seq`, `rows`, `bytes` |
