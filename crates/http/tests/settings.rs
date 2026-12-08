@@ -96,6 +96,13 @@ fn webhook_settings_read_endpoints_and_never_write_secrets() {
     );
     let written = serde_json::to_string(&settings).expect("writes");
     assert!(!written.contains("whsec_"), "{written}");
+    assert!(
+        written.contains("https://crm.example/hooks"),
+        "the URL is written whole"
+    );
+    let shown = format!("{settings:?}");
+    assert!(shown.contains("https://crm.example/…"), "{shown}");
+    assert!(!shown.contains("/hooks"), "{shown}");
 
     let bad: WebhookSettings = serde_json::from_value(serde_json::json!({
         "endpoints": { "crm": { "url": "https://crm.example", "secret": "whsec_c2hvcnQ=" } },
