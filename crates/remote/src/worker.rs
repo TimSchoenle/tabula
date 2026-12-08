@@ -250,7 +250,7 @@ impl RemoteWorker {
                     for task in response.tasks {
                         let shared = Arc::clone(&shared);
                         let stop = shutdown.clone();
-                        running.spawn(async move { handle(&shared, task, stop).await });
+                        running.spawn(traced(async move { handle(&shared, task, stop).await }));
                     }
                 }
                 Err(status) => {
@@ -364,15 +364,29 @@ enum Stopped {
     Shutdown,
 }
 
+/// Runs a task's work in a fresh trace, inside a `tabula.task` span naming the trace, so its
+/// log lines and the server's for its calls share a trace id.
+async fn traced<F: std::future::Future<Output = ()>>(work: F) {
+    use tracing::Instrument as _;
+    match crate::trace::fresh() {
+        Some(parent) => {
+            let span = tracing::info_span!("tabula.task", trace_id = %parent.trace_id_hex());
+            crate::trace::scope(parent, work.instrument(span)).await;
+        }
+        None => work.await,
+    }
+}
+
 async fn handle(shared: &Shared, task: pb::Task, shutdown: CancellationToken) {
     let lease_gone = CancellationToken::new();
-    // Both guards act when this handler is dropped too (the worker dropped, a section
-    // panicked): a heartbeat left running would keep extending a lease nobody works on.
-    let heartbeats = AbortOnDropHandle::new(tokio::spawn(heartbeat(
-        shared.client.clone(),
-        task.clone(),
-        lease_gone.clone(),
-    )));
+    let beat = heartbeat(shared.client.clone(), task.clone(), lease_gone.clone());
+    // The heartbeat runs as its own task, so it takes the trace context along. Both guards
+    // act when this handler is dropped too (the worker dropped, a section panicked): a
+    // heartbeat left running would keep extending a lease nobody works on.
+    let heartbeats = AbortOnDropHandle::new(match crate::trace::current() {
+        Some(parent) => tokio::spawn(crate::trace::scope(parent, beat)),
+        None => tokio::spawn(beat),
+    });
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let outcome = tokio::select! {

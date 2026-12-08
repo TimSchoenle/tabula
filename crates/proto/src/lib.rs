@@ -31,3 +31,5 @@ pub mod task {
         pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
     }
 }
+
+pub mod trace;

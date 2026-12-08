@@ -65,3 +65,12 @@ Every call carries the token from a `TokenSource`: `TokenFile` for a projected t
 
 A job planned before a section first registers does not include it: register (deploy the
 service) before the first job that needs the section.
+
+## Tracing
+
+Each task runs in a fresh W3C trace: the worker logs inside a `tabula.task` span with its
+`trace_id`, and every call it makes for the task carries that trace in a `traceparent` header,
+which `tabula-server` records on its own span for the call. Grep both sides' logs for one
+`trace_id` to follow a task. A service with its own tracer (OpenTelemetry, say) builds its
+client with `TaskClient::with_trace_source` and hands out its current context instead, so the
+server joins its traces. Only `traceparent` is sent, never `tracestate`.

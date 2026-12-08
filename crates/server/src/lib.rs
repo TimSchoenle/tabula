@@ -27,6 +27,7 @@ mod jwks;
 mod remote;
 mod service;
 mod token_review;
+mod trace;
 mod upload;
 
 pub use auth::{AuthError, Authenticator, FallbackAuthenticator, Principal, Scope, Scopes, bearer};
@@ -37,4 +38,5 @@ pub use jwks::{HttpJwks, JwksSource, JwtAuthenticator, JwtPolicy, StaticJwks};
 pub use remote::{CatalogRegistries, catalog_registries};
 pub use service::{TaskApi, TaskApiConfig, TaskApiParts};
 pub use token_review::{IN_CLUSTER_API, IN_CLUSTER_CA, IN_CLUSTER_TOKEN, TokenReviewAuthenticator};
+pub use trace::{TraceContext, TraceContextLayer};
 pub use upload::UploadLimits;

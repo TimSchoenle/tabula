@@ -27,6 +27,7 @@
 mod client;
 mod convert;
 mod restrictions;
+pub mod trace;
 mod worker;
 
 pub use client::{MAX_MESSAGE_BYTES, StaticToken, TaskClient, TokenFile, TokenSource};

@@ -12,6 +12,8 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Request, Status};
 
+use crate::trace::{TaskTrace, TraceContext, TraceSource};
+
 /// Where the bearer token of each call comes from.
 #[async_trait::async_trait]
 pub trait TokenSource: Send + Sync {
@@ -103,7 +105,7 @@ impl TokenSource for TokenFile {
 /// The task API on a channel, sending `tokens`' token with every call. Cheap to clone.
 #[derive(Clone)]
 pub struct TaskClient {
-    inner: TaskServiceClient<Channel>,
+    inner: TaskServiceClient<TraceContext<Channel>>,
     tokens: std::sync::Arc<dyn TokenSource>,
 }
 
@@ -118,9 +120,20 @@ pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
 
 impl TaskClient {
     /// A client on `channel`, which the caller builds with the TLS and keepalive it needs.
+    /// Calls made for a task carry that task's trace context ([`TaskTrace`]).
     pub fn new(channel: Channel, tokens: std::sync::Arc<dyn TokenSource>) -> Self {
+        Self::with_trace_source(channel, tokens, std::sync::Arc::new(TaskTrace))
+    }
+
+    /// A client that takes each call's `traceparent` from `traces`, such as a service's own
+    /// tracer, instead of the worker's per-task context.
+    pub fn with_trace_source(
+        channel: Channel,
+        tokens: std::sync::Arc<dyn TokenSource>,
+        traces: std::sync::Arc<dyn TraceSource>,
+    ) -> Self {
         Self {
-            inner: TaskServiceClient::new(channel)
+            inner: TaskServiceClient::new(TraceContext::new(channel, traces))
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
             tokens,

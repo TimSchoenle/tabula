@@ -41,6 +41,14 @@ let service = TaskServiceServer::new(api);
 | `Release` | Hands the task back without spending its attempt. |
 | `WatchRestrictions` | Without `after`: the restrictions in force of the tenants in the caller's scope, a `synced` marker once caught up, then every change. With `after` (any cursor it sent, the `synced` one included): the changes after it, with no `synced` marker. |
 
+## Tracing
+
+`TraceContextLayer` (`Server::builder().layer(TraceContextLayer)`) runs each call in a
+`tabula.rpc` span with the call's path and, when the caller sent a valid W3C `traceparent`, its
+`trace_id` and `parent_id`; the parsed `TraceParent` is in the request's extensions for a host
+that links it to its own tracer. `tabula-remote` sends one per task. The `tabula-server` binary
+installs the layer.
+
 ## Credentials
 
 Every call carries `authorization: Bearer <jwt>`.

@@ -22,6 +22,7 @@ use tabula_runtime::{PurgeAudit, Sweeper, SystemClock};
 use tabula_server::{
     Authenticator, Engine, EngineParts, FallbackAuthenticator, HostAuthenticate, HttpJwks,
     JwtAuthenticator, JwtPolicy, TaskApi, TaskApiParts, TokenReviewAuthenticator,
+    TraceContextLayer,
 };
 use tabula_server_app::{AuthSettings, Built, BuiltRequests, Config, loader};
 use tabula_store_pg::PgJobStore;
@@ -131,6 +132,7 @@ async fn serve(built: Built) -> Result<(), String> {
     tasks.spawn(async move {
         tracing::info!(%addr, "tabula serves the task API");
         if let Err(error) = tonic::transport::Server::builder()
+            .layer(TraceContextLayer)
             .add_service(service)
             .serve_with_shutdown(addr, stop.cancelled())
             .await
