@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde::de::IgnoredAny;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::assemble::ArchiveError;
 
@@ -229,22 +229,37 @@ fn row(kind: &Kind, rows: &mut u64, line: &[u8], out: &mut Vec<u8>) -> Result<()
             out.extend_from_slice(line);
         }
         Kind::Csv(columns) => {
-            let object: serde_json::Map<String, Value> =
+            // Cells stay as their JSON text: reparsing numbers could change them, and building
+            // nested values would hit serde_json's recursion limit on deep but valid rows.
+            let object: BTreeMap<String, &RawValue> =
                 serde_json::from_slice(line).map_err(|_| ArchiveError::RowNotObject)?;
             for (i, column) in columns.iter().enumerate() {
                 if i > 0 {
                     out.push(b',');
                 }
-                match object.get(column) {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(text)) => csv_field(text, out),
-                    Some(value) => csv_field(&value.to_string(), out),
+                if let Some(value) = object.get(column.as_str()) {
+                    cell(value, out)?;
                 }
             }
             out.extend_from_slice(b"\r\n");
         }
     }
     *rows = rows.saturating_add(1);
+    Ok(())
+}
+
+/// Writes a cell: a string as its text, `null` as nothing, anything else as its JSON text.
+fn cell(value: &RawValue, out: &mut Vec<u8>) -> Result<(), ArchiveError> {
+    let json = value.get();
+    if json == "null" {
+        return Ok(());
+    }
+    if json.starts_with('"') {
+        let text: String = serde_json::from_str(json).map_err(|_| ArchiveError::RowNotObject)?;
+        csv_field(&text, out);
+    } else {
+        csv_field(json, out);
+    }
     Ok(())
 }
 
@@ -269,6 +284,8 @@ fn csv_field(text: &str, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     /// Converts `input` fed in chunks of `size`, as assembly streams it.
@@ -337,6 +354,14 @@ mod tests {
         assert_eq!(csv, "a\r\n1\r\n2\r\n");
         let json = convert(ExportEncoding::Json, b"{\"a\":1}", 2).expect("json");
         assert_eq!(json, "[\n{\"a\":1}\n]\n");
+    }
+
+    #[test]
+    fn csv_keeps_numbers_deep_values_and_escaped_keys_as_written() {
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let input = format!("{{\"n\":1.5777777777770001,\"d\":{deep},\"k\\u0021\":\"x\"}}\n");
+        let csv = convert(ExportEncoding::Csv, input.as_bytes(), 64).expect("csv");
+        assert_eq!(csv, format!("d,k!,n\r\n{deep},x,1.5777777777770001\r\n"));
     }
 
     #[test]

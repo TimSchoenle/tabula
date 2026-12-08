@@ -45,7 +45,7 @@ pub(crate) fn render(
     out.push_str(match encoding {
         ExportEncoding::Ndjson => "Data files are UTF-8 text with one JSON object per line.",
         ExportEncoding::Json => {
-            "Data files are UTF-8 JSON, each an array of objects, one object per line."
+            "Data files are UTF-8 JSON, each an array of JSON values, one row per line."
         }
         ExportEncoding::Csv => {
             "Data files are UTF-8 CSV with a header row naming the columns; values that are \
@@ -166,7 +166,7 @@ mod tests {
     fn says_how_data_files_are_written() {
         for (encoding, says) in [
             (ExportEncoding::Ndjson, "one JSON object per line"),
-            (ExportEncoding::Json, "each an array of objects"),
+            (ExportEncoding::Json, "each an array of JSON values"),
             (ExportEncoding::Csv, "UTF-8 CSV with a header row"),
         ] {
             let html = render(
