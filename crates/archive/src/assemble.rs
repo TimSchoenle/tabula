@@ -13,7 +13,7 @@ use tabula_core::{
     SectionRegistry, StoreId, WrappedKey, artifact_prefix,
 };
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::aes_zip::{generate_password, password_context, password_text};
 use crate::encode::{ColumnScan, Converter, ExportEncoding};
@@ -39,8 +39,11 @@ const MIN_PARTS_PER_VOLUME: u64 = 4;
 pub const MAX_PARALLEL_ENTRIES: u32 = 64;
 /// The default memory ceiling of compression, [`ArchiveConfig::with_parallel_compression`].
 pub const DEFAULT_COMPRESSION_MEMORY: u64 = 64 * 1024 * 1024;
-/// Memory each part being compressed needs at least: its input batch and one queued chunk.
-const MEMORY_PER_ENTRY: u64 = 2 * DEFLATE_BATCH as u64;
+/// Memory each part being compressed needs at least: its input batch, the chunk it is sending,
+/// and one queued chunk.
+const MEMORY_PER_ENTRY: u64 = 3 * DEFLATE_BATCH as u64;
+/// Most chunks one part may queue, far below what Tokio's channels accept on any target.
+const MAX_QUEUE: u64 = 1 << 16;
 
 /// Settings of every archive a host writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +88,7 @@ pub enum InvalidArchiveConfig {
     #[error("parallel entries {0} is outside 1..={MAX_PARALLEL_ENTRIES}")]
     ParallelEntries(u32),
     /// The memory ceiling cannot hold the parts compressed at once.
-    #[error("a compression memory of {memory} bytes is below {minimum}, 2 MiB per parallel entry")]
+    #[error("a compression memory of {memory} bytes is below {minimum}, 3 MiB per parallel entry")]
     CompressionMemory {
         /// The rejected ceiling.
         memory: u64,
@@ -136,14 +139,15 @@ impl ArchiveConfig {
     /// to `entries` times faster on as many cores. The output is the same archive either way:
     /// parts keep their order. The part being appended streams straight into the volume; a part
     /// compressed ahead of its turn queues its output and stops once its share of `memory` is
-    /// full, so memory stays bounded however large the parts are. `memory` covers each part's
-    /// 1 MiB input batch and its queued output; DEFLATE's own state, a few hundred KiB per
-    /// part, comes on top. Assembly runs on the runtime's blocking pool, whose size caps the
+    /// full, and a finished part holds its place until it is appended, so memory stays bounded
+    /// however large the parts are. `memory` covers each part's 1 MiB input batch, the 1 MiB
+    /// chunk it is handing over, and its queued output; DEFLATE's own state, a few hundred KiB
+    /// per part, comes on top. Assembly runs on the runtime's blocking pool, whose size caps the
     /// threads actually used.
     ///
     /// # Errors
     /// [`InvalidArchiveConfig::ParallelEntries`] for 0 or more than [`MAX_PARALLEL_ENTRIES`]
-    /// entries, [`InvalidArchiveConfig::CompressionMemory`] for less than 2 MiB per entry.
+    /// entries, [`InvalidArchiveConfig::CompressionMemory`] for less than 3 MiB per entry.
     pub fn with_parallel_compression(
         mut self,
         entries: u32,
@@ -175,9 +179,11 @@ impl ArchiveConfig {
 
     fn parallel(&self) -> Parallel {
         let entries = u64::from(self.parallel_entries.max(1));
-        // Each part keeps one batch of input; the rest of its share is queued output.
+        // Each part keeps one batch of input and one chunk on its way to the queue; the rest of
+        // its share is queued output.
         let share = self.compression_memory / entries;
-        let queue = (share.saturating_sub(DEFLATE_BATCH as u64) / DEFLATE_BATCH as u64).max(1);
+        let queue = (share.saturating_sub(2 * DEFLATE_BATCH as u64) / DEFLATE_BATCH as u64)
+            .clamp(1, MAX_QUEUE);
         Parallel {
             entries: usize::try_from(entries).unwrap_or(1),
             queue: usize::try_from(queue).unwrap_or(1),
@@ -743,33 +749,52 @@ async fn write_contents(
         (README_NAME, contents.readme.as_bytes()),
     ] {
         archive.begin(name, len(data))?;
-        let mut bytes = Vec::new();
-        let mut encoder = encoding.encoder(&mut bytes);
-        encoder.write(data, &mut bytes)?;
-        let entry = encoder.finish(&mut bytes)?;
-        archive.data(&bytes, sink).await?;
+        // Compressed batch by batch on blocking threads like the parts, so a large manifest
+        // neither stalls the runtime nor sits in memory twice.
+        let mut out = Vec::new();
+        let mut encoder = Some(encoding.encoder(&mut out));
+        for piece in data.chunks(DEFLATE_BATCH) {
+            let mut batch = piece.to_vec();
+            deflate(&mut encoder, &mut batch, &mut out).await?;
+            archive.data(&out, sink).await?;
+            out.clear();
+        }
+        let entry = encoder.take().ok_or_else(lost)?.finish(&mut out)?;
+        archive.data(&out, sink).await?;
         archive.end(entry)?;
     }
 
     // Each part is compressed by its own task, up to `parallel.entries` at once, into a queue of
     // at most `parallel.queue` chunks; the archive takes the parts' queues in order. The part at
     // the head is drained as it is compressed, so it never waits on the others, and a part behind
-    // it stops once its queue is full: memory stays bounded however large the parts are.
+    // it stops once its queue is full. A task keeps its slot until its part has been appended,
+    // not just compressed, so finished parts waiting their turn count against the limit too:
+    // memory stays bounded however large the parts are. Tasks start in order, so the head part
+    // always holds a slot.
     let mut queues = Vec::with_capacity(contents.parts.len());
     let mut compressors = Vec::with_capacity(contents.parts.len());
     for planned in &contents.parts {
         let (tx, rx) = mpsc::channel(parallel.queue);
-        queues.push(rx);
-        compressors.push(compress_part(planned, source, (&encoding, export), tx));
+        let (appended_tx, appended_rx) = oneshot::channel::<()>();
+        queues.push((rx, appended_tx));
+        let compress = compress_part(planned, source, (&encoding, export), tx);
+        compressors.push(async move {
+            compress.await?;
+            // An error from the receiver means the appender is gone, which ends this part too.
+            let _ = appended_rx.await;
+            Ok::<_, ArchiveError>(())
+        });
     }
     let compress = stream::iter(compressors)
         .buffer_unordered(parallel.entries)
         .try_for_each(|()| std::future::ready(Ok(())));
     let append = async {
-        for (planned, queue) in contents.parts.iter().zip(queues) {
+        for (planned, (queue, appended)) in contents.parts.iter().zip(queues) {
             archive.begin(&planned.path, planned.bytes)?;
             let entry = drain(queue, &mut archive, sink).await?;
             archive.end(entry)?;
+            // The compressor may have stopped waiting after an error elsewhere.
+            let _ = appended.send(());
         }
         Ok::<_, ArchiveError>(archive)
     };
@@ -1517,7 +1542,7 @@ pub(crate) mod tests {
         // the head fill their one-chunk queue and wait; and more entries than parts.
         for parallel in [
             (1, DEFAULT_COMPRESSION_MEMORY),
-            (4, 8 << 20),
+            (4, 12 << 20),
             (16, 64 << 20),
         ] {
             scratch.parallel = parallel;
@@ -1573,17 +1598,29 @@ pub(crate) mod tests {
             Err(InvalidArchiveConfig::ParallelEntries(65))
         );
         assert_eq!(
-            config.clone().with_parallel_compression(4, (8 << 20) - 1),
+            config.clone().with_parallel_compression(4, (12 << 20) - 1),
             Err(InvalidArchiveConfig::CompressionMemory {
-                memory: (8 << 20) - 1,
-                minimum: 8 << 20
+                memory: (12 << 20) - 1,
+                minimum: 12 << 20
             })
         );
         let parallel = config
             .with_parallel_compression(4, 64 << 20)
             .expect("valid")
             .parallel();
-        assert_eq!((parallel.entries, parallel.queue), (4, 15));
+        assert_eq!((parallel.entries, parallel.queue), (4, 14));
+        let tight = ArchiveConfig::new("host", 1 << 30, 1 << 20)
+            .expect("config")
+            .with_parallel_compression(1, 3 << 20)
+            .expect("valid")
+            .parallel();
+        assert_eq!(tight.queue, 1);
+        let huge = ArchiveConfig::new("host", 1 << 30, 1 << 20)
+            .expect("config")
+            .with_parallel_compression(1, u64::MAX)
+            .expect("valid")
+            .parallel();
+        assert_eq!(huge.queue, 1 << 16);
     }
 
     /// Pins zip-slip: a section name that is not a plain identifier must never become a path.
@@ -2027,7 +2064,7 @@ pub(crate) mod tests {
             ),
         ];
         for (encoding, text) in expected {
-            for parallel in [(1, DEFAULT_COMPRESSION_MEMORY), (4, 8 * 1024 * 1024)] {
+            for parallel in [(1, DEFAULT_COMPRESSION_MEMORY), (4, 12 * 1024 * 1024)] {
                 let mut scratch = Scratch::new();
                 scratch.encoding = encoding;
                 scratch.parallel = parallel;
