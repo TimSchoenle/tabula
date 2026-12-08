@@ -4,8 +4,10 @@ use serde::Serialize;
 use tabula_core::{ErasePolicy, ExportPolicy, JobId, SectionInfo, SectionRegistry};
 use time::OffsetDateTime;
 
+use crate::encode::ExportEncoding;
+
 /// Version of the manifest's shape. Raised on any change a reader could trip over.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 pub(crate) const MANIFEST_NAME: &str = "manifest.json";
 
@@ -16,6 +18,7 @@ pub(crate) struct Manifest<'a> {
     job_id: JobId,
     #[serde(with = "time::serde::rfc3339")]
     as_of: OffsetDateTime,
+    encoding: &'static str,
     volumes: Vec<VolumeEntry<'a>>,
     parts: Vec<PartEntry<'a>>,
     sections: Vec<SectionEntry<'a>>,
@@ -88,6 +91,7 @@ pub(crate) struct Placed<'a> {
 pub(crate) fn render(
     job: JobId,
     as_of: OffsetDateTime,
+    encoding: ExportEncoding,
     sections: &[Described<'_>],
     volumes: u32,
     file_name: impl Fn(u32) -> String,
@@ -97,6 +101,7 @@ pub(crate) fn render(
         schema_version: SCHEMA_VERSION,
         job_id: job,
         as_of,
+        encoding: encoding.as_str(),
         volumes: volume_entries(volumes, file_name, parts),
         parts: parts
             .iter()

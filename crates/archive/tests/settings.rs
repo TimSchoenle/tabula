@@ -35,8 +35,8 @@ mod configured {
     use std::time::Duration;
 
     use tabula_archive::{
-        ArchiveSettings, DeliveryChannel, DeliverySettings, KeyRingSettings, KeyRingSettingsError,
-        Terms,
+        ArchiveSettings, DeliveryChannel, DeliverySettings, ExportEncoding, KeyRingSettings,
+        KeyRingSettingsError, Terms,
     };
     use tabula_core::DeliveryFormat;
 
@@ -77,6 +77,29 @@ mod configured {
         assert!(
             parallel.into_config(1).is_err(),
             "less than 3 MiB per entry"
+        );
+    }
+
+    #[test]
+    fn the_encoding_defaults_to_ndjson_and_reads_csv_and_json() {
+        let plain: ArchiveSettings =
+            serde_json::from_str(r#"{"prefix":"acme","volume_max_bytes":4096}"#).expect("reads");
+        assert_eq!(plain.encoding, ExportEncoding::Ndjson);
+        for (name, encoding) in [("csv", ExportEncoding::Csv), ("json", ExportEncoding::Json)] {
+            let settings: ArchiveSettings = serde_json::from_str(&format!(
+                r#"{{"prefix":"acme","volume_max_bytes":4096,"encoding":"{name}"}}"#
+            ))
+            .expect("reads");
+            assert_eq!(
+                settings.into_config(1_024).expect("config").encoding(),
+                encoding
+            );
+        }
+        assert!(
+            serde_json::from_str::<ArchiveSettings>(
+                r#"{"prefix":"acme","volume_max_bytes":4096,"encoding":"xml"}"#,
+            )
+            .is_err()
         );
     }
 

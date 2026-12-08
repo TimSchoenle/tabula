@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::aes_zip::{generate_password, password_context, password_text};
+use crate::encode::{ColumnScan, Converter, ExportEncoding};
 use crate::keys::generate_data_key;
 use crate::manifest::{self, Described, MANIFEST_NAME, Placed};
 use crate::metrics::{ARTIFACT_BYTES, ASSEMBLE_DURATION};
@@ -53,6 +54,7 @@ pub struct ArchiveConfig {
     format: DeliveryFormat,
     parallel_entries: u32,
     compression_memory: u64,
+    encoding: ExportEncoding,
 }
 
 /// How a volume's parts are compressed side by side.
@@ -126,6 +128,7 @@ impl ArchiveConfig {
             format: DeliveryFormat::Sealed,
             parallel_entries: 1,
             compression_memory: DEFAULT_COMPRESSION_MEMORY,
+            encoding: ExportEncoding::Ndjson,
         })
     }
 
@@ -198,6 +201,23 @@ impl ArchiveConfig {
     pub const fn with_format(mut self, format: DeliveryFormat) -> Self {
         self.format = format;
         self
+    }
+
+    /// Sets how rows are written into part entries. [`ExportEncoding::Ndjson`], the default,
+    /// copies parts as stored. [`ExportEncoding::Json`] and [`ExportEncoding::Csv`] convert
+    /// them while they are compressed; the manifest needs each entry's size and digest first,
+    /// so assembly reads every part once more beforehand, and twice for CSV, whose header needs
+    /// the part's columns. CSV fails the export permanently on a row that is not a JSON object.
+    #[must_use]
+    pub const fn with_encoding(mut self, encoding: ExportEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    /// How rows are written into part entries.
+    #[must_use]
+    pub const fn encoding(&self) -> ExportEncoding {
+        self.encoding
     }
 
     /// How volumes are packaged.
@@ -281,6 +301,9 @@ pub enum ArchiveError {
     /// A part's compression stopped before its entry was finished; its own error says why.
     #[error("a part's compression stopped")]
     CompressorStopped,
+    /// A row of a part is not a JSON object, which [`ExportEncoding::Csv`] needs.
+    #[error("a row of the export is not a JSON object, so it cannot be written as CSV")]
+    RowNotObject,
 }
 
 impl From<ArchiveError> for SectionError {
@@ -291,6 +314,7 @@ impl From<ArchiveError> for SectionError {
             | ArchiveError::MissingPart
             | ArchiveError::DownloadLimit(_)
             | ArchiveError::Manifest
+            | ArchiveError::RowNotObject
             | ArchiveError::Blob(BlobError::Unplaceable(_)) => Self::permanent(err.to_string()),
             ArchiveError::Blob(_) | ArchiveError::Write(_) => {
                 tracing::warn!(error = %err, "tabula archive I/O failed");
@@ -409,11 +433,22 @@ pub async fn assemble(
         .map(|wrapped| PartKey::unwrap(keys, job.job, wrapped))
         .transpose()
         .map_err(|_| ArchiveError::Key)?;
-    let mut planned = plan::place(job.parts, config.format == DeliveryFormat::AesZip)?;
+    let mut planned = plan::place(
+        job.parts,
+        config.format == DeliveryFormat::AesZip,
+        config.encoding,
+    )?;
+    measure(
+        &mut planned,
+        (blobs, part_key.as_ref()),
+        config.encoding,
+        config.parallel().entries,
+    )
+    .await?;
     let sections = manifest::describe(job.registry);
     let volumes = split_to_fit(config, job, &sections, &mut planned)?;
     let manifest = render_manifest(config, job, &sections, volumes, &planned)?;
-    let readme = readme::render(job.job, job.as_of, &sections, volumes);
+    let readme = readme::render(job.job, job.as_of, config.encoding, &sections, volumes);
     let mut written = Vec::new();
     for volume in 1..=volumes {
         let contents = Contents {
@@ -460,7 +495,7 @@ fn split_to_fit(
         .map_err(|_| ArchiveError::TooManyVolumes)?
         .max(1);
     let manifest = render_manifest(config, job, sections, most, planned)?;
-    let readme = readme::render(job.job, job.as_of, sections, most);
+    let readme = readme::render(job.job, job.as_of, config.encoding, sections, most);
     let overhead = entry_bound(MANIFEST_NAME, len(&manifest))
         .saturating_add(entry_bound(README_NAME, len(readme.as_bytes())));
     plan::split(planned, config.volume_max_bytes, overhead)
@@ -484,13 +519,14 @@ fn render_manifest(
             path: &p.path,
             volume: p.volume,
             rows: p.part.record.rows,
-            bytes: p.part.record.bytes,
-            sha256: &p.part.record.sha256,
+            bytes: p.bytes,
+            sha256: &p.sha256,
         })
         .collect();
     manifest::render(
         job.job,
         job.as_of,
+        config.encoding,
         sections,
         volumes,
         |number| volume_file_name(&config.prefix, job.job, number),
@@ -583,7 +619,7 @@ async fn write_volume(
             zip,
             contents,
             (blobs, part_key),
-            config.parallel(),
+            (config.parallel(), config.encoding),
             &mut sink,
         )
         .await;
@@ -702,8 +738,8 @@ impl VolumeSink {
 async fn write_contents(
     zip: ZipWriter,
     contents: &Contents<'_>,
-    source: (&BlobStores, Option<&PartKey>),
-    parallel: Parallel,
+    source: Sources<'_>,
+    (parallel, export): (Parallel, ExportEncoding),
     sink: &mut VolumeSink,
 ) -> Result<(), ArchiveError> {
     let encoding = zip.encoding().clone();
@@ -741,7 +777,7 @@ async fn write_contents(
         let (tx, rx) = mpsc::channel(parallel.queue);
         let (appended_tx, appended_rx) = oneshot::channel::<()>();
         queues.push((rx, appended_tx));
-        let compress = compress_part(planned, source, &encoding, tx);
+        let compress = compress_part(planned, source, (&encoding, export), tx);
         compressors.push(async move {
             compress.await?;
             // An error from the receiver means the appender is gone, which ends this part too.
@@ -754,7 +790,7 @@ async fn write_contents(
         .try_for_each(|()| std::future::ready(Ok(())));
     let append = async {
         for (planned, (queue, appended)) in contents.parts.iter().zip(queues) {
-            archive.begin(&planned.path, planned.part.record.bytes)?;
+            archive.begin(&planned.path, planned.bytes)?;
             let entry = drain(queue, &mut archive, sink).await?;
             archive.end(entry)?;
             // The compressor may have stopped waiting after an error elsewhere.
@@ -803,17 +839,14 @@ async fn drain(
 /// thread costs little next to the work itself.
 const DEFLATE_BATCH: usize = 1024 * 1024;
 
-/// Reads a part, checks it against its record, and compresses it batch by batch on blocking
-/// threads, sending the encoded chunks to the archive. DEFLATE is nearly all of assembly's CPU
-/// time, so it stays off the runtime's workers, which would otherwise stall every other task
-/// they run for the length of an export.
-async fn compress_part(
-    planned: &PlannedPart<'_>,
-    (blobs, part_key): (&BlobStores, Option<&PartKey>),
-    encoding: &Encoding,
-    queue: mpsc::Sender<Encoded>,
+/// Reads a part and hands each chunk to `each`, checking the whole against the part's record
+/// before it returns. A part that is longer than recorded fails as soon as it is.
+async fn read_part(
+    part: &JobPart,
+    (blobs, part_key): Sources<'_>,
+    mut each: impl AsyncFnMut(&[u8]) -> Result<(), ArchiveError>,
 ) -> Result<(), ArchiveError> {
-    let record = &planned.part.record;
+    let record = &part.record;
     let key = blob_key(record.blob_key.clone())?;
     let source = blobs.get(&record.store).map_err(ArchiveError::Blob)?;
     let stored = source.get_stream(&key).await.map_err(|err| match err {
@@ -828,43 +861,166 @@ async fn compress_part(
     };
     let mut sha256 = Sha256::new();
     let mut read = 0u64;
-    let mut out = Vec::new();
-    let mut encoder = Some(encoding.encoder(&mut out));
-    let mut batch = Vec::with_capacity(DEFLATE_BATCH);
-    loop {
-        let chunk = body.next().await;
-        if let Some(chunk) = chunk {
-            // A part that fails to authenticate is not the one recorded.
-            let chunk = chunk.map_err(|err| match err.kind() {
-                io::ErrorKind::InvalidData => ArchiveError::PartMismatch,
-                _ => ArchiveError::Write(err),
-            })?;
-            read = read.saturating_add(len(&chunk));
-            if read > record.bytes {
-                return Err(ArchiveError::PartMismatch);
-            }
-            sha256.update(&chunk);
-            let mut data = &chunk[..];
-            while !data.is_empty() {
-                let room = DEFLATE_BATCH - batch.len();
-                let (now, rest) = data.split_at(room.min(data.len()));
-                batch.extend_from_slice(now);
-                data = rest;
-                if batch.len() == DEFLATE_BATCH {
-                    deflate(&mut encoder, &mut batch, &mut out).await?;
-                    send(&queue, Encoded::Data(std::mem::take(&mut out))).await?;
-                }
-            }
-        } else {
-            deflate(&mut encoder, &mut batch, &mut out).await?;
-            let encoder = encoder.take().ok_or_else(lost)?;
-            let entry = encoder.finish(&mut out)?;
-            if read != record.bytes || hex(sha256.finalize().as_ref()) != record.sha256 {
-                return Err(ArchiveError::PartMismatch);
-            }
-            send(&queue, Encoded::Data(out)).await?;
-            return send(&queue, Encoded::Done(entry)).await;
+    while let Some(chunk) = body.next().await {
+        // A part that fails to authenticate is not the one recorded.
+        let chunk = chunk.map_err(|err| match err.kind() {
+            io::ErrorKind::InvalidData => ArchiveError::PartMismatch,
+            _ => ArchiveError::Write(err),
+        })?;
+        read = read.saturating_add(len(&chunk));
+        if read > record.bytes {
+            return Err(ArchiveError::PartMismatch);
         }
+        sha256.update(&chunk);
+        each(&chunk).await?;
+    }
+    if read != record.bytes || hex(sha256.finalize().as_ref()) != record.sha256 {
+        return Err(ArchiveError::PartMismatch);
+    }
+    Ok(())
+}
+
+/// Where parts are read from: the stores, and the job's part key when its parts are sealed.
+type Sources<'a> = (&'a BlobStores, Option<&'a PartKey>);
+
+/// Works out the size and digest of every part's entry in `encoding`, which the manifest lists
+/// before any entry is written, and scans CSV columns. NDJSON entries are the parts as stored,
+/// so nothing is read for them. Reads up to `entries` parts at once.
+async fn measure(
+    planned: &mut [PlannedPart<'_>],
+    sources: Sources<'_>,
+    encoding: ExportEncoding,
+    entries: usize,
+) -> Result<(), ArchiveError> {
+    if encoding == ExportEncoding::Ndjson {
+        return Ok(());
+    }
+    stream::iter(
+        planned
+            .iter_mut()
+            .map(|part| measure_part(part, sources, encoding)),
+    )
+    .buffer_unordered(entries)
+    .try_for_each(|()| std::future::ready(Ok(())))
+    .await
+}
+
+async fn measure_part(
+    planned: &mut PlannedPart<'_>,
+    sources: Sources<'_>,
+    encoding: ExportEncoding,
+) -> Result<(), ArchiveError> {
+    if encoding == ExportEncoding::Csv {
+        let mut scan = ColumnScan::default();
+        read_part(planned.part, sources, async |chunk| scan.push(chunk)).await?;
+        planned.columns = Some(scan.finish()?);
+    }
+    let mut converter = Converter::new(encoding, planned.columns.clone());
+    let mut sha256 = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buf = Vec::new();
+    converter.start(&mut buf);
+    sha256.update(&buf);
+    bytes = bytes.saturating_add(len(&buf));
+    read_part(planned.part, sources, async |chunk| {
+        let data = converter.push(chunk, &mut buf)?;
+        sha256.update(data);
+        bytes = bytes.saturating_add(len(data));
+        Ok(())
+    })
+    .await?;
+    buf.clear();
+    converter.finish(&mut buf)?;
+    sha256.update(&buf);
+    planned.bytes = bytes.saturating_add(len(&buf));
+    planned.sha256 = hex(sha256.finalize().as_ref());
+    Ok(())
+}
+
+/// Reads a part, checks it against its record, converts it to the archive's encoding, and
+/// compresses it batch by batch on blocking threads, sending the encoded chunks to the archive.
+/// DEFLATE is nearly all of assembly's CPU time, so it stays off the runtime's workers, which
+/// would otherwise stall every other task they run for the length of an export. The converted
+/// data is checked against what [`measure`] found, since the manifest already lists it; NDJSON
+/// entries are the parts as stored, so their record already is that check.
+async fn compress_part(
+    planned: &PlannedPart<'_>,
+    sources: Sources<'_>,
+    (encoding, export): (&Encoding, ExportEncoding),
+    queue: mpsc::Sender<Encoded>,
+) -> Result<(), ArchiveError> {
+    // The encoder's header (an AE-2 salt and verifier) goes before the data.
+    let mut out = Vec::new();
+    let encoder = encoding.encoder(&mut out);
+    let mut deflater = Deflater {
+        encoder: Some(encoder),
+        batch: Vec::with_capacity(DEFLATE_BATCH),
+        out,
+        queue: &queue,
+    };
+    if export == ExportEncoding::Ndjson {
+        // The entry is the part as stored, which `read_part` already checks against its record.
+        read_part(planned.part, sources, async |chunk| {
+            deflater.feed(chunk).await
+        })
+        .await?;
+        return deflater.finish().await;
+    }
+    let mut converter = Converter::new(export, planned.columns.clone());
+    let mut sha256 = Sha256::new();
+    let mut written = 0u64;
+    let mut buf = Vec::new();
+    converter.start(&mut buf);
+    sha256.update(&buf);
+    written = written.saturating_add(len(&buf));
+    deflater.feed(&buf).await?;
+    read_part(planned.part, sources, async |chunk| {
+        let data = converter.push(chunk, &mut buf)?;
+        sha256.update(data);
+        written = written.saturating_add(len(data));
+        deflater.feed(data).await
+    })
+    .await?;
+    buf.clear();
+    converter.finish(&mut buf)?;
+    sha256.update(&buf);
+    written = written.saturating_add(len(&buf));
+    deflater.feed(&buf).await?;
+    if written != planned.bytes || hex(sha256.finalize().as_ref()) != planned.sha256 {
+        return Err(ArchiveError::PartMismatch);
+    }
+    deflater.finish().await
+}
+
+/// Gathers a part's data into batches and compresses each on a blocking thread.
+struct Deflater<'q> {
+    encoder: Option<EntryEncoder>,
+    batch: Vec<u8>,
+    out: Vec<u8>,
+    queue: &'q mpsc::Sender<Encoded>,
+}
+
+impl Deflater<'_> {
+    async fn feed(&mut self, mut data: &[u8]) -> Result<(), ArchiveError> {
+        while !data.is_empty() {
+            let room = DEFLATE_BATCH - self.batch.len();
+            let (now, rest) = data.split_at(room.min(data.len()));
+            self.batch.extend_from_slice(now);
+            data = rest;
+            if self.batch.len() == DEFLATE_BATCH {
+                deflate(&mut self.encoder, &mut self.batch, &mut self.out).await?;
+                send(self.queue, Encoded::Data(std::mem::take(&mut self.out))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<(), ArchiveError> {
+        deflate(&mut self.encoder, &mut self.batch, &mut self.out).await?;
+        let encoder = self.encoder.take().ok_or_else(lost)?;
+        let entry = encoder.finish(&mut self.out)?;
+        send(self.queue, Encoded::Data(self.out)).await?;
+        send(self.queue, Encoded::Done(entry)).await
     }
 }
 
@@ -1066,6 +1222,7 @@ pub(crate) mod tests {
         format: DeliveryFormat,
         /// Parts compressed at once, and the memory they share.
         parallel: (u32, u64),
+        encoding: ExportEncoding,
     }
 
     const JOB: u128 = 7;
@@ -1091,6 +1248,7 @@ pub(crate) mod tests {
                 part_key: None,
                 format: DeliveryFormat::Sealed,
                 parallel: (1, DEFAULT_COMPRESSION_MEMORY),
+                encoding: ExportEncoding::Ndjson,
             }
         }
 
@@ -1141,6 +1299,7 @@ pub(crate) mod tests {
                 format: self.format,
                 parallel_entries: 1,
                 compression_memory: DEFAULT_COMPRESSION_MEMORY,
+                encoding: self.encoding,
             }
             .with_parallel_compression(self.parallel.0, self.parallel.1)
             .expect("parallel settings");
@@ -1239,7 +1398,8 @@ pub(crate) mod tests {
             let archive = scratch.open(artifact).await;
             let manifest: serde_json::Value =
                 serde_json::from_slice(&read_entry(&archive, MANIFEST_NAME)).expect("manifest");
-            assert_eq!(manifest["schema_version"], 1);
+            assert_eq!(manifest["schema_version"], 2);
+            assert_eq!(manifest["encoding"], "ndjson");
             assert_eq!(
                 manifest["volumes"].as_array().map(Vec::len),
                 Some(artifacts.len())
@@ -1887,6 +2047,93 @@ pub(crate) mod tests {
             assert!(decrypt_entry(&archive, README_NAME, &wrong).is_err());
         }
         assert_eq!(seen, parts.len());
+    }
+
+    const ROWS: &[u8] = b"{\"id\":1,\"name\":\"Ada\"}\n{\"id\":2,\"note\":\"a,b\"}\n";
+
+    #[tokio::test]
+    async fn csv_and_json_entries_are_converted_and_listed_as_written() {
+        let expected = [
+            (
+                ExportEncoding::Json,
+                "[\n{\"id\":1,\"name\":\"Ada\"},\n{\"id\":2,\"note\":\"a,b\"}\n]\n",
+            ),
+            (
+                ExportEncoding::Csv,
+                "id,name,note\r\n1,Ada,\r\n2,,\"a,b\"\r\n",
+            ),
+        ];
+        for (encoding, text) in expected {
+            for parallel in [(1, DEFAULT_COMPRESSION_MEMORY), (4, 12 * 1024 * 1024)] {
+                let mut scratch = Scratch::new();
+                scratch.encoding = encoding;
+                scratch.parallel = parallel;
+                let registry = registry([TestSection::new("profile")]);
+                let mut parts = Vec::new();
+                for seq in 0..3 {
+                    parts.push(scratch.part("profile", seq, ROWS.to_vec()).await);
+                }
+                let artifacts = scratch
+                    .assemble(1 << 20, &registry, &parts)
+                    .await
+                    .expect("assemble");
+                let archive = scratch.open(&artifacts[0]).await;
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&read_entry(&archive, MANIFEST_NAME)).expect("json");
+                assert_eq!(manifest["encoding"], encoding.as_str());
+                let listed = manifest["parts"].as_array().expect("parts");
+                assert_eq!(listed.len(), 3);
+                for (seq, entry) in (1..).zip(listed) {
+                    let path = format!("sections/profile/part-{seq:05}.{}", encoding.extension());
+                    assert_eq!(entry["path"], path.as_str());
+                    let data = read_entry(&archive, &path);
+                    assert_eq!(String::from_utf8_lossy(&data), text, "{encoding:?}");
+                    assert_eq!(entry["bytes"], len(&data));
+                    assert_eq!(
+                        entry["sha256"],
+                        hex(Sha256::digest(&data).as_ref()).as_str()
+                    );
+                    assert_eq!(entry["rows"], 1, "the section's row count is kept");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aes_zip_entries_take_the_encodings_extension() {
+        let mut scratch = Scratch::new();
+        scratch.format = DeliveryFormat::AesZip;
+        scratch.encoding = ExportEncoding::Csv;
+        let registry = registry([TestSection::new("profile")]);
+        let parts = vec![scratch.part("profile", 0, ROWS.to_vec()).await];
+        let artifacts = scratch
+            .assemble(1 << 20, &registry, &parts)
+            .await
+            .expect("assemble");
+        let archive = stored(&scratch, &artifacts[0]).await;
+        let password = password_of(&artifacts[0]);
+        let data = decrypt_entry(&archive, "parts/part-00001.csv", &password).expect("entry");
+        assert_eq!(data, b"id,name,note\r\n1,Ada,\r\n2,,\"a,b\"\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_row_that_is_no_object_fails_a_csv_export_permanently() {
+        let mut scratch = Scratch::new();
+        scratch.encoding = ExportEncoding::Csv;
+        let registry = registry([TestSection::new("profile")]);
+        let parts = vec![
+            scratch
+                .part("profile", 0, b"{\"id\":1}\n[1,2]\n".to_vec())
+                .await,
+        ];
+        let before = files_under(&scratch.dir);
+        let err = scratch
+            .assemble(1 << 20, &registry, &parts)
+            .await
+            .expect_err("not CSV");
+        assert!(matches!(err, ArchiveError::RowNotObject), "{err:?}");
+        assert_eq!(SectionError::from(err).kind, SectionErrorKind::Permanent);
+        assert_eq!(files_under(&scratch.dir), before, "no volume was written");
     }
 
     /// 7-Zip is what most subjects will open a volume with. Runs where `7z` is installed; CI

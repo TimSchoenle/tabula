@@ -99,8 +99,14 @@ The plaintext of a volume is a ZIP64 archive, written in one pass:
 - Every entry is DEFLATE with a data descriptor (general purpose flag bit 3), "version needed"
   20, or 45 with ZIP64 extra fields when an entry or offset needs them. Entries are made by UNIX
   with mode `0600`.
-- `sections/<section>/part-<seq>.ndjson` holds one part. A section's parts may spread over
-  several volumes; a part never splits.
+- `sections/<section>/part-<seq>.<ext>` holds one part, in the archive's encoding
+  (`ExportEncoding`): `ndjson` copies the part as stored; `json` writes `[`, then each row on
+  its own line after `\n` (the first) or `,\n`, then `\n]\n` (`[]\n` for no rows); `csv`
+  writes RFC 4180 with CRLF line ends, a header row of the part's top-level keys (none for an empty part), each
+  row's new keys sorted and appended in row order, strings as they are, `null` and missing keys
+  as empty cells, and other values as their JSON text from the part, so numbers keep every
+  digit. `<ext>` is the encoding's name. A section's
+  parts may spread over several volumes; a part never splits.
 - `manifest.json` and `README.html` are in every volume.
 
 The download name is `<prefix>-export-<job>-<nnn>.zip` (`volume_file_name`).
@@ -119,7 +125,7 @@ with AE-2, as WinZip's AE-x specification lays it out:
   HMAC-SHA1(ciphertext)[..10]`. PBKDF2-HMAC-SHA1 with 1000 rounds over the password and salt
   gives 66 bytes: the AES key, the HMAC key, then the verifier. The counter is 128-bit
   little-endian, starting at 1.
-- Parts are named `parts/part-<n>.ndjson`, numbered over the whole job in manifest order, since
+- Parts are named `parts/part-<n>.<ext>`, numbered over the whole job in manifest order, since
   names are not encrypted. `manifest.json` and `README.html` keep their names.
 
 The password is 16 random bytes, written as 26 characters of unpadded RFC 4648 base32
@@ -132,9 +138,10 @@ archive.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "job_id": "…",
   "as_of": "2026-12-06T10:00:00Z",
+  "encoding": "ndjson",
   "volumes": [{ "number": 1, "file_name": "…", "entries": ["sections/profile/part-00001.ndjson"] }],
   "parts": [{ "section": "profile", "path": "sections/profile/part-00001.ndjson",
               "volume": 1, "rows": 12, "bytes": 3456, "sha256": "…" }],
@@ -143,8 +150,9 @@ archive.
 ```
 
 Every volume carries the same manifest, so any one of them lists what all of them must hold.
-`sha256` is the lowercase hex digest of the part's plaintext. `schema_version` rises with any
-change a reader could trip over.
+`sha256` and `bytes` describe the entry's uncompressed data as it is in the archive, after
+conversion to `encoding` (`ndjson`, `json` or `csv`); `rows` is the section's row count.
+`schema_version` rises with any change a reader could trip over: 2 added `encoding`.
 
 ### `README.html`
 

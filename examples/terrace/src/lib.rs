@@ -198,6 +198,7 @@ pub fn documented_defaults() -> serde_json::Value {
         format: tabula_core::DeliveryFormat::default(),
         parallel_entries: ArchiveSettings::DEFAULT_PARALLEL_ENTRIES,
         compression_memory: tabula_archive::DEFAULT_COMPRESSION_MEMORY,
+        encoding: tabula_archive::ExportEncoding::default(),
     };
     serde_json::json!({
         "runtime": without(&runtime, &["light_class", "heavy_class", "heavy_cost"]),

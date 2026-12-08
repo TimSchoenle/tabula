@@ -8,6 +8,7 @@ use tabula_core::{ExportPolicy, JobId};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::encode::ExportEncoding;
 use crate::manifest::Described;
 
 pub(crate) const README_NAME: &str = "README.html";
@@ -16,6 +17,7 @@ pub(crate) const README_NAME: &str = "README.html";
 pub(crate) fn render(
     job: JobId,
     as_of: OffsetDateTime,
+    encoding: ExportEncoding,
     sections: &[Described<'_>],
     volumes: u32,
 ) -> String {
@@ -38,10 +40,19 @@ pub(crate) fn render(
          <p><code>manifest.json</code> lists every volume and every file, with the number of rows \
          and the SHA-256 of each data file. To check one, compute its SHA-256 (for example \
          <code>sha256sum FILE</code>, or <code>certutil -hashfile FILE SHA256</code> on Windows) \
-         and compare it with the <code>sha256</code> listed for its <code>path</code>. Data files \
-         are UTF-8 text with one JSON object per line.</p>\n\
-         <h2>Sections</h2>\n",
+         and compare it with the <code>sha256</code> listed for its <code>path</code>. ",
     );
+    out.push_str(match encoding {
+        ExportEncoding::Ndjson => "Data files are UTF-8 text with one JSON object per line.",
+        ExportEncoding::Json => {
+            "Data files are UTF-8 JSON, each an array of JSON values, one row per line."
+        }
+        ExportEncoding::Csv => {
+            "Data files are UTF-8 CSV with a header row naming the columns; values that are \
+             lists or objects are written as JSON."
+        }
+    });
+    out.push_str("</p>\n<h2>Sections</h2>\n");
     for section in sections {
         let info = &section.info;
         let _ = writeln!(
@@ -119,6 +130,7 @@ mod tests {
         let html = render(
             JobId::new(),
             datetime!(2026-12-01 0:00 UTC),
+            ExportEncoding::Ndjson,
             &crate::manifest::describe(&registry([section])),
             1,
         );
@@ -139,6 +151,7 @@ mod tests {
         let html = render(
             JobId::new(),
             datetime!(2026-12-01 0:00 UTC),
+            ExportEncoding::Ndjson,
             &crate::manifest::describe(&registry([held, TestSection::new("own")])),
             1,
         );
@@ -147,5 +160,23 @@ mod tests {
             html.contains("Held by Pay &amp; Co &lt;payments&gt;, a third party"),
             "{html}"
         );
+    }
+
+    #[test]
+    fn says_how_data_files_are_written() {
+        for (encoding, says) in [
+            (ExportEncoding::Ndjson, "one JSON object per line"),
+            (ExportEncoding::Json, "each an array of JSON values"),
+            (ExportEncoding::Csv, "UTF-8 CSV with a header row"),
+        ] {
+            let html = render(
+                JobId::new(),
+                datetime!(2026-12-01 0:00 UTC),
+                encoding,
+                &[],
+                1,
+            );
+            assert!(html.contains(says), "{html}");
+        }
     }
 }

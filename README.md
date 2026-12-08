@@ -96,6 +96,24 @@ The digest is SHA-256 by default. `TicketScheme::hmac` keys it with a server-sid
 hasher built as `TicketHasher::new(current, Some(previous))` keeps redeeming tickets minted
 under the previous scheme, so keep the previous one for at least the longest ticket lifetime.
 
+### Export encodings
+
+Parts are stored as NDJSON. `ArchiveConfig::with_encoding` (or `encoding` in `ArchiveSettings`)
+picks what the subject gets in the archive; the manifest names it:
+
+- `Ndjson`, the default: the parts as stored, one JSON object per line (`.ndjson`).
+- `Json`: one JSON array per part, one row per line, rows copied verbatim (`.json`).
+- `Csv`: RFC 4180 with CRLF line ends and a header row (`.csv`). Each top-level key is a column,
+  in the order keys first appear in the part; a string cell holds the string, `null` or a
+  missing key an empty cell, and nested values their compact JSON. A row that is not a JSON
+  object fails the export permanently. Cells are not escaped against spreadsheet formulas,
+  since that would alter the subject's data; a cell that starts with `=`, `+`, `-` or `@` is
+  written as it is.
+
+Converting needs the size and digest of every entry before the manifest is written, so JSON
+reads each part twice and CSV three times (once more for its columns). Assembly converts while
+it compresses, so memory stays bounded.
+
 ### Delivery formats and channels
 
 `ArchiveConfig::with_format` (or `format` in `ArchiveSettings`) picks how volumes are packaged,
@@ -314,7 +332,7 @@ host's keys. tabula never depends on terrace-config itself.
 | `SweeperConfig` | runtime | `interval` and `orphan_grace` are required. |
 | `PgStoreConfig` | store-pg | Every field has a default. |
 | `BlobStoreSettings` | blob | One store: `backend` plus its section (`root`, `s3`, `gcs`, `azure`); `open` builds it. |
-| `ArchiveSettings` | archive | Volume prefix, size cap, compression level, parts compressed at once and their memory ceiling; `into_config` takes the part size. |
+| `ArchiveSettings` | archive | Volume prefix, size cap, compression level, parts compressed at once and their memory ceiling, entry encoding (`ndjson`, `json`, `csv`); `into_config` takes the part size. |
 | `Terms` | archive | Volume lifetime and download count. |
 | `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
 | `ApiSettings` | http | A processor API: base URL, timeout, body limit, rate, retries. |

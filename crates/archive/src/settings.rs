@@ -9,6 +9,7 @@ use tabula_core::DeliveryFormat;
 
 use crate::assemble::{ArchiveConfig, DEFAULT_COMPRESSION_MEMORY, InvalidArchiveConfig};
 use crate::deliver::{DEFAULT_REDIRECT_TTL, DeliveryChannel};
+use crate::encode::ExportEncoding;
 use crate::key_dir::{KeyRingDir, LoadKeyRingError};
 use crate::keys::{AesKeyRing, InvalidKeyRing};
 use crate::zip::DEFAULT_LEVEL;
@@ -43,6 +44,11 @@ pub struct ArchiveSettings {
     #[serde(default = "default_compression_memory")]
     #[cfg_attr(feature = "describe", config(range(min = 3_145_728)))]
     pub compression_memory: u64,
+    /// How rows are written into part entries: `ndjson` as stored, `json` as one array per
+    /// part, or `csv` with a header row.
+    #[serde(default)]
+    #[cfg_attr(feature = "describe", config(values))]
+    pub encoding: ExportEncoding,
 }
 
 const fn default_level() -> u32 {
@@ -73,6 +79,7 @@ impl ArchiveSettings {
         ArchiveConfig::new(&self.prefix, self.volume_max_bytes, part_max_bytes)?
             .with_compression_level(self.compression_level)?
             .with_format(self.format)
+            .with_encoding(self.encoding)
             .with_parallel_compression(self.parallel_entries, self.compression_memory)
     }
 }
