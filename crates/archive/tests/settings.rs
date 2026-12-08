@@ -71,12 +71,12 @@ mod configured {
         .expect("reads");
         assert!(level.into_config(1).is_err(), "level above 9");
         let parallel: ArchiveSettings = serde_json::from_str(
-            r#"{"prefix":"acme","volume_max_bytes":4096,"parallel_entries":4,"compression_memory":1048576}"#,
+            r#"{"prefix":"acme","volume_max_bytes":4096,"parallel_entries":4,"compression_memory":8388608}"#,
         )
         .expect("reads");
         assert!(
             parallel.into_config(1).is_err(),
-            "less than 2 MiB per entry"
+            "less than 3 MiB per entry"
         );
     }
 
