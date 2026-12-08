@@ -3,7 +3,7 @@
 Postgres implementation of `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore`,
 `RestrictionFeed`, `AuditStore` and `EventOutbox` for the [tabula](../../README.md) engine, in its
 own schema `tabula`. Triggers write the audit trail (`tabula.job_events`) in the transaction of each change;
-`EventOutbox` hands it to consumers in commit order and wakes them with `NOTIFY tabula_events`.
+`EventOutbox` hands it to consumers in `(txn, seq)` order and wakes them with `NOTIFY tabula_events`.
 
 - `migrate(&pool)` applies the schema and keeps its history in `tabula._sqlx_migrations`.
 - `export_migrations(dir, format)` writes the same migrations as Flyway, Liquibase or plain SQL

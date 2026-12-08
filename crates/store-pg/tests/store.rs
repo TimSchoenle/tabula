@@ -2170,3 +2170,25 @@ async fn a_transient_retry_waits_for_the_later_of_backoff_and_hint() {
 async fn status(store: &PgJobStore, job: JobId) -> JobStatus {
     store.job(job).await.expect("read").expect("job").status
 }
+
+/// Both notification waits together leave a two-connection pool a connection for work: the event
+/// listener has its own.
+#[tokio::test]
+async fn the_event_listener_takes_no_work_connection() {
+    let fresh = support::fresh_pool().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with((*fresh.connect_options()).clone())
+        .await
+        .expect("small pool");
+    let store = store(pool, 1);
+    store.wait_for_work(Duration::from_millis(50)).await;
+    tabula_core::EventOutbox::wait_for_events(&store, Duration::from_millis(50)).await;
+    let endpoint = tabula_core::EndpointId::new("hooks").expect("endpoint id");
+    let cursor = tabula_core::EventOutbox::lock_endpoint(&store, &endpoint)
+        .await
+        .expect("a work connection is left")
+        .expect("no one else holds the endpoint");
+    cursor.commit().await.expect("commit");
+}
