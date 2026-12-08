@@ -16,6 +16,10 @@ mod audit {
     tabula_testkit::audit_store_conformance!(tabula_testkit::memory::MemoryStore::default());
 }
 
+mod outbox {
+    tabula_testkit::event_outbox_conformance!(tabula_testkit::memory::MemoryStore::default());
+}
+
 mod memory_blobs {
     tabula_testkit::blob_store_conformance!((tabula_testkit::memory::MemoryBlobStore::new(), ()));
 }

@@ -210,6 +210,23 @@ one from configuration). The signature covers the body's exact bytes, so whoever
 report checks it against the published public key (`ReportKey::public_key`) with
 `verify_report` or any Ed25519 tool.
 
+### Job events and webhooks
+
+The audit trail doubles as an outbox. `EventKind` names what a receiver hears about:
+`job.created`, `job.ready` (an export's volumes can be downloaded), `job.failed` and
+`erasure.completed`. `tabula_http::WebhookDispatcher` reads the trail through `EventOutbox` and
+posts each event to every endpoint that wants it, signed as
+[Standard Webhooks](https://www.standardwebhooks.com/) do (`webhook-id`, `webhook-timestamp`,
+`webhook-signature: v1,<HMAC-SHA256>` with a `whsec_` secret per endpoint). Each endpoint keeps
+its own cursor in the store, so one slow or failing receiver never holds back another. A failed
+delivery is retried with exponential backoff (`WebhookPolicy`: 8 attempts from 30 seconds up to
+6 hours by default) while newer events keep flowing, and then given up on and kept for the
+operator. Delivery is at least once: a receiver deduplicates on `webhook-id`. Every replica may
+run a dispatcher; an endpoint is served by one replica at a time, and Postgres wakes the
+dispatcher with `LISTEN tabula_events` instead of polling. A new endpoint starts at the events
+recorded after it first runs, never replaying history. `WebhookSettings` (`serde` feature) builds
+the dispatcher from configuration.
+
 ### Tenants
 
 A `SubjectRef` is a tenant and an id: `SubjectRef::new(id)` uses the default tenant,
@@ -356,9 +373,10 @@ host's keys. tabula never depends on terrace-config itself.
 | `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
 | `ReportKeySettings` | archive | The id and Ed25519 seed audit reports are signed with. |
 | `ApiSettings` | http | A processor API: base URL, timeout, body limit, rate, retries. |
+| `WebhookSettings` | http | Webhook endpoints by id (URL, secret, event kinds, tenant), attempts, backoff, timeout, batch, poll; `build` makes the dispatcher. |
 
 Durations are written `30s`, `15m`, `7d` or `1h30m` (terrace-scalars). Every type refuses unknown
-keys. Secrets (S3 and Azure keys, a GCS service account, inline key-encryption keys) are marked
+keys. Secrets (S3 and Azure keys, a GCS service account, inline key-encryption keys, webhook secrets) are marked
 secret in the schema, so terrace-config takes them from the secrets directory or `_FILE` variables,
 and none of them is ever serialized back. Nothing validates on deserialization alone: call each
 type's `validate` (or `open`, `into_config`, `load`) once the configuration is loaded, which also

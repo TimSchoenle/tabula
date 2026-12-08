@@ -61,3 +61,46 @@ fn refuses_unknown_keys_and_inconsistent_retries() {
         Err(InvalidApiSettings::RetryRange { .. })
     ));
 }
+
+#[test]
+fn webhook_settings_read_endpoints_and_never_write_secrets() {
+    use tabula_core::EventKind;
+    use tabula_http::webhook::{WebhookSettings, WebhookSettingsError};
+
+    let settings: WebhookSettings = serde_json::from_value(serde_json::json!({
+        "endpoints": {
+            "crm": {
+                "url": "https://crm.example/hooks",
+                "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+                "events": ["job.ready", "erasure.completed"],
+                "tenant": "acme",
+            },
+        },
+        "retry_base": "1m",
+    }))
+    .expect("reads");
+    assert_eq!(settings.policy().retry_base, Duration::from_secs(60));
+    assert_eq!(settings.policy().max_attempts, 8, "the default");
+    let endpoints = settings.endpoints().expect("endpoints");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].id.as_str(), "crm");
+    assert!(endpoints[0].events.contains(&EventKind::ErasureCompleted));
+    assert_eq!(
+        endpoints[0]
+            .tenant
+            .as_ref()
+            .map(tabula_core::TenantId::as_str),
+        Some("acme")
+    );
+    let written = serde_json::to_string(&settings).expect("writes");
+    assert!(!written.contains("whsec_"), "{written}");
+
+    let bad: WebhookSettings = serde_json::from_value(serde_json::json!({
+        "endpoints": { "crm": { "url": "https://crm.example", "secret": "whsec_c2hvcnQ=" } },
+    }))
+    .expect("reads");
+    assert!(matches!(
+        bad.endpoints(),
+        Err(WebhookSettingsError::Secret { endpoint, .. }) if endpoint == "crm"
+    ));
+}

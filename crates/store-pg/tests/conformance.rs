@@ -33,3 +33,9 @@ mod audit {
 
     tabula_testkit::audit_store_conformance!(store().await);
 }
+
+mod outbox {
+    use super::store;
+
+    tabula_testkit::event_outbox_conformance!(store().await);
+}

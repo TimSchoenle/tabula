@@ -10,6 +10,7 @@ pub mod clock;
 #[cfg(feature = "describe")]
 pub mod config;
 pub mod deadline;
+pub mod events;
 pub mod fanout;
 pub mod id;
 pub mod keys;
@@ -39,6 +40,10 @@ pub use clock::Clock;
 pub use deadline::{
     DeadlineExtension, ExtendOutcome, ExtensionReason, InvalidReason, add_months, check_extension,
     latest_extension, statutory_deadline,
+};
+pub use events::{
+    EndpointCursor, EndpointId, EventKind, EventOutbox, InvalidEndpointId, OutboxEvent,
+    OutboxPosition, Retry,
 };
 pub use fanout::KeyFanout;
 pub use id::{

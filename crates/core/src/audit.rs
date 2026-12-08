@@ -58,6 +58,10 @@ pub enum AuditAction {
     /// The job's status changed.
     #[serde(rename = "job.status")]
     JobStatus {
+        /// Export or erasure; `None` for an event recorded before stores kept it (migration
+        /// 0025).
+        #[serde(default)]
+        kind: Option<JobKind>,
         /// The status before.
         from: JobStatus,
         /// The status after.
@@ -222,6 +226,7 @@ mod tests {
                 region: None,
             },
             AuditAction::JobStatus {
+                kind: Some(JobKind::Export),
                 from: JobStatus::Queued,
                 to: JobStatus::Running,
                 error: None,

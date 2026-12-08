@@ -14,6 +14,7 @@
 mod artifacts;
 mod audit;
 mod blob;
+mod outbox;
 mod restrictions;
 
 use std::any::Any;
@@ -78,6 +79,8 @@ pub struct MemoryStore {
     /// Tells a transaction from [`JobStore::begin`] apart from another store's.
     id: Uuid,
     work: Notify,
+    /// Woken when an audit event is recorded.
+    events: Notify,
     /// Held by the orphan sweep's lock.
     orphans: Arc<AtomicBool>,
 }
@@ -97,6 +100,7 @@ impl MemoryStore {
             config,
             id: Uuid::new_v4(),
             work: Notify::new(),
+            events: Notify::new(),
             orphans: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -214,6 +218,11 @@ struct State {
     /// The audit trail, in order; `audit_swept` events before it were swept.
     audit: Vec<tabula_core::AuditEvent>,
     audit_swept: u64,
+    /// The outbox: each endpoint's cursor (the last `seq` it moved past), the endpoints whose
+    /// cursor is held, and deferred deliveries by endpoint and `seq`.
+    cursors: HashMap<String, u64>,
+    held_endpoints: std::collections::HashSet<String>,
+    retries: BTreeMap<(String, u64), outbox::Deferred>,
 }
 
 #[derive(Debug)]

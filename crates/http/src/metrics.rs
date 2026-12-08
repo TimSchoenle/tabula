@@ -12,6 +12,10 @@ pub const API_REQUEST_DURATION: &str = "tabula_api_request_duration_seconds";
 /// Time a request waited for the rate limiter, labelled by `section`.
 pub const API_RATE_LIMIT_WAIT: &str = "tabula_api_rate_limit_wait_seconds";
 
+/// Webhook deliveries, labelled by `endpoint` and `outcome` (`delivered`, `deferred` for a
+/// failure that will be retried, `given_up`).
+pub const WEBHOOK_DELIVERIES: &str = "tabula_webhook_deliveries_total";
+
 /// Registers descriptions for every series above. Call once after installing a recorder.
 pub fn describe() {
     ::metrics::describe_counter!(API_REQUESTS, "Requests sent to processor APIs.");
@@ -20,6 +24,7 @@ pub fn describe() {
         ::metrics::Unit::Seconds,
         "Time per processor API request, body included."
     );
+    ::metrics::describe_counter!(WEBHOOK_DELIVERIES, "Webhook delivery attempts by outcome.");
     ::metrics::describe_histogram!(
         API_RATE_LIMIT_WAIT,
         ::metrics::Unit::Seconds,
@@ -48,4 +53,9 @@ pub(crate) fn request_duration(section: &str, elapsed: Duration) {
 pub(crate) fn rate_limited(section: &str, waited: Duration) {
     ::metrics::histogram!(API_RATE_LIMIT_WAIT, "section" => section.to_owned())
         .record(waited.as_secs_f64());
+}
+
+pub(crate) fn webhook(endpoint: &str, outcome: &'static str) {
+    ::metrics::counter!(WEBHOOK_DELIVERIES, "endpoint" => endpoint.to_owned(), "outcome" => outcome)
+        .increment(1);
 }

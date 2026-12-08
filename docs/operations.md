@@ -145,6 +145,18 @@ next to the key-encryption keys, and publish the public key (`ReportKey::public_
 id where recipients of reports can find it. To rotate, sign with a new id and keep publishing
 the old public key for as long as reports signed with it may be checked.
 
+## Webhooks
+
+Run `WebhookDispatcher::run` on every replica that should deliver; each endpoint is served by
+one replica at a time and moves on when that replica stops. Generate a secret per endpoint
+(`echo "whsec_$(openssl rand -base64 32)"`) and give the same value to the receiver. Watch
+`tabula_webhook_deliveries_total{endpoint, outcome}`: a rising `given_up` count means a receiver
+is down for longer than the retry window. Given-up deliveries stay in `tabula.event_retries`
+with their last error. Removing an endpoint from configuration leaves its cursor behind; delete
+its `tabula.event_cursors` row (retries go with it) when it will not come back. Sweeping the
+audit trail also drops undelivered events older than the cutoff, so keep the retention longer
+than the retry window.
+
 ## Legacy data
 
 Data written by tabula's predecessor stays readable until it expires. Nothing has to be

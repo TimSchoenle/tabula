@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.event_cursors SET txn = $2, seq = $3\n             WHERE endpoint = $1 AND (txn, seq) < ($2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36eced52a6aa43cd2b44818f8632d2f7b169a33d9eafb3b2dde4c3532ff07968"
+}
