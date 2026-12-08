@@ -136,7 +136,11 @@ async fn an_event_is_posted_signed_to_the_endpoints_that_want_it() {
     assert_eq!(json["type"], "job.created");
     assert_eq!(json["data"]["job_id"], id.to_string());
     assert_eq!(json["data"]["tenant"], "default");
-    assert_eq!(json["data"]["detail"]["external_ref"], "ticket-7");
+    assert_eq!(json["data"]["detail"]["kind"], "export");
+    assert!(
+        !request.body().windows(8).any(|w| w == b"ticket-7"),
+        "the host's reference is not sent"
+    );
     assert!(
         !request.body().windows(2).any(|w| w == b"s1"),
         "the subject is not sent"
