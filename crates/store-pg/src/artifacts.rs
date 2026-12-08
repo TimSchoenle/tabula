@@ -507,6 +507,15 @@ impl TicketStore for PgJobStore {
             return abandon(tx, None).await;
         };
         let granted = if ticket.expires_at > now {
+            // The audit trigger dates the download by this redemption's time, which
+            // `last_download_at` (the maximum over all redemptions) is not.
+            sqlx::query!(
+                "SELECT set_config('tabula.download_at', $1::timestamptz::text, true)",
+                now,
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend)?;
             sqlx::query!(
                 r#"UPDATE tabula.artifacts a
                    SET downloads = a.downloads + 1,

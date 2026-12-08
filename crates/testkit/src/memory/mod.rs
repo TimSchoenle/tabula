@@ -4,13 +4,15 @@
 //! [`ArtifactStore`](tabula_core::ArtifactStore) and
 //! [`RestrictionStore`](tabula_core::RestrictionStore) with the semantics `tabula-store-pg` has:
 //! the same phase transitions, leases, retries, deferrals, erase levels, blob sweeps, purges,
-//! tickets, erasure ledger, deadlines and restrictions. [`MemoryBlobStore`] implements [`tabula_core::BlobStore`].
+//! tickets, erasure ledger, deadlines, restrictions and audit trail
+//! ([`tabula_core::AuditStore`]). [`MemoryBlobStore`] implements [`tabula_core::BlobStore`].
 //!
 //! Every call holds one lock for its whole effect, so calls are serialisable, as the Postgres
 //! store's transactions are. Nothing survives the process, and nothing is shared between two
 //! stores: workers that should share a queue share one `Arc<MemoryStore>`.
 
 mod artifacts;
+mod audit;
 mod blob;
 mod restrictions;
 
@@ -209,6 +211,9 @@ struct State {
     /// The erasure ledger, keyed by `(erased_at, tenant, digest)` so it lists in order.
     ledger: BTreeMap<(OffsetDateTime, String, String), LedgerEntry>,
     restrictions: BTreeMap<tabula_core::RestrictionId, tabula_core::Restriction>,
+    /// The audit trail, in order; `audit_swept` events before it were swept.
+    audit: Vec<tabula_core::AuditEvent>,
+    audit_swept: u64,
 }
 
 #[derive(Debug)]
@@ -860,7 +865,7 @@ fn expires(now: OffsetDateTime, span: Duration) -> Result<OffsetDateTime, StoreE
 #[async_trait]
 impl JobStore for MemoryStore {
     async fn create_job(&self, job: NewJob, now: OffsetDateTime) -> Result<(), StoreError> {
-        self.lock()?.insert_job(job, now)?;
+        self.lock_at(now)?.insert_job(job, now)?;
         self.work.notify_waiters();
         Ok(())
     }
@@ -874,7 +879,7 @@ impl JobStore for MemoryStore {
             corrupt("a job without a subject cannot be checked for an active one")
         })?;
         {
-            let mut state = self.lock()?;
+            let mut state = self.lock_at(now)?;
             let active = state
                 .jobs
                 .iter()
@@ -910,7 +915,7 @@ impl JobStore for MemoryStore {
         now: OffsetDateTime,
     ) -> Result<Option<ClaimedTask>, StoreError> {
         let cap = self.config.max_in_flight_per_job.get();
-        self.lock()?.claim(worker, profile, cap, now)
+        self.lock_at(now)?.claim(worker, profile, cap, now)
     }
 
     async fn heartbeat(
@@ -941,7 +946,7 @@ impl JobStore for MemoryStore {
         done: Completion,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
-        let (settle, wake) = self.lock()?.complete(task, lease_id, done, now)?;
+        let (settle, wake) = self.lock_at(now)?.complete(task, lease_id, done, now)?;
         if wake {
             self.work.notify_waiters();
         }
@@ -957,7 +962,7 @@ impl JobStore for MemoryStore {
         not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
-        let mut state = self.lock()?;
+        let mut state = self.lock_at(now)?;
         let Some((_, _, runs)) = state.owned(task, lease_id) else {
             return Ok(Settle::LeaseLost);
         };
@@ -984,7 +989,7 @@ impl JobStore for MemoryStore {
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
         {
-            let mut state = self.lock()?;
+            let mut state = self.lock_at(now)?;
             let Some((_, _, runs)) = state.owned(task, lease_id) else {
                 return Ok(Settle::LeaseLost);
             };
@@ -1001,7 +1006,7 @@ impl JobStore for MemoryStore {
     }
 
     async fn reap(&self, now: OffsetDateTime) -> Result<ReapReport, StoreError> {
-        let report = self.lock()?.reap(now);
+        let report = self.lock_at(now)?.reap(now);
         if report.requeued > 0 {
             self.work.notify_waiters();
         }
@@ -1009,7 +1014,7 @@ impl JobStore for MemoryStore {
     }
 
     async fn cancel_job(&self, job: JobId, now: OffsetDateTime) -> Result<(), StoreError> {
-        self.lock()?.cancel_job(job, now)
+        self.lock_at(now)?.cancel_job(job, now)
     }
 
     async fn end_subject_exports(
@@ -1017,7 +1022,7 @@ impl JobStore for MemoryStore {
         subject: &SubjectRef,
         now: OffsetDateTime,
     ) -> Result<Vec<JobId>, StoreError> {
-        Ok(self.lock()?.end_subject_exports(subject, now))
+        Ok(self.lock_at(now)?.end_subject_exports(subject, now))
     }
 
     async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError> {
@@ -1076,7 +1081,7 @@ impl JobStore for MemoryStore {
             ));
         };
         {
-            let mut state = self.lock()?;
+            let mut state = self.lock_at(now)?;
             // Postgres holds the task's lock from `complete_finalize` to the commit; here the
             // lease is checked again instead, and a commit that lost it applies nothing.
             let Some((job, _, true)) = state.owned(task, lease) else {
@@ -1282,7 +1287,7 @@ impl JobStore for MemoryStore {
         reason: &ExtensionReason,
         now: OffsetDateTime,
     ) -> Result<ExtendOutcome, StoreError> {
-        let mut state = self.lock()?;
+        let mut state = self.lock_at(now)?;
         let Some(row) = state.jobs.get_mut(&job) else {
             return Ok(ExtendOutcome::NotFound);
         };

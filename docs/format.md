@@ -171,6 +171,48 @@ u64 BE length of the tenant || tenant (UTF-8) || u64 BE length of the subject id
 
 so no pair of tenant and id digests like another. The subject id itself is stored nowhere.
 
+## Audit events
+
+`tabula.job_events` holds one row per audited change: `seq` (rising), `tenant_id`, `job_id`,
+`at`, `action` and `detail` (JSONB). Triggers on `jobs`, `tasks` and `artifacts` write it in the
+transaction of the change; no foreign key ties it to the rows it describes. Actions and their
+detail keys:
+
+| `action` | `detail` |
+|---|---|
+| `job.created` | `kind`, `deadline`, `region` |
+| `job.status` | `from`, `to`, `error` (when `to` is `failed`) |
+| `job.deadline_extended` | `deadline`, `original`, `reason` |
+| `part.recorded` | `section`, `seq`, `rows`, `bytes` |
+| `section.erased` | `section`, `seq` |
+| `section.verified` | `section` |
+| `task.failed` | `phase`, `section`, `error` |
+| `artifact.created` | `artifact`, `volume`, `bytes`, `expires_at` |
+| `artifact.downloaded` | `artifact`, `volume`, `downloads` |
+| `artifact.purged` | `artifact`, `volume`, `reason` |
+
+Times are RFC 3339 strings. `AuditEvent` serializes as `{"seq", "job", "tenant", "at",
+"action", "detail"}`.
+
+### Audit reports
+
+`audit_report` writes UTF-8 JSON:
+
+```json
+{
+  "type": "tabula-audit-report",
+  "schema_version": 1,
+  "job_id": "…",
+  "key_id": "audit-2027",
+  "generated_at": "2027-01-15T08:00:00Z",
+  "events": [{ "seq": 1, "job": "…", "tenant": "default", "at": "…",
+               "action": "job.created", "detail": { "kind": "erase", "…": "…" } }]
+}
+```
+
+The signature is plain Ed25519 (RFC 8032) over the body's exact bytes, under the key published
+as `key_id`; nothing is prefixed or hashed first.
+
 ## Download tickets
 
 `tabula.download_tickets` keeps a ticket's digest only: 64 lowercase hex characters, SHA-256 of the ticket by

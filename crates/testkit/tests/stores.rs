@@ -12,6 +12,10 @@ mod blob_records {
     tabula_testkit::blob_record_conformance!(tabula_testkit::memory::MemoryStore::default());
 }
 
+mod audit {
+    tabula_testkit::audit_store_conformance!(tabula_testkit::memory::MemoryStore::default());
+}
+
 mod memory_blobs {
     tabula_testkit::blob_store_conformance!((tabula_testkit::memory::MemoryBlobStore::new(), ()));
 }

@@ -12,4 +12,4 @@ Test helpers for hosts of the [tabula](../../README.md) engine.
   key, for one).
 - `stores` and `blobs`: conformance suites for store and blob backends, as macros that expand
   to one test per check (`job_store_conformance!`, `restriction_store_conformance!`,
-  `blob_record_conformance!`, `blob_store_conformance!`).
+  `audit_store_conformance!`, `blob_record_conformance!`, `blob_store_conformance!`).

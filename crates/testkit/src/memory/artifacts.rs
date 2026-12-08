@@ -17,21 +17,21 @@ use super::{MemoryStore, State, corrupt, expires};
 
 #[derive(Debug)]
 pub(super) struct Artifact {
-    job: JobId,
-    volume: u32,
+    pub(super) job: JobId,
+    pub(super) volume: u32,
     store: StoreId,
     blob_key: String,
     format: DeliveryFormat,
     wrapped_key: Option<WrappedKey>,
     sha256: String,
-    bytes: u64,
-    expires_at: OffsetDateTime,
+    pub(super) bytes: u64,
+    pub(super) expires_at: OffsetDateTime,
     max_downloads: u32,
-    downloads: u32,
+    pub(super) downloads: u32,
     first_download_at: Option<OffsetDateTime>,
     last_download_at: Option<OffsetDateTime>,
-    purged_at: Option<OffsetDateTime>,
-    purge_reason: Option<PurgeReason>,
+    pub(super) purged_at: Option<OffsetDateTime>,
+    pub(super) purge_reason: Option<PurgeReason>,
     purge_claim: Option<Uuid>,
     purge_claim_until: Option<OffsetDateTime>,
     blob_deleted_at: Option<OffsetDateTime>,
@@ -182,7 +182,7 @@ impl TicketStore for MemoryStore {
         digest: &TicketDigest,
         now: OffsetDateTime,
     ) -> Result<Option<DownloadGrant>, StoreError> {
-        let mut state = self.lock()?;
+        let mut state = self.lock_at(now)?;
         // Removing is what makes the ticket single-use.
         let Some(ticket) = state.tickets.remove(digest.as_str()) else {
             return Ok(None);
@@ -285,7 +285,7 @@ impl ArtifactStore for MemoryStore {
             .ok()
             .and_then(|d| now.checked_sub(d))
             .ok_or_else(|| corrupt("drain is too long to represent"))?;
-        let mut state = self.lock()?;
+        let mut state = self.lock_at(now)?;
         let mut due: Vec<(OffsetDateTime, ArtifactId)> = state
             .artifacts
             .iter()
@@ -334,7 +334,7 @@ impl ArtifactStore for MemoryStore {
         claim: &PurgeClaim,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
-        let mut state = self.lock()?;
+        let mut state = self.lock_at(now)?;
         let Some(artifact) = state
             .artifacts
             .get_mut(&claim.artifact)

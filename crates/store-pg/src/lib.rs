@@ -17,6 +17,7 @@
 //! Queries are checked at compile time against this crate's own offline cache in `.sqlx/`.
 
 mod artifacts;
+mod audit;
 mod export;
 mod ledger;
 mod restrictions;

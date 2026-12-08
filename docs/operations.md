@@ -134,6 +134,17 @@ The prefix comes from the key itself, not from a recorded column, so switching i
 store that holds blobs hides them. Give the fanned-out store a new id over a new prefix, route
 new blobs to it, and keep the old one configured until it is empty.
 
+## Audit trail
+
+The audit trail grows by a handful of rows per part and volume and is never pruned by the
+engine. Call `AuditStore::sweep_audit(now - retention)` on a schedule, with the retention the
+host's record-keeping requires; nothing else depends on old events.
+
+Generate the report signing seed once (`openssl rand -base64 32`), keep it in the secret store
+next to the key-encryption keys, and publish the public key (`ReportKey::public_key`) with its
+id where recipients of reports can find it. To rotate, sign with a new id and keep publishing
+the old public key for as long as reports signed with it may be checked.
+
 ## Legacy data
 
 Data written by tabula's predecessor stays readable until it expires. Nothing has to be

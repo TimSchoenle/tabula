@@ -12,6 +12,7 @@ use crate::deliver::{DEFAULT_REDIRECT_TTL, DeliveryChannel};
 use crate::encode::ExportEncoding;
 use crate::key_dir::{KeyRingDir, LoadKeyRingError};
 use crate::keys::{AesKeyRing, InvalidKeyRing};
+use crate::report::{InvalidReportKey, ReportKey};
 use crate::zip::DEFAULT_LEVEL;
 
 /// The configurable part of [`ArchiveConfig`].
@@ -218,5 +219,29 @@ impl KeyRingSettings {
             current,
             self.keys.iter().map(|(id, key)| (id.as_str(), key)),
         )?)
+    }
+}
+
+/// The key audit reports are signed with ([`ReportKey`]), as configuration names it.
+/// Serializing writes the id, never the seed.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+pub struct ReportKeySettings {
+    /// The id the public key is published under: 1 to 64 of `[A-Za-z0-9._-]`.
+    pub id: String,
+    /// The Ed25519 seed: 32 bytes of standard base64.
+    #[serde(skip_serializing)]
+    #[cfg_attr(feature = "describe", config(secret))]
+    pub seed: SecretString,
+}
+
+impl ReportKeySettings {
+    /// The signing key.
+    ///
+    /// # Errors
+    /// [`InvalidReportKey`] for a malformed id or a seed that is not 32 bytes of base64.
+    pub fn into_key(self) -> Result<ReportKey, InvalidReportKey> {
+        ReportKey::from_base64(&self.id, &self.seed)
     }
 }

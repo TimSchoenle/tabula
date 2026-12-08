@@ -34,6 +34,10 @@ hmac = { workspace = true, features = ["zeroize"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 sha1 = { version = "0.11", default-features = false }
 base64 = { workspace = true }
+# Signs audit reports (`report.rs`), so a third party holding the public key can check one. Same
+# RustCrypto/dalek family as the AES and SHA crates above; HMAC would leave only the host able
+# to verify.
+ed25519-dalek = { version = "3", features = ["zeroize"] }
 bytes = { workspace = true }
 tabula-core = { path = "../core" }
 # Raw DEFLATE and CRC-32. The ZIP framing around them is written here: see `zip.rs`.

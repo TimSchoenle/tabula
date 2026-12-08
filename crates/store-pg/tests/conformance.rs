@@ -27,3 +27,9 @@ mod blob_records {
 
     tabula_testkit::blob_record_conformance!(store().await);
 }
+
+mod audit {
+    use super::store;
+
+    tabula_testkit::audit_store_conformance!(store().await);
+}

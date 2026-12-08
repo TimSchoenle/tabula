@@ -35,7 +35,7 @@ stable, and the crates are not published: depend on a git tag.
 | Crate | Owns | I/O |
 |---|---|---|
 | `tabula-core` | types, the job and task state machine, the traits below, key validation | none |
-| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore` over Postgres, schema `tabula` | Postgres |
+| `tabula-store-pg` | `JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore`, `AuditStore` over Postgres, schema `tabula` | Postgres |
 | `tabula-blob` | `BlobStore`: filesystem; with features `s3`, `gcs`, `azure`, object storage | disk / HTTP |
 | `tabula-runtime` | the worker (claims, leases, heartbeats, retries, shutdown) and the sweeper | via the traits |
 | `tabula-archive` | encrypted ZIP64 volumes: assembling, sealing, opening, ranged opening | via the traits |
@@ -60,8 +60,8 @@ stable, and the crates are not published: depend on a git tag.
 | `PurgeAudit` | runtime | Records each expired or purged deliverable the sweeper deletes. |
 | `Clock` | core | Time, for tests. `tabula_runtime::SystemClock` is the real one. |
 
-A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore` and
-`RestrictionStore` (`tabula_store_pg::PgJobStore` implements all four), and `BlobStore`
+A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore`,
+`RestrictionStore` and `AuditStore` (`tabula_store_pg::PgJobStore` implements all five), and `BlobStore`
 (`tabula_blob`). A `Placement` is optional: see [Blob stores and placement](#blob-stores-and-placement).
 
 ### Testing sections
@@ -75,15 +75,15 @@ none. Both report an error message that contains the subject's id, so give the t
 id that cannot occur by chance.
 
 `tabula_testkit::memory` runs the worker without Postgres or a bucket: `MemoryStore` implements
-`JobStore`, `ArtifactStore`, `TicketStore` and `RestrictionStore` with the Postgres store's
-semantics, and `MemoryBlobStore` implements `BlobStore`. Workers that share a queue share one
+`JobStore`, `ArtifactStore`, `TicketStore`, `RestrictionStore` and `AuditStore` with the
+Postgres store's semantics, and `MemoryBlobStore` implements `BlobStore`. Workers that share a queue share one
 `Arc<MemoryStore>`. In a finalizer, `MemoryTx::on_commit` stands in for the host's own writes,
 which run only if the transaction commits. The Postgres-only operator methods (listing, retry,
 purge on request) have no in-memory version yet.
 
 `tabula_testkit::stores` is the contract both stores are held to:
-`job_store_conformance!(fresh_store)`, `restriction_store_conformance!(fresh_store)` and
-`blob_record_conformance!(fresh_store)` expand to one `#[tokio::test]` per check, for a store
+`job_store_conformance!(fresh_store)`, `restriction_store_conformance!(fresh_store)`,
+`audit_store_conformance!(fresh_store)` and `blob_record_conformance!(fresh_store)` expand to one `#[tokio::test]` per check, for a store
 backend of a host's own. `tabula_testkit::blobs` does the same for blob stores:
 `blob_store_conformance!((fresh_blob_store, guard))` runs on `MemoryBlobStore`, `FsBlobStore` and
 every `ObjectBlobStore` backend.
@@ -190,6 +190,25 @@ at most two further months, with a reason for the subject, while the job is open
 deadline passes; `ExtendOutcome` says which rule refused it. The job keeps the original deadline
 and the reason (`JobRecord::extension`). `JobStore::due_jobs(before, limit)` lists open jobs due
 before a time, soonest first, for a host that warns before a deadline is missed.
+
+### Audit trail
+
+The store keeps an audit trail of every request (`AuditStore`), written in the transaction of
+each change it records: the job created and each status change, a deadline extended, each part
+recorded, each partition erased and section verified, a task failing for good, each volume
+written, downloaded and purged. Postgres writes it with triggers (`tabula.job_events`,
+migration 0024), so no write path skips it. Events hold section names, counts, times and ids,
+never a subject identifier or row data, and outlive the job's data: `AuditStore::job_audit(job)`
+still answers after the export is purged or the subject erased. Error texts are the sections'
+own `SectionError` messages, which must not hold subject data either. The trail starts with
+migration 0024; earlier changes are not backfilled. `sweep_audit(cutoff)` deletes events
+recorded before a time; the host decides how long it keeps evidence.
+
+`tabula_archive::audit_report(job, &events, now, &key)` renders a job's trail as one JSON
+document and signs it with Ed25519 (`ReportKey`, from a 32-byte seed; `ReportKeySettings` reads
+one from configuration). The signature covers the body's exact bytes, so whoever receives a
+report checks it against the published public key (`ReportKey::public_key`) with
+`verify_report` or any Ed25519 tool.
 
 ### Tenants
 
@@ -335,6 +354,7 @@ host's keys. tabula never depends on terrace-config itself.
 | `ArchiveSettings` | archive | Volume prefix, size cap, compression level, parts compressed at once and their memory ceiling, entry encoding (`ndjson`, `json`, `csv`); `into_config` takes the part size. |
 | `Terms` | archive | Volume lifetime and download count. |
 | `KeyRingSettings` | archive | A mounted key directory, or inline keys with `current`. |
+| `ReportKeySettings` | archive | The id and Ed25519 seed audit reports are signed with. |
 | `ApiSettings` | http | A processor API: base URL, timeout, body limit, rate, retries. |
 
 Durations are written `30s`, `15m`, `7d` or `1h30m` (terrace-scalars). Every type refuses unknown
