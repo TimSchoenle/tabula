@@ -462,8 +462,8 @@ mod tests {
             restriction,
         };
         let shown = format!("{change:?}");
-        for secret in ["subject-42", "note-text", "ref-77"] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+        for hidden in ["subject-42", "note-text", "ref-77"] {
+            assert!(!shown.contains(hidden), "a redacted field shows: {shown}");
         }
         assert!(shown.contains("ads"), "the purpose stays: {shown}");
     }
