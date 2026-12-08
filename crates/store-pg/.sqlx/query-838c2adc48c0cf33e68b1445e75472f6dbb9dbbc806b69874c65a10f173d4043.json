@@ -1,0 +1,127 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE tabula.recipient_notices SET settled_at = GREATEST($2, required_at), outcome = $3, settle_note = $4 WHERE id = $1 AND settled_at IS NULL RETURNING id, tenant_id, recipient, cause_kind, cause_id, required_at, settled_at, outcome, settle_note",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "tenant_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "recipient",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "recipient"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "cause_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "cause_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "cause_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "cause_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "required_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "required_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "settled_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "settled_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "outcome",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "settle_note",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.recipient_notices",
+            "name": "settle_note"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "838c2adc48c0cf33e68b1445e75472f6dbb9dbbc806b69874c65a10f173d4043"
+}

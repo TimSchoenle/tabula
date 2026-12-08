@@ -51,3 +51,9 @@ mod holds {
 
     tabula_testkit::legal_hold_conformance!(store().await);
 }
+
+mod rectifications {
+    use super::store;
+
+    tabula_testkit::rectification_conformance!(store().await);
+}

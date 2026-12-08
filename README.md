@@ -226,6 +226,28 @@ it plans an erasure:
 A hold placed after an erasure was planned does not change it. Holds keep their subject after
 the erasure, since they are the record of why data was kept; the engine never deletes them.
 
+### Rectification and recipient notices
+
+The host corrects a subject's data itself (Art. 16), usually with one update in its own system,
+and records the correction with `RectificationStore::record_rectification`: the subject, the
+sections corrected and a note on what changed (describe the change, not the data). A subject can
+see its rectifications (`rectifications_for`). Erasing the subject deletes them
+(`forget_subject`).
+
+Art. 19 requires telling every recipient the data was disclosed to about a rectification, an
+erasure or a restriction, unless that is impossible or would take disproportionate effort. The
+host names those recipients (`RecipientId`, its own names, such as `crm` or `billing_partner`)
+with `require_notices(cause, recipients)`, where the cause is a `NoticeCause`: a rectification,
+an erasure job or a restriction. Each recipient is owed one `Notice` per cause; asking again
+returns the notice already owed. The host then settles each notice with `settle_notice`, as
+`Notified`, `Impossible` or `DisproportionateEffort` (the last two need a note on why).
+`pending_notices(tenant, after, limit)` pages through the notices still open.
+
+Writes take a `StoreTx` from `begin_notices()`, so a correction and its record commit together.
+`rectification.recorded` and `notice.required` are published as events: a webhook endpoint per
+recipient, filtered to `notice.required`, can deliver the notices. Notices and events name the
+recipient and the cause, never the subject; an erasure's notices are in its job's trail too.
+
 ### Subject identifiers and the erasure ledger
 
 A job carries the identifiers the host already knows (`NewJob::identifiers`). For the rest,
@@ -279,8 +301,8 @@ report checks it against the published public key (`ReportKey::public_key`) with
 
 The audit trail doubles as an outbox. `EventKind` names what a receiver hears about:
 `job.created`, `job.ready` (an export's volumes can be downloaded), `job.failed`,
-`erasure.completed` and `restriction.changed` (which names the restriction and its purpose,
-never the subject). `tabula_http::WebhookDispatcher` reads the trail through `EventOutbox` and
+`erasure.completed`, `restriction.changed` (which names the restriction and its purpose,
+never the subject), `rectification.recorded` and `notice.required` (see above). `tabula_http::WebhookDispatcher` reads the trail through `EventOutbox` and
 posts each event to every endpoint that wants it, signed as
 [Standard Webhooks](https://www.standardwebhooks.com/) do (`webhook-id`, `webhook-timestamp`,
 `webhook-signature: v1,<HMAC-SHA256>` with a `whsec_` secret per endpoint). Each endpoint keeps

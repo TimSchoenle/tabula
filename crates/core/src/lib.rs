@@ -21,6 +21,7 @@ pub mod model;
 pub mod namespace;
 pub mod placement;
 pub mod profile;
+pub mod rectification;
 pub mod registry;
 pub mod resolve;
 pub mod restriction;
@@ -78,6 +79,11 @@ pub use placement::{
 #[cfg(feature = "serde")]
 pub use placement::{InvalidPlacement, PlacementSettings};
 pub use profile::{ProfileError, WorkerProfile};
+pub use rectification::{
+    InvalidRecipientId, MAX_NOTE_TEXT, MAX_NOTICE_PAGE, NewRectification, Notice, NoticeCause,
+    NoticeId, NoticeOutcome, RecipientId, Rectification, RectificationId, RectificationStore,
+    check_notice_page, checked_note_text, checked_settle_note,
+};
 pub use registry::{RegistryError, SectionRegistry};
 pub use resolve::{ResolveContext, SubjectResolver};
 pub use restriction::{

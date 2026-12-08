@@ -174,8 +174,10 @@ so no pair of tenant and id digests like another. The subject id itself is store
 ## Audit events
 
 `tabula.job_events` holds one row per audited change: `seq` (rising), `tenant_id`, `job_id`
-(null for a restriction's or a legal hold's event), `at`, `action` and `detail` (JSONB). Triggers on `jobs`,
-`tasks`, `artifacts`, `processing_restrictions`, `legal_holds` and `erasure_exemptions` write it in the transaction of the change; no
+(null for the event of a restriction, a legal hold, a rectification, or a notice not about an
+erasure), `at`, `action` and `detail` (JSONB). Triggers on `jobs`, `tasks`, `artifacts`,
+`processing_restrictions`, `legal_holds`, `erasure_exemptions`, `rectifications` and
+`recipient_notices` write it in the transaction of the change; no
 foreign key ties it to the rows it describes. Actions and their detail keys:
 
 | `action` | `detail` |
@@ -197,6 +199,9 @@ foreign key ties it to the rows it describes. Actions and their detail keys:
 | `section.exempted` | `section`, `hold`, `basis` |
 | `hold.placed` | `hold`, `basis`, `sections` (`null` for all), `until` |
 | `hold.released` | `hold` |
+| `rectification.recorded` | `rectification`, `sections` |
+| `notice.required` | `notice`, `recipient`, `cause` (`{"kind", "id"}`; the job's trail for an erasure) |
+| `notice.settled` | `notice`, `recipient`, `outcome` |
 
 Times are RFC 3339 strings. `AuditEvent` serializes as `{"seq", "job", "tenant", "at",
 "action", "detail"}`.

@@ -19,6 +19,7 @@ use crate::id::{ArtifactId, JobId, TenantId};
 use crate::legal_hold::{HoldBasis, HoldId};
 use crate::model::{JobKind, JobStatus, TaskPhase};
 use crate::placement::Region;
+use crate::rectification::{NoticeCause, NoticeId, NoticeOutcome, RecipientId, RectificationId};
 use crate::restriction::{Purpose, RestrictionBasis, RestrictionId};
 use crate::store::StoreError;
 
@@ -28,10 +29,11 @@ pub struct AuditEvent {
     /// Position in the store's trail, from 1, rising with every event. Within one job, events
     /// recorded by one change share their time, and `seq` orders them.
     pub seq: u64,
-    /// The job the event belongs to; `None` for a restriction's or a legal hold's event, which
-    /// names the restriction or the hold in its detail.
+    /// The job the event belongs to; `None` for the event of a restriction, a legal hold, a
+    /// rectification or a notice not about an erasure, which names what it is about in its
+    /// detail.
     pub job: Option<JobId>,
-    /// The tenant of the job, the restriction or the hold.
+    /// The tenant of the job, or of what the event is about.
     pub tenant: TenantId,
     /// When the change happened, by the clock the store was given.
     #[serde(with = "time::serde::rfc3339")]
@@ -222,6 +224,34 @@ pub enum AuditAction {
         /// The hold.
         hold: HoldId,
     },
+    /// A rectification of the subject's data was recorded.
+    #[serde(rename = "rectification.recorded")]
+    RectificationRecorded {
+        /// The rectification.
+        rectification: RectificationId,
+        /// The sections whose data was corrected.
+        sections: Vec<String>,
+    },
+    /// A recipient is owed a notice.
+    #[serde(rename = "notice.required")]
+    NoticeRequired {
+        /// The notice.
+        notice: NoticeId,
+        /// Whom to tell.
+        recipient: RecipientId,
+        /// What about.
+        cause: NoticeCause,
+    },
+    /// A notice was settled.
+    #[serde(rename = "notice.settled")]
+    NoticeSettled {
+        /// The notice.
+        notice: NoticeId,
+        /// Whom it was for.
+        recipient: RecipientId,
+        /// How it was settled.
+        outcome: NoticeOutcome,
+    },
 }
 
 impl AuditAction {
@@ -246,6 +276,9 @@ impl AuditAction {
             Self::SectionExempted { .. } => "section.exempted",
             Self::HoldPlaced { .. } => "hold.placed",
             Self::HoldReleased { .. } => "hold.released",
+            Self::RectificationRecorded { .. } => "rectification.recorded",
+            Self::NoticeRequired { .. } => "notice.required",
+            Self::NoticeSettled { .. } => "notice.settled",
         }
     }
 

@@ -413,8 +413,9 @@ pub trait JobStore: Send + Sync {
     /// Opens a transaction for finalising an erasure.
     async fn begin(&self) -> Result<Box<dyn StoreTx>, StoreError>;
 
-    /// Clears the subject reference and the identifiers of every job of `subject`, inside `tx`.
-    /// Returns the jobs changed.
+    /// Clears the subject reference and the identifiers of every job of `subject`, and deletes
+    /// its download tickets and [`Rectification`](crate::Rectification)s, inside `tx`. Returns
+    /// the jobs changed.
     ///
     /// # Errors
     /// [`StoreError::Corrupt`] when `tx` is not this store's transaction.

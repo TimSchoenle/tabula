@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM tabula.rectifications WHERE tenant_id = $2 AND subject_ref = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e1cc175ef8af3db6d9c4a17684c60f7b60605c97299a9faa418a08d0fef87bd"
+}

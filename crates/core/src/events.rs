@@ -39,16 +39,27 @@ pub enum EventKind {
     /// [`RestrictionFeed`](crate::RestrictionFeed).
     #[serde(rename = "restriction.changed")]
     RestrictionChanged,
+    /// A rectification of a subject's data was recorded (`rectification.recorded`). The event
+    /// names the rectification and its sections, never the subject.
+    #[serde(rename = "rectification.recorded")]
+    RectificationRecorded,
+    /// A recipient is owed a notice of a rectification, erasure or restriction
+    /// (`notice.required`), Art. 19 GDPR. The event names the notice, the recipient and the
+    /// cause; the host settles the notice once it has told the recipient.
+    #[serde(rename = "notice.required")]
+    NoticeRequired,
 }
 
 impl EventKind {
     /// Every kind, in a fixed order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::JobCreated,
         Self::JobReady,
         Self::JobFailed,
         Self::ErasureCompleted,
         Self::RestrictionChanged,
+        Self::RectificationRecorded,
+        Self::NoticeRequired,
     ];
 
     /// The event's name, such as `job.ready`.
@@ -60,6 +71,8 @@ impl EventKind {
             Self::JobFailed => "job.failed",
             Self::ErasureCompleted => "erasure.completed",
             Self::RestrictionChanged => "restriction.changed",
+            Self::RectificationRecorded => "rectification.recorded",
+            Self::NoticeRequired => "notice.required",
         }
     }
 
@@ -79,6 +92,8 @@ impl EventKind {
             | AuditAction::RestrictionUpgraded { .. }
             | AuditAction::RestrictionLiftScheduled { .. }
             | AuditAction::RestrictionLifted { .. } => Some(Self::RestrictionChanged),
+            AuditAction::RectificationRecorded { .. } => Some(Self::RectificationRecorded),
+            AuditAction::NoticeRequired { .. } => Some(Self::NoticeRequired),
             _ => None,
         }
     }
@@ -264,6 +279,22 @@ mod tests {
                     purpose: crate::Purpose::new("ads").expect("valid purpose"),
                 },
                 Some(EventKind::RestrictionChanged),
+            ),
+            (
+                AuditAction::NoticeRequired {
+                    notice: crate::NoticeId::new(),
+                    recipient: crate::RecipientId::new("crm").expect("valid recipient"),
+                    cause: crate::NoticeCause::Erasure(crate::JobId::new()),
+                },
+                Some(EventKind::NoticeRequired),
+            ),
+            (
+                AuditAction::NoticeSettled {
+                    notice: crate::NoticeId::new(),
+                    recipient: crate::RecipientId::new("crm").expect("valid recipient"),
+                    outcome: crate::NoticeOutcome::Notified,
+                },
+                None,
             ),
         ];
         for (action, kind) in cases {
