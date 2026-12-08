@@ -74,6 +74,9 @@ component_management:
     - component_id: tabula_proto
       name: tabula-proto
       paths: ['crates/proto/**']
+    - component_id: tabula_server
+      name: tabula-server
+      paths: ['crates/server/**']
     - component_id: tabula_testkit
       name: tabula-testkit
       paths: ['crates/testkit/**']

@@ -43,6 +43,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-http` | helpers for sections backed by processor APIs: status mapping, pagination, rate limits, erasure | via the host's client |
 | `tabula-axum` | an axum router for a subject's requests (export, status, cancel, tickets, download) with its OpenAPI 3.1 document | HTTP |
 | `tabula-proto` | the task API contract (`tabula.task.v1`): protobuf types and the tonic client and server, generated and committed | gRPC |
+| `tabula-server` | the task API for remote workers (`tabula.task.v1`), with ServiceAccount and OIDC token checks and per-principal scopes | gRPC |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -395,6 +396,19 @@ are RFC 9457 problem details that name no subject. `GET /openapi.json` (or
 `RequestApi::openapi()`) is the OpenAPI 3.1 description, derived from the handlers. Erasures are
 not requested here: they are created in the host's own transaction that freezes the subject. See
 [crates/axum/README.md](crates/axum/README.md).
+
+### Remote workers
+
+A section can live in another service, in any language, and still run under the engine's
+leases, retries and deferrals. `tabula-server`'s `TaskApi` serves the task API
+(`tabula.task.v1`, see `proto/`): a service registers its sections (`RegisterSection`, stored in
+the `SectionCatalog` with a version that must rise when a policy changes), claims their tasks
+under the class `svc.<name>` with a long poll, streams an extract's rows in batches, and
+settles. Callers authenticate with a JWT: a projected Kubernetes ServiceAccount token with
+audience `tabula`, checked against the cluster issuer's keys (`JwtAuthenticator`), with a
+`TokenReview` fallback; each principal's `Scope` names the sections it owns. The server seals
+the rows with the job's part key, so services never hold keys. See
+[crates/server/README.md](crates/server/README.md).
 
 ### Configuration
 

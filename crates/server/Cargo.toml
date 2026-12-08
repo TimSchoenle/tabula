@@ -1,0 +1,47 @@
+[package]
+name = "tabula-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "tabula as a service: the task API remote workers in any language claim their sections' work from, and its credential checks."
+# Not on crates.io until 1.0; consumers depend on a git tag.
+publish = false
+
+[dependencies]
+aes-gcm = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+# Verifies ServiceAccount and OIDC tokens. aws-lc-rs is already in the tree under the object
+# stores and rustls; the pure-Rust backend would bring `rsa`, which carries an open advisory.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+prost-types = "0.14"
+rand = { workspace = true }
+# JWKS discovery and the TokenReview fallback. rustls only, as everywhere else here.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+secrecy = { workspace = true }
+tabula-archive = { path = "../archive" }
+tabula-core = { path = "../core" }
+tabula-proto = { path = "../proto" }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+tabula-testkit = { path = "../testkit" }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+[lints]
+workspace = true
