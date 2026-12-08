@@ -1,0 +1,47 @@
+# tabula-server (binary)
+
+The process that runs tabula as a service: the gRPC task API remote workers call
+(`tabula.task.v1.TaskService`), the engine that plans, assembles and settles their jobs from the
+section catalog, the sweeper, and optionally the HTTP request API (`tabula-axum`) that host
+backends call for their subjects. Every replica runs the same process; replicas share only
+Postgres and the blob stores, so they scale out behind any gRPC-aware load balancer.
+
+This is a workspace of its own, like `examples/terrace/`: it pulls in terrace-config, a gRPC and
+an HTTP server and a log formatter, which the libraries have no use for. The libraries it wires
+together are documented in their crates; this README covers running it.
+
+## Running
+
+```text
+TABULA_CONFIG=/etc/tabula/server.toml TABULA_SECRETS_DIR=/run/secrets tabula-server
+```
+
+Configuration is read through terrace-config with the prefix `TABULA_`: a TOML file, then the
+environment (`TABULA_TASKS__LEASE=45s`), `_FILE` variables and a secrets directory whose file
+names spell keys with `__` (`tasks__lease_token_key`). Render the full reference with
+
+```text
+cargo run --bin schema -- --format markdown   # or toml, json-schema
+```
+
+Secrets, never in the TOML file: `database_url`, `tasks.lease_token_key` (32 bytes of base64,
+the same on every replica), the key ring (`keys.keys.<id>`, or a mounted directory with
+`keys.dir`), and optionally `ledger_key` and `requests.ticket_key`.
+
+Logs are JSON on stdout; `RUST_LOG` filters them (default `info`). SIGTERM stops claims, drains
+the engine's tasks and closes both servers.
+
+## Who may call
+
+- **Remote workers** authenticate with a JWT, in Kubernetes a projected ServiceAccount token
+  with audience `auth.audience` (default `tabula`). `workers` maps each token's `sub` to the
+  sections it may register and serve; a section has exactly one owner.
+- **Host backends** call the request API with their own token and name the subject in the
+  `tabula-subject` header (`tabula-tenant`, `tabula-region` optional). Only principals listed
+  under `requests.hosts` are accepted. The host vouches for the subject, so list backends only,
+  never a token a browser holds.
+
+## Not included
+
+No health endpoint yet: probe the ports with a TCP check. The image is built by
+[`Dockerfile`](Dockerfile); the Helm chart lives in the separate Helm chart repository.

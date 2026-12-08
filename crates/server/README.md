@@ -70,5 +70,22 @@ claim's context sealed with AES-256-GCM under `GrantKey`, which every replica mu
 extract's rows are stored one sealed chunk per batch and joined into the part on `Complete`;
 chunks of a claim that never completes are under the job's prefix and go with its blob sweeps.
 
-Not here yet: the binary, its configuration and the engine's own worker over the catalog
-(next), row JSON Schema validation, and audit events per register, claim and settle.
+A part is capped at `UploadLimits::max_part_bytes` (64 MiB by default); the archive's volume
+cap is checked against it, and a section whose partition outgrows it fails that task and must
+plan smaller partitions.
+
+## Engine
+
+`Engine` runs the server's own workers over the catalog. Every `refresh` (30 s) it marks sections
+that have not claimed for `gone_after` (a day) gone, reads the catalog, and when it changed,
+drains its workers and starts them again on the new registry: each remote section is a
+`RemoteSection` proxy in `svc.<name>`, whose work only its service runs, while the engine plans
+jobs, assembles volumes (`ArchiveFinisher`) and finalizes erasures. A gone section's tasks
+follow `GonePolicy`: `Fail` fails the job, `SkipExports` leaves the section out of exports;
+erasures of a gone section always fail. `HostAuthenticate` lets listed host backends call
+`tabula-axum`'s request API for a subject named in a header.
+
+The binary that wires all of this to a configuration is in
+[apps/server/](../../apps/server/README.md).
+
+Not here yet: row JSON Schema validation, and audit events per register, claim and settle.

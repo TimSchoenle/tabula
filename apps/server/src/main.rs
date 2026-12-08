@@ -1,0 +1,307 @@
+//! `tabula-server`: the task API remote workers call, the engine that plans and assembles their
+//! jobs, the sweeper, and optionally the request API host backends call.
+//!
+//! ```text
+//! TABULA_CONFIG=/etc/tabula/server.toml TABULA_SECRETS_DIR=/run/secrets tabula-server
+//! ```
+//!
+//! Every replica runs the same process: they share only Postgres and the blob stores. SIGTERM
+//! (or Ctrl-C) stops claims, drains the engine's tasks and ends the servers gracefully.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tabula_archive::{ArchiveConfig, Delivery, KeyRingSettings, ReloadingKeyRing};
+use tabula_axum::{RequestApi, RequestPolicy, Stores};
+use tabula_core::{BlobStores, Clock, KeyProvider, PurgeClaim};
+use tabula_proto::task::v1::task_service_server::TaskServiceServer;
+use tabula_runtime::{PurgeAudit, Sweeper, SystemClock};
+use tabula_server::{
+    Authenticator, Engine, EngineParts, FallbackAuthenticator, HostAuthenticate, HttpJwks,
+    JwtAuthenticator, JwtPolicy, TaskApi, TaskApiParts, TokenReviewAuthenticator,
+};
+use tabula_server_app::{AuthSettings, Built, BuiltRequests, Config, loader};
+use tabula_store_pg::PgJobStore;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+/// Largest gRPC message the task API reads. A batch of rows must fit: workers size batches by
+/// bytes as well as by count.
+const MAX_MESSAGE_BYTES: usize = 16 << 20;
+
+/// How often a mounted key directory is checked for a rotated ring.
+const KEY_WATCH: Duration = Duration::from_secs(30);
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let config: Config = match loader().load() {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::error!(%error, "cannot load the configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+    let built = match config.build() {
+        Ok(built) => built,
+        Err(error) => {
+            tracing::error!(%error, "invalid configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error, "cannot start the runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(serve(built)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "tabula-server stopped");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(built: Built) -> Result<(), String> {
+    let store = connect(&built).await?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let shutdown = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+
+    let keys = key_ring(&built.keys, &shutdown, &mut tasks)?;
+    let auth = authenticator(&built.auth)?;
+
+    let api = TaskApi::new(
+        TaskApiParts {
+            jobs: store.clone(),
+            catalog: store.clone(),
+            restrictions: store.clone(),
+            blobs: built.blobs.clone(),
+            keys: Arc::clone(&keys),
+            auth: Arc::clone(&auth),
+            scopes: built.scopes,
+            grants: built.grants,
+            clock: Arc::clone(&clock),
+        },
+        built.tasks,
+    )
+    .map_err(|e| format!("task API: {e}"))?;
+    let service = TaskServiceServer::new(api)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES);
+    let stop = shutdown.clone();
+    let addr = built.tasks_listen;
+    tasks.spawn(async move {
+        tracing::info!(%addr, "tabula serves the task API");
+        if let Err(error) = tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_shutdown(addr, stop.cancelled())
+            .await
+        {
+            tracing::error!(%error, "the task API stopped");
+            stop.cancel();
+        }
+    });
+
+    if let Some(requests) = built.requests {
+        let parts = RequestParts {
+            store: store.clone(),
+            blobs: built.blobs.clone(),
+            keys: Arc::clone(&keys),
+            auth: Arc::clone(&auth),
+            clock: Arc::clone(&clock),
+        };
+        let addr = requests.listen;
+        let router = request_api(requests, &built.engine.archive, parts)?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("requests.listen: {e}"))?;
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            tracing::info!(%addr, "tabula serves the request API");
+            let graceful = stop.clone();
+            if let Err(error) = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { graceful.cancelled().await })
+                .await
+            {
+                tracing::error!(%error, "the request API stopped");
+                stop.cancel();
+            }
+        });
+    }
+
+    let engine = Engine::new(
+        EngineParts {
+            jobs: store.clone(),
+            catalog: store.clone(),
+            blobs: built.blobs.clone(),
+            keys,
+            clock: Arc::clone(&clock),
+            ledger: built.ledger,
+            resolver: None,
+        },
+        built.engine,
+    )
+    .map_err(|e| format!("engine: {e}"))?;
+    tasks.spawn(engine.run(shutdown.clone()));
+    let sweeper = Sweeper::new(
+        store,
+        built.blobs,
+        Arc::new(LogPurges),
+        clock,
+        built.sweeper,
+    );
+    let stop = shutdown.clone();
+    tasks.spawn(async move { sweeper.run(stop).await });
+
+    tokio::select! {
+        () = signal() => tracing::info!("tabula-server shuts down"),
+        () = shutdown.cancelled() => {}
+    }
+    shutdown.cancel();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// The job store, migrated first when asked to.
+async fn connect(built: &Built) -> Result<Arc<PgJobStore>, String> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(built.max_connections)
+        .connect(secrecy::ExposeSecret::expose_secret(&built.database_url))
+        .await
+        // sqlx's connect error does not repeat the URL.
+        .map_err(|e| format!("cannot connect to Postgres: {e}"))?;
+    if built.migrate {
+        tabula_store_pg::migrate(&pool)
+            .await
+            .map_err(|e| format!("cannot migrate: {e}"))?;
+    }
+    Ok(Arc::new(PgJobStore::new(pool, built.store.clone())))
+}
+
+/// The key ring: watched for rotations when read from a directory.
+fn key_ring(
+    settings: &KeyRingSettings,
+    shutdown: &CancellationToken,
+    tasks: &mut JoinSet<()>,
+) -> Result<Arc<dyn KeyProvider>, String> {
+    Ok(match settings.dir().map_err(|e| format!("keys: {e}"))? {
+        Some(dir) => {
+            let ring = Arc::new(ReloadingKeyRing::open(dir).map_err(|e| format!("keys: {e}"))?);
+            let stop = shutdown.clone();
+            tasks.spawn(Arc::clone(&ring).watch(KEY_WATCH, async move { stop.cancelled().await }));
+            ring
+        }
+        None => Arc::new(settings.load().map_err(|e| format!("keys: {e}"))?),
+    })
+}
+
+/// What the request API shares with the rest of the process.
+struct RequestParts {
+    store: Arc<PgJobStore>,
+    blobs: BlobStores,
+    keys: Arc<dyn KeyProvider>,
+    auth: Arc<dyn Authenticator>,
+    clock: Arc<dyn Clock>,
+}
+
+/// The request API's router, for the hosts `requests` lists.
+fn request_api(
+    requests: BuiltRequests,
+    archive: &ArchiveConfig,
+    parts: RequestParts,
+) -> Result<axum::Router, String> {
+    let delivery = Delivery::new(requests.delivery.channel(), archive, &parts.blobs)
+        .map_err(|e| format!("requests.delivery: {e}"))?;
+    let mut policy = RequestPolicy::new(requests.singleton_class);
+    policy.ticket_ttl = requests.ticket_ttl;
+    policy.max_attempts = requests.max_attempts;
+    let api = RequestApi::new(
+        Stores {
+            jobs: parts.store.clone(),
+            tickets: parts.store,
+            blobs: Arc::new(parts.blobs),
+            keys: parts.keys,
+        },
+        requests.hasher,
+        delivery,
+        Arc::new(HostAuthenticate::new(parts.auth, requests.hosts)),
+        parts.clock,
+        policy,
+    )
+    .map_err(|e| format!("requests: {e}"))?;
+    Ok(api.router())
+}
+
+/// JWTs checked against the issuer's keys, falling back to TokenReview when asked to and the
+/// keys cannot be fetched.
+fn authenticator(settings: &AuthSettings) -> Result<Arc<dyn Authenticator>, String> {
+    let source = HttpJwks::new(
+        settings.issuer.clone(),
+        settings.jwks_uri.clone(),
+        settings.ca_file.as_deref(),
+        settings.bearer_file.clone(),
+        settings.timeout,
+    )
+    .map_err(|e| format!("auth: {e}"))?;
+    let jwt: Arc<dyn Authenticator> = Arc::new(JwtAuthenticator::new(
+        JwtPolicy::new(settings.issuer.clone(), settings.audience.clone()),
+        Arc::new(source),
+    ));
+    if !settings.token_review {
+        return Ok(jwt);
+    }
+    let review = TokenReviewAuthenticator::in_cluster(settings.audience.clone(), settings.timeout)
+        .map_err(|e| format!("auth.token_review: {e}"))?;
+    Ok(Arc::new(FallbackAuthenticator::new(jwt, Arc::new(review))))
+}
+
+/// Purges are already in the audit trail (the store's triggers write them); this only logs.
+struct LogPurges;
+
+#[async_trait]
+impl PurgeAudit for LogPurges {
+    async fn purged(&self, purge: &PurgeClaim) {
+        tracing::info!(job = %purge.job, volume = purge.volume, "tabula purged a volume");
+    }
+}
+
+async fn signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                term.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = term => {}
+    }
+}

@@ -28,15 +28,19 @@ pub struct UploadLimits {
     pub max_batch_rows: usize,
     /// Most batches in one part.
     pub max_batches: u64,
+    /// Largest part, in bytes of NDJSON. A section splits its work into partitions small
+    /// enough; the archive's volume cap is checked against this.
+    pub max_part_bytes: u64,
 }
 
 impl Default for UploadLimits {
-    /// 1 MiB rows, 1000 rows a batch, 10 000 batches a part.
+    /// 1 MiB rows, 1000 rows a batch, 10 000 batches and 64 MiB a part.
     fn default() -> Self {
         Self {
             max_row_bytes: 1 << 20,
             max_batch_rows: 1000,
             max_batches: 10_000,
+            max_part_bytes: 64 << 20,
         }
     }
 }
@@ -243,6 +247,13 @@ pub(crate) async fn finish_part(
         return Err(UploadError::Unavailable(
             "the part's size does not match its rows".to_owned(),
         ));
+    }
+    if tally.bytes > limits.max_part_bytes {
+        // As below, the part stays for the sweep.
+        return Err(UploadError::Refused(format!(
+            "the part is {} bytes, more than {}: split the section's work into more partitions",
+            tally.bytes, limits.max_part_bytes
+        )));
     }
     if tally.rows != expected {
         // The part stays for the sweep: each attempt writes its own.
