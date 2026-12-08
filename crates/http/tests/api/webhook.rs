@@ -392,6 +392,18 @@ async fn a_slow_endpoint_does_not_hold_up_the_others() {
     );
 }
 
+#[test]
+fn debug_output_leaves_out_the_url_path_and_query() {
+    let mut hook = endpoint("crm", &[], None);
+    hook.url = "https://hooks.example:8443/in/abc?token=private-value"
+        .parse()
+        .expect("url");
+    let shown = format!("{hook:?}");
+    assert!(shown.contains("https://hooks.example:8443/…"), "{shown}");
+    assert!(!shown.contains("private-value"), "{shown}");
+    assert!(!shown.contains("/in/abc"), "{shown}");
+}
+
 #[tokio::test]
 async fn endpoints_are_checked() {
     let store = Arc::new(MemoryStore::default());
