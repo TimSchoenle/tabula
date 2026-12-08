@@ -1,17 +1,19 @@
-//! Processing restrictions for [`MemoryStore`]: the in-memory [`RestrictionStore`].
+//! Processing restrictions for [`MemoryStore`]: the in-memory [`RestrictionStore`] and
+//! [`RestrictionFeed`].
 
 use std::any::Any;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use tabula_core::{
-    NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId, RestrictionStore,
-    StoreError, StoreTx, SubjectRef, TenantId,
+    AuditAction, NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionChange,
+    RestrictionCursor, RestrictionFeed, RestrictionId, RestrictionPage, RestrictionStore,
+    StoreError, StoreTx, SubjectRef, TenantId, check_restriction_page,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{MemoryStore, corrupt};
+use super::{MemoryStore, State, corrupt};
 
 /// Longest lift note stored, as `tabula-store-pg`'s column allows.
 const MAX_NOTE: usize = 2000;
@@ -36,10 +38,12 @@ pub struct MemoryRestrictionTx {
     staged: BTreeMap<RestrictionId, Staged>,
 }
 
-/// A row a transaction wrote, and the committed row it read first (`None` for a new one).
+/// A row a transaction wrote, the committed row it read first (`None` for a new one), and each
+/// write in order with when it happened, for the audit trail.
 struct Staged {
     base: Option<Restriction>,
     row: Restriction,
+    writes: Vec<(Restriction, OffsetDateTime)>,
 }
 
 impl std::fmt::Debug for MemoryRestrictionTx {
@@ -52,13 +56,14 @@ impl std::fmt::Debug for MemoryRestrictionTx {
 }
 
 impl MemoryRestrictionTx {
-    /// Stages `row`, keeping the committed row it was first based on.
-    fn stage(&mut self, base: Option<Restriction>, row: Restriction) {
-        let base = match self.staged.remove(&row.id) {
-            Some(earlier) => earlier.base,
-            None => base,
+    /// Stages `row`, written at `at`, keeping the committed row it was first based on.
+    fn stage(&mut self, base: Option<Restriction>, row: Restriction, at: OffsetDateTime) {
+        let (base, mut writes) = match self.staged.remove(&row.id) {
+            Some(earlier) => (earlier.base, earlier.writes),
+            None => (base, Vec::new()),
         };
-        self.staged.insert(row.id, Staged { base, row });
+        writes.push((row.clone(), at));
+        self.staged.insert(row.id, Staged { base, row, writes });
     }
 }
 
@@ -74,6 +79,90 @@ impl StoreTx for MemoryRestrictionTx {
 
 fn same_slot(r: &Restriction, subject: &SubjectRef, purpose: &Purpose) -> bool {
     r.is_active() && r.subject == *subject && r.purpose == *purpose
+}
+
+impl State {
+    /// Moves a changed restriction to the end of the feed and appends the audit events of each
+    /// write, as `tabula-store-pg`'s triggers do per statement. Returns whether anything changed.
+    fn restriction_changed(
+        &mut self,
+        base: Option<&Restriction>,
+        writes: &[(Restriction, OffsetDateTime)],
+    ) -> bool {
+        let Some((last, _)) = writes.last() else {
+            return false;
+        };
+        if base == Some(last) {
+            return false;
+        }
+        self.restriction_rev += 1;
+        let rev = self.restriction_rev;
+        self.restriction_revs.insert(last.id, rev);
+        let mut before = base;
+        for (row, at) in writes {
+            self.audit_write(before, row, *at);
+            before = Some(row);
+        }
+        true
+    }
+
+    /// Appends the audit events of one write that took `base` to `row` at `at`.
+    fn audit_write(&mut self, base: Option<&Restriction>, row: &Restriction, at: OffsetDateTime) {
+        if base == Some(row) {
+            return;
+        }
+        let tenant = row.subject.tenant().clone();
+        let at = at.max(row.since);
+        let (restriction, purpose) = (row.id, row.purpose.clone());
+        let Some(base) = base else {
+            self.append_event(
+                tenant,
+                None,
+                row.since,
+                AuditAction::RestrictionCreated {
+                    restriction,
+                    purpose,
+                    basis: row.basis,
+                },
+            );
+            return;
+        };
+        if base.basis != row.basis {
+            self.append_event(
+                tenant.clone(),
+                None,
+                at,
+                AuditAction::RestrictionUpgraded {
+                    restriction,
+                    purpose: purpose.clone(),
+                    basis: row.basis,
+                },
+            );
+        }
+        if let (None, Some(due)) = (base.lift_due_at, row.lift_due_at) {
+            self.append_event(
+                tenant.clone(),
+                None,
+                at,
+                AuditAction::RestrictionLiftScheduled {
+                    restriction,
+                    purpose: purpose.clone(),
+                    due,
+                },
+            );
+        }
+        if let (None, Some(lifted_at)) = (base.lifted_at, row.lifted_at) {
+            self.append_event(
+                tenant,
+                None,
+                lifted_at,
+                AuditAction::RestrictionLifted {
+                    restriction,
+                    purpose,
+                },
+            );
+        }
+    }
 }
 
 impl MemoryStore {
@@ -147,8 +236,14 @@ impl RestrictionStore for MemoryStore {
                 return Err(conflict());
             }
         }
+        let mut changed = false;
         for (id, staged) in tx.staged {
+            changed |= state.restriction_changed(staged.base.as_ref(), &staged.writes);
             state.restrictions.insert(id, staged.row);
+        }
+        drop(state);
+        if changed {
+            self.events.notify_waiters();
         }
         Ok(())
     }
@@ -205,7 +300,7 @@ impl RestrictionStore for MemoryStore {
             ),
         };
         let id = row.id;
-        tx.stage(base, row);
+        tx.stage(base, row, at);
         Ok(id)
     }
 
@@ -215,6 +310,7 @@ impl RestrictionStore for MemoryStore {
         id: RestrictionId,
         note: &str,
         due: OffsetDateTime,
+        at: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError> {
         let note = checked_note(note)?;
         let tx = self.own_restriction_tx(tx)?;
@@ -226,7 +322,7 @@ impl RestrictionStore for MemoryStore {
         }
         row.lift_due_at = Some(due.max(row.since));
         row.lift_note = Some(note.to_owned());
-        tx.stage(base, row.clone());
+        tx.stage(base, row.clone(), at);
         Ok(Some(row))
     }
 
@@ -238,11 +334,20 @@ impl RestrictionStore for MemoryStore {
                 && due <= now
             {
                 // Takes effect at the time announced, not at the time this pass ran.
+                let base = row.clone();
                 row.lifted_at = Some(due);
-                lifted.push(row.clone());
+                lifted.push((base, row.clone()));
             }
         }
-        Ok(lifted)
+        for (base, row) in &lifted {
+            let at = row.lift_due_at.unwrap_or(now);
+            state.restriction_changed(Some(base), &[(row.clone(), at)]);
+        }
+        drop(state);
+        if !lifted.is_empty() {
+            self.events.notify_waiters();
+        }
+        Ok(lifted.into_iter().map(|(_, row)| row).collect())
     }
 
     async fn lift(
@@ -262,7 +367,7 @@ impl RestrictionStore for MemoryStore {
         }
         row.lifted_at = Some(at.max(row.since));
         row.lift_note = Some(note.to_owned());
-        tx.stage(base, row.clone());
+        tx.stage(base, row.clone(), at);
         Ok(Some(row))
     }
 
@@ -294,19 +399,70 @@ impl RestrictionStore for MemoryStore {
         Ok(rows)
     }
 
+    async fn is_restricted(
+        &self,
+        subject: &SubjectRef,
+        purpose: &Purpose,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .lock()?
+            .restrictions
+            .values()
+            .any(|r| same_slot(r, subject, purpose)))
+    }
+
     async fn restricted_subjects(
         &self,
         tenant: &TenantId,
         purpose: &Purpose,
+        after: Option<&str>,
+        limit: u32,
     ) -> Result<Vec<SubjectRef>, StoreError> {
+        let limit = check_restriction_page(limit)? as usize;
         let mut subjects: Vec<_> = self
             .lock()?
             .restrictions
             .values()
             .filter(|r| r.is_active() && r.subject.tenant() == tenant && r.purpose == *purpose)
+            .filter(|r| after.is_none_or(|after| r.subject.id() > after))
             .map(|r| r.subject.clone())
             .collect();
         subjects.sort_by(|a, b| a.id().cmp(b.id()));
+        subjects.truncate(limit);
         Ok(subjects)
+    }
+}
+
+#[async_trait]
+impl RestrictionFeed for MemoryStore {
+    /// Cursors are `0.<n>`, `n` counting changes.
+    async fn restriction_changes(
+        &self,
+        tenant: Option<&TenantId>,
+        after: Option<RestrictionCursor>,
+        limit: u32,
+    ) -> Result<RestrictionPage, StoreError> {
+        let limit = check_restriction_page(limit)? as usize;
+        let after = after.map_or(i64::MIN, |c| c.parts().1);
+        let state = self.lock()?;
+        let mut changes: Vec<_> = state
+            .restrictions
+            .values()
+            .filter(|r| tenant.is_none_or(|t| r.subject.tenant() == t))
+            .filter_map(|r| {
+                let rev = *state.restriction_revs.get(&r.id)?;
+                (rev > after).then(|| RestrictionChange {
+                    cursor: RestrictionCursor::new(0, rev),
+                    restriction: r.clone(),
+                })
+            })
+            .collect();
+        changes.sort_by_key(|c| c.cursor);
+        changes.truncate(limit);
+        // Commits apply under one lock: nothing committed is ever held back.
+        Ok(RestrictionPage {
+            changes,
+            held_back: false,
+        })
     }
 }

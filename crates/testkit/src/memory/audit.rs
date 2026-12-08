@@ -9,8 +9,8 @@ use std::sync::MutexGuard;
 
 use async_trait::async_trait;
 use tabula_core::{
-    ArtifactId, AuditAction, AuditEvent, AuditStore, JobId, JobStatus, StoreError, TaskId,
-    TaskPhase, TaskStatus,
+    ArtifactId, AuditAction, AuditEvent, AuditStore, JobId, JobStatus, RestrictionId, StoreError,
+    TaskId, TaskPhase, TaskStatus, TenantId,
 };
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -98,6 +98,17 @@ impl State {
         let Some(tenant) = self.jobs.get(&job).map(|j| j.tenant.clone()) else {
             return;
         };
+        self.append_event(tenant, Some(job), at, action);
+    }
+
+    /// Appends an event, of a job or (with `None`) of a restriction.
+    pub(super) fn append_event(
+        &mut self,
+        tenant: TenantId,
+        job: Option<JobId>,
+        at: OffsetDateTime,
+        action: AuditAction,
+    ) {
         let seq = u64::try_from(self.audit.len()).unwrap_or(u64::MAX) + self.audit_swept + 1;
         self.audit.push(AuditEvent {
             seq,
@@ -244,7 +255,20 @@ impl AuditStore for MemoryStore {
             .lock()?
             .audit
             .iter()
-            .filter(|e| e.job == job)
+            .filter(|e| e.job == Some(job))
+            .cloned()
+            .collect())
+    }
+
+    async fn restriction_audit(
+        &self,
+        restriction: RestrictionId,
+    ) -> Result<Vec<AuditEvent>, StoreError> {
+        Ok(self
+            .lock()?
+            .audit
+            .iter()
+            .filter(|e| e.job.is_none() && e.action.restriction() == Some(restriction))
             .cloned()
             .collect())
     }

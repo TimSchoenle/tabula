@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT subject_ref FROM tabula.processing_restrictions\n             WHERE tenant_id = $2 AND purpose = $1 AND lifted_at IS NULL\n               AND ($3::text IS NULL OR subject_ref COLLATE \"C\" > $3::text COLLATE \"C\")\n             ORDER BY subject_ref COLLATE \"C\"\n             LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "subject_ref"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6a904f3a728b23d9a8f8cbe81e95522ea3fc964d1f90918d682f4ad73da55060"
+}

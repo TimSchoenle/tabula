@@ -173,10 +173,10 @@ so no pair of tenant and id digests like another. The subject id itself is store
 
 ## Audit events
 
-`tabula.job_events` holds one row per audited change: `seq` (rising), `tenant_id`, `job_id`,
-`at`, `action` and `detail` (JSONB). Triggers on `jobs`, `tasks` and `artifacts` write it in the
-transaction of the change; no foreign key ties it to the rows it describes. Actions and their
-detail keys:
+`tabula.job_events` holds one row per audited change: `seq` (rising), `tenant_id`, `job_id`
+(null for a restriction's event), `at`, `action` and `detail` (JSONB). Triggers on `jobs`,
+`tasks`, `artifacts` and `processing_restrictions` write it in the transaction of the change; no
+foreign key ties it to the rows it describes. Actions and their detail keys:
 
 | `action` | `detail` |
 |---|---|
@@ -190,6 +190,10 @@ detail keys:
 | `artifact.created` | `artifact`, `volume`, `bytes`, `expires_at` |
 | `artifact.downloaded` | `artifact`, `volume`, `downloads` |
 | `artifact.purged` | `artifact`, `volume`, `reason` |
+| `restriction.created` | `restriction`, `purpose`, `basis` |
+| `restriction.upgraded` | `restriction`, `purpose`, `basis` (now `objection`) |
+| `restriction.lift_scheduled` | `restriction`, `purpose`, `due` |
+| `restriction.lifted` | `restriction`, `purpose` |
 
 Times are RFC 3339 strings. `AuditEvent` serializes as `{"seq", "job", "tenant", "at",
 "action", "detail"}`.
@@ -240,11 +244,24 @@ deletes them, and deleting a cursor removes its retries.
 }
 ```
 
-`detail` is the audit event's detail. Headers: `webhook-id: evt_<seq>` (stable across retries),
+`detail` is the audit event's detail; `job_id` is null for `restriction.changed`. Headers: `webhook-id: evt_<seq>` (stable across retries),
 `webhook-timestamp` (Unix seconds of the attempt), `webhook-signature: v1,<base64>`, the
 HMAC-SHA256 of `<id>.<timestamp>.<body>` under the decoded `whsec_` secret, as Standard Webhooks
 specify. A 2xx answer settles the delivery; anything else, or no answer within the timeout, is
 retried.
+
+## Restriction feed
+
+`tabula.processing_restrictions` carries, from migration 0026, `changed_txn` and `changed_seq`
+(the transaction and the sequence number, from `tabula.restriction_changes_seq`, of the row's last
+change) and `changed_at` (when it happened, by the store's clock; a writer that leaves it unset
+gets `lifted_at`, else `since`). A trigger sets both numbers on insert and moves them forward
+whenever `basis`, `lifted_at`, `lift_due_at` or `lift_note` change; rows that existed before the
+migration took positions in migration 0027's batches. The feed reads rows ordered by
+`(changed_txn, changed_seq)` and hands out only those below `pg_snapshot_xmin`, as the event
+outbox does; when a committed row above it would be next, the page says it held changes back
+(`RestrictionPage::held_back`). Its cursor is the last row's pair written as `<changed_txn>.<changed_seq>`. The memory store writes
+`0.<n>`, `n` counting changes. Rows are never deleted, so the feed never has to report a removal.
 
 ## Download tickets
 

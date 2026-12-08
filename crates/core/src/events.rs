@@ -1,4 +1,4 @@
-//! Job events for hosts and other services: the audit trail read as an outbox.
+//! Job and restriction events for hosts and other services: the audit trail read as an outbox.
 //!
 //! The store's audit trail ([`AuditStore`](crate::AuditStore)) is written in the transaction of
 //! every change, so it doubles as a transactional outbox: an event is delivered only once the
@@ -33,15 +33,22 @@ pub enum EventKind {
     /// An erasure finished: the subject's data is gone (`erasure.completed`).
     #[serde(rename = "erasure.completed")]
     ErasureCompleted,
+    /// A processing restriction was put in force, upgraded, scheduled to lift or lifted
+    /// (`restriction.changed`). The event names the restriction, never the subject: a consumer
+    /// that keeps a copy reads the subject from the store's
+    /// [`RestrictionFeed`](crate::RestrictionFeed).
+    #[serde(rename = "restriction.changed")]
+    RestrictionChanged,
 }
 
 impl EventKind {
     /// Every kind, in a fixed order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::JobCreated,
         Self::JobReady,
         Self::JobFailed,
         Self::ErasureCompleted,
+        Self::RestrictionChanged,
     ];
 
     /// The event's name, such as `job.ready`.
@@ -52,6 +59,7 @@ impl EventKind {
             Self::JobReady => "job.ready",
             Self::JobFailed => "job.failed",
             Self::ErasureCompleted => "erasure.completed",
+            Self::RestrictionChanged => "restriction.changed",
         }
     }
 
@@ -67,6 +75,10 @@ impl EventKind {
                 (Some(JobKind::Erase), JobStatus::Succeeded) => Some(Self::ErasureCompleted),
                 _ => None,
             },
+            AuditAction::RestrictionCreated { .. }
+            | AuditAction::RestrictionUpgraded { .. }
+            | AuditAction::RestrictionLiftScheduled { .. }
+            | AuditAction::RestrictionLifted { .. } => Some(Self::RestrictionChanged),
             _ => None,
         }
     }
@@ -245,6 +257,13 @@ mod tests {
                     section: "s".to_owned(),
                 },
                 None,
+            ),
+            (
+                AuditAction::RestrictionLifted {
+                    restriction: crate::RestrictionId::new(),
+                    purpose: crate::Purpose::new("ads").expect("valid purpose"),
+                },
+                Some(EventKind::RestrictionChanged),
             ),
         ];
         for (action, kind) in cases {

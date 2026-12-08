@@ -1,10 +1,32 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE tabula.processing_restrictions SET lifted_at = GREATEST($2, since), lift_note = $3 WHERE id = $1 AND lifted_at IS NULL RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
+  "query": "SELECT changed_txn AS \"changed_txn!\", changed_seq AS \"changed_seq!\", id,\n                      tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at,\n                      lift_note, external_ref,\n                      changed_txn < pg_snapshot_xmin(pg_current_snapshot())::text::bigint\n                          AS \"ready!\"\n               FROM tabula.processing_restrictions\n               WHERE ($1::text IS NULL OR tenant_id = $1)\n                 AND (changed_txn, changed_seq) > ($2, $3)\n               ORDER BY changed_txn, changed_seq\n               LIMIT $4",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "changed_txn!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "changed_txn"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "changed_seq!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.processing_restrictions",
+            "name": "changed_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
         "name": "id",
         "type_info": "Uuid",
         "origin": {
@@ -15,7 +37,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 3,
         "name": "tenant_id",
         "type_info": "Text",
         "origin": {
@@ -26,7 +48,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 4,
         "name": "subject_ref",
         "type_info": "Text",
         "origin": {
@@ -37,7 +59,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 5,
         "name": "purpose",
         "type_info": "Text",
         "origin": {
@@ -48,7 +70,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 6,
         "name": "basis",
         "type_info": "Text",
         "origin": {
@@ -59,7 +81,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 7,
         "name": "since",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +92,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "lifted_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "lift_due_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "lift_note",
         "type_info": "Text",
         "origin": {
@@ -103,7 +125,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "external_ref",
         "type_info": "Text",
         "origin": {
@@ -112,13 +134,20 @@
             "name": "external_ref"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "ready!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Timestamptz",
-        "Text"
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8"
       ]
     },
     "nullable": [
@@ -128,11 +157,14 @@
       false,
       false,
       false,
+      false,
+      false,
       true,
       true,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "69759ca83fa5d6f8d8f5afeac47caf59887f993df94e1bc618b266e0f8c72845"
+  "hash": "5b0d1e26a13411494e3f6baf9e6f518a8db6a100f6decc2913086e161e1b0e04"
 }

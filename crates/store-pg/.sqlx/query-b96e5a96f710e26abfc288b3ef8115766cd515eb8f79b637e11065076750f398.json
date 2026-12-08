@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                 SELECT 1 FROM tabula.processing_restrictions\n                 WHERE tenant_id = $1 AND purpose = $2 AND subject_ref = $3 AND lifted_at IS NULL\n             ) AS \"found!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "found!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b96e5a96f710e26abfc288b3ef8115766cd515eb8f79b637e11065076750f398"
+}

@@ -1,4 +1,4 @@
-//! Delivers job events to webhooks: signed, retried with backoff, one cursor per endpoint.
+//! Delivers job and restriction events to webhooks: signed, retried with backoff, one cursor per endpoint.
 //!
 //! [`WebhookDispatcher`] reads the store's [`EventOutbox`], so an event goes out only once the
 //! change it reports has committed. Requests follow the Standard Webhooks scheme: a JSON body,
@@ -473,7 +473,8 @@ fn wanted(endpoint: &WebhookEndpoint, event: &AuditEvent) -> bool {
     EventKind::of(&event.action).is_some_and(|kind| endpoint.wants(kind, &event.tenant))
 }
 
-/// The request body: `{"type", "timestamp", "data": {"job_id", "tenant", "seq", "detail"}}`.
+/// The request body: `{"type", "timestamp", "data": {"job_id", "tenant", "seq", "detail"}}`;
+/// `job_id` is null for a restriction's event.
 fn body(kind: EventKind, event: &AuditEvent) -> Result<Vec<u8>, String> {
     let action = serde_json::to_value(&event.action).map_err(|_| "unserializable event")?;
     let timestamp = event

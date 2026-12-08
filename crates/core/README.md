@@ -12,6 +12,8 @@ I/O: stores, blob backends and hosts implement the traits defined here.
 - Subjects: `SubjectRef` (tenant and id), `SubjectIdentifiers`, `SubjectResolver`.
 - Deadlines: `statutory_deadline`, extensions.
 - Events: `EventKind`, `EventOutbox` and `EndpointCursor`, the audit trail read as an outbox.
+- Restrictions for services that cannot join: `RestrictionFeed` (changes since a
+  `RestrictionCursor`) and `RestrictionCache`, a local copy that refuses to answer when stale.
 
 The integration guide is the [repository README](../../README.md); stored formats are in
 [docs/format.md](../../docs/format.md).

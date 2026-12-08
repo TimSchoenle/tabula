@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tabula_core::{
-    Clock, EndpointId, EventKind, EventOutbox, JobId, JobKind, JobStore, NewJob,
-    SubjectIdentifiers, SubjectRef, TaskClass, TenantId,
+    Clock, EndpointId, EventKind, EventOutbox, JobId, JobKind, JobStore, NewJob, NewRestriction,
+    Purpose, RestrictionBasis, RestrictionStore, SubjectIdentifiers, SubjectRef, TaskClass,
+    TenantId,
 };
 use tabula_http::mock::{MockTransport, status};
 use tabula_http::{
@@ -160,6 +161,48 @@ async fn an_event_is_posted_signed_to_the_endpoints_that_want_it() {
         s.dispatcher.dispatch().await.expect("pass"),
         DispatchReport::default(),
         "nothing is sent twice"
+    );
+}
+
+#[tokio::test]
+async fn a_restriction_change_is_posted_without_its_subject() {
+    let s = setup(
+        vec![endpoint(
+            "restrictions",
+            &[EventKind::RestrictionChanged],
+            None,
+        )],
+        WebhookPolicy::default(),
+    );
+    s.dispatcher.dispatch().await.expect("first pass");
+    let restrictions: &dyn RestrictionStore = &*s.store;
+    let mut tx = restrictions.begin().await.expect("begin");
+    let id = restrictions
+        .restrict(
+            tx.as_mut(),
+            &NewRestriction {
+                subject: SubjectRef::new("subject-42").expect("subject"),
+                purpose: Purpose::new("ads.targeting").expect("purpose"),
+                basis: RestrictionBasis::Objection,
+                external_ref: None,
+            },
+            t0(),
+        )
+        .await
+        .expect("restrict");
+    restrictions.commit(tx).await.expect("commit");
+
+    let report = s.dispatcher.dispatch().await.expect("pass");
+    assert_eq!(report.delivered, 1);
+    let requests = s.transport.requests();
+    let json = body(&requests[0]);
+    assert_eq!(json["type"], "restriction.changed");
+    assert_eq!(json["data"]["job_id"], serde_json::Value::Null);
+    assert_eq!(json["data"]["detail"]["restriction"], id.to_string());
+    assert_eq!(json["data"]["detail"]["purpose"], "ads.targeting");
+    assert!(
+        !requests[0].body().windows(10).any(|w| w == b"subject-42"),
+        "the subject is not sent"
     );
 }
 

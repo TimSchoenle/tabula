@@ -25,7 +25,7 @@ struct EventRow {
     seq: i64,
     txn: i64,
     tenant_id: String,
-    job_id: Uuid,
+    job_id: Option<Uuid>,
     at: OffsetDateTime,
     action: String,
     detail: serde_json::Value,
@@ -34,7 +34,7 @@ struct EventRow {
 fn audit_event(
     seq: i64,
     tenant_id: String,
-    job_id: Uuid,
+    job_id: Option<Uuid>,
     at: OffsetDateTime,
     action: String,
     detail: serde_json::Value,
@@ -47,7 +47,7 @@ fn audit_event(
         .map_err(|err| corrupt(format!("audit event {seq}: {err}")))?;
     Ok(AuditEvent {
         seq: to_u64(seq),
-        job: JobId::from_uuid(job_id),
+        job: job_id.map(JobId::from_uuid),
         tenant: TenantId::new(tenant_id).map_err(corrupt)?,
         at,
         action,

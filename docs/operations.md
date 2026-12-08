@@ -105,6 +105,17 @@ parts outside the `default` store is one such case, and tagging jobs with a `reg
 older worker ignores, placing the job by its own policy) is another. Run `migrate` (or the exported migrations)
 before starting workers of the new release.
 
+Releases whose migrations need more than that:
+
+- Migrations 0026 to 0030 (restriction feed): stop webhook dispatchers of the previous release
+  before running them. From 0026 on, restriction changes write events without a job, which an
+  older dispatcher cannot read: it stops at the first one and delivers nothing after it. The new
+  dispatcher resumes each endpoint from its stored cursor. Restriction writers of the previous
+  release keep working throughout; a lift or objection one of them writes is recorded in the
+  restriction's trail at the time of its previous change, so stop them too where those times
+  matter. 0027 fills existing restrictions in batches outside a transaction, and 0029/0030
+  build their indexes `CONCURRENTLY` (see the Flyway note above).
+
 To drain: stop the old workers' claims (scale them to zero or stop their claim loop), wait for
 their leases to expire or their tasks to settle, then start the new release. Running tasks of a
 stopped worker are reclaimed after their lease and retried, so draining is about mixed readers,
