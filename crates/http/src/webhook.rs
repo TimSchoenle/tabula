@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
+use futures::StreamExt as _;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use secrecy::{ExposeSecret as _, SecretSlice};
 use sha2::Sha256;
@@ -137,11 +138,15 @@ pub struct WebhookPolicy {
     pub batch: u32,
     /// Longest wait between passes when no event wakes the dispatcher.
     pub poll: Duration,
+    /// Endpoints served at once in a pass, so a slow receiver delays only its own events. Each
+    /// holds a store connection for its pass; at least 1.
+    pub concurrency: u32,
 }
 
 impl Default for WebhookPolicy {
     /// 8 attempts, retries from 30 seconds doubling up to 6 hours (about 2 hours of retries in
-    /// all), 10-second requests, batches of 100 and a pass at least every 30 seconds.
+    /// all), 10-second requests, batches of 100, a pass at least every 30 seconds and 4
+    /// endpoints at once.
     fn default() -> Self {
         Self {
             max_attempts: 8,
@@ -150,6 +155,7 @@ impl Default for WebhookPolicy {
             timeout: Duration::from_secs(10),
             batch: 100,
             poll: Duration::from_secs(30),
+            concurrency: 4,
         }
     }
 }
@@ -175,6 +181,15 @@ pub struct DispatchReport {
     pub given_up: u64,
     /// Endpoints skipped because another dispatcher held them.
     pub busy: u64,
+}
+
+impl DispatchReport {
+    fn add(&mut self, other: Self) {
+        self.delivered += other.delivered;
+        self.deferred += other.deferred;
+        self.given_up += other.given_up;
+        self.busy += other.busy;
+    }
 }
 
 /// Posts job events from the outbox to every configured endpoint.
@@ -205,8 +220,8 @@ pub enum InvalidWebhooks {
     /// An endpoint's URL is not plain `http(s)`, or carries credentials or a fragment.
     #[error("webhook endpoint {0} needs a plain http(s) URL without credentials or fragment")]
     Url(EndpointId),
-    /// `max_attempts` or `batch` is 0.
-    #[error("webhook max_attempts and batch must be at least 1")]
+    /// `max_attempts`, `batch` or `concurrency` is 0.
+    #[error("webhook max_attempts, batch and concurrency must be at least 1")]
     Policy,
 }
 
@@ -215,7 +230,7 @@ impl WebhookDispatcher {
     ///
     /// # Errors
     /// [`InvalidWebhooks`] for a repeated endpoint id, a URL that is not plain `http(s)`, or a
-    /// policy with no attempts or an empty batch.
+    /// policy with no attempts, an empty batch or no concurrency.
     pub fn new(
         outbox: Arc<dyn EventOutbox>,
         transport: Arc<dyn Transport>,
@@ -223,7 +238,7 @@ impl WebhookDispatcher {
         endpoints: Vec<WebhookEndpoint>,
         policy: WebhookPolicy,
     ) -> Result<Self, InvalidWebhooks> {
-        if policy.max_attempts == 0 || policy.batch == 0 {
+        if policy.max_attempts == 0 || policy.batch == 0 || policy.concurrency == 0 {
             return Err(InvalidWebhooks::Policy);
         }
         let mut seen = BTreeSet::new();
@@ -253,10 +268,18 @@ impl WebhookDispatcher {
     /// Runs passes until `shutdown` is cancelled, waiting between them for a new event or
     /// [`WebhookPolicy::poll`]. A pass that fails on the store is logged and retried at the
     /// next one.
+    ///
+    /// Shutdown does not wait for a pass: one cut short commits nothing, so the events it sent
+    /// are sent again by the next pass, under the same `webhook-id`.
     pub async fn run(&self, shutdown: &CancellationToken) {
         while !shutdown.is_cancelled() {
-            if let Err(err) = self.dispatch().await {
-                tracing::warn!(error = %err, "tabula webhook pass failed");
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                result = self.dispatch() => {
+                    if let Err(err) = result {
+                        tracing::warn!(error = %err, "tabula webhook pass failed");
+                    }
+                }
             }
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -266,23 +289,47 @@ impl WebhookDispatcher {
     }
 
     /// One pass: for every endpoint another dispatcher does not hold, retries what is due, then
-    /// sends up to [`WebhookPolicy::batch`] new events.
+    /// sends up to [`WebhookPolicy::batch`] new events. Up to [`WebhookPolicy::concurrency`]
+    /// endpoints are served at once.
     ///
     /// # Errors
-    /// [`StoreError`] when the outbox fails; endpoints already done keep what they recorded.
+    /// The first [`StoreError`] an endpoint met; every other endpoint still finishes its pass
+    /// and keeps what it recorded.
     pub async fn dispatch(&self) -> Result<DispatchReport, StoreError> {
+        let limit = usize::try_from(self.policy.concurrency).unwrap_or(usize::MAX);
+        let passes: Vec<_> = futures::stream::iter(&self.endpoints)
+            .map(|endpoint| self.endpoint_pass(endpoint))
+            .buffer_unordered(limit)
+            .collect()
+            .await;
         let mut report = DispatchReport::default();
-        for endpoint in &self.endpoints {
-            let Some(mut cursor) = self.outbox.lock_endpoint(&endpoint.id).await? else {
-                report.busy += 1;
-                continue;
-            };
-            self.retry_due(endpoint, cursor.as_mut(), &mut report)
-                .await?;
-            self.send_new(endpoint, cursor.as_mut(), &mut report)
-                .await?;
-            cursor.commit().await?;
+        let mut first_error = None;
+        for pass in passes {
+            match pass {
+                Ok(done) => report.add(done),
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
         }
+        first_error.map_or(Ok(report), Err)
+    }
+
+    /// One endpoint's share of a pass, under its cursor lock.
+    async fn endpoint_pass(
+        &self,
+        endpoint: &WebhookEndpoint,
+    ) -> Result<DispatchReport, StoreError> {
+        let mut report = DispatchReport::default();
+        let Some(mut cursor) = self.outbox.lock_endpoint(&endpoint.id).await? else {
+            report.busy += 1;
+            return Ok(report);
+        };
+        self.retry_due(endpoint, cursor.as_mut(), &mut report)
+            .await?;
+        self.send_new(endpoint, cursor.as_mut(), &mut report)
+            .await?;
+        cursor.commit().await?;
         Ok(report)
     }
 
@@ -293,6 +340,12 @@ impl WebhookDispatcher {
         report: &mut DispatchReport,
     ) -> Result<(), StoreError> {
         for retry in cursor.due(self.clock.now(), self.policy.batch).await? {
+            // The endpoint may have been reconfigured since the event failed: what it no longer
+            // wants is dropped, never sent.
+            if !wanted(endpoint, &retry.event) {
+                cursor.delivered(retry.event.seq).await?;
+                continue;
+            }
             let attempts = retry.attempts.saturating_add(1);
             match self.deliver(endpoint, &retry.event).await {
                 Ok(()) => {
@@ -319,9 +372,7 @@ impl WebhookDispatcher {
             return Ok(());
         };
         for item in &events {
-            let wanted = EventKind::of(&item.event.action)
-                .is_some_and(|kind| endpoint.wants(kind, &item.event.tenant));
-            if !wanted {
+            if !wanted(endpoint, &item.event) {
                 continue;
             }
             match self.deliver(endpoint, &item.event).await {
@@ -393,6 +444,11 @@ impl WebhookDispatcher {
             Err(format!("status {}", status.as_u16()))
         }
     }
+}
+
+/// Whether `endpoint` takes `event`: a published kind it asks for, of a tenant it serves.
+fn wanted(endpoint: &WebhookEndpoint, event: &AuditEvent) -> bool {
+    EventKind::of(&event.action).is_some_and(|kind| endpoint.wants(kind, &event.tenant))
 }
 
 /// The request body: `{"type", "timestamp", "data": {"job_id", "tenant", "seq", "detail"}}`;
@@ -483,6 +539,10 @@ mod settings {
             config(scalar_from = "terrace_scalars::DurationText")
         )]
         pub poll: Duration,
+        /// Endpoints served at once in a pass; each holds a store connection for its pass.
+        #[serde(default = "defaults::concurrency")]
+        #[cfg_attr(feature = "describe", config(range(min = 1)))]
+        pub concurrency: u32,
     }
 
     /// One receiver, as configuration names it.
@@ -530,6 +590,9 @@ mod settings {
         pub(super) fn poll() -> Duration {
             WebhookPolicy::default().poll
         }
+        pub(super) fn concurrency() -> u32 {
+            WebhookPolicy::default().concurrency
+        }
     }
 
     impl Default for WebhookSettings {
@@ -543,6 +606,7 @@ mod settings {
                 timeout: policy.timeout,
                 batch: policy.batch,
                 poll: policy.poll,
+                concurrency: policy.concurrency,
             }
         }
     }
@@ -590,6 +654,7 @@ mod settings {
                 timeout: self.timeout,
                 batch: self.batch,
                 poll: self.poll,
+                concurrency: self.concurrency,
             }
         }
 

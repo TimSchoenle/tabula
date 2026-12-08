@@ -296,6 +296,103 @@ async fn a_failing_event_does_not_hold_back_later_ones() {
 }
 
 #[tokio::test]
+async fn a_retry_the_endpoint_no_longer_wants_is_dropped() {
+    let s = setup(vec![endpoint("crm", &[], None)], WebhookPolicy::default());
+    s.dispatcher.dispatch().await.expect("first pass");
+    s.store
+        .create_job(job(JobKind::Export, "default"), t0())
+        .await
+        .expect("create");
+    s.answer.store(503, Ordering::SeqCst);
+    let failed = s.dispatcher.dispatch().await.expect("pass");
+    assert_eq!(failed.deferred, 1);
+
+    // The same endpoint, now serving another tenant only.
+    s.answer.store(204, Ordering::SeqCst);
+    let narrowed = WebhookDispatcher::new(
+        Arc::clone(&s.store) as Arc<dyn EventOutbox>,
+        Arc::new(s.transport.clone()),
+        Arc::clone(&s.clock) as Arc<dyn Clock>,
+        vec![endpoint("crm", &[], Some("acme"))],
+        WebhookPolicy::default(),
+    )
+    .expect("dispatcher");
+    s.clock.at(t0() + Duration::from_hours(1));
+    assert_eq!(
+        narrowed.dispatch().await.expect("pass"),
+        DispatchReport::default(),
+        "the other tenant's event is not sent"
+    );
+    s.clock.at(t0() + Duration::from_hours(24));
+    assert_eq!(
+        s.dispatcher.dispatch().await.expect("pass"),
+        DispatchReport::default(),
+        "and its retry is gone"
+    );
+    assert_eq!(s.transport.requests().len(), 1);
+}
+
+/// Holds requests to `/slow` for a minute and notes when other requests arrive.
+struct SlowOne {
+    inner: MockTransport,
+    started: tokio::time::Instant,
+    others_at: Mutex<Vec<Duration>>,
+}
+
+#[async_trait::async_trait]
+impl tabula_http::Transport for SlowOne {
+    async fn send(
+        &self,
+        request: http::Request<Bytes>,
+    ) -> Result<http::Response<tabula_http::BodyStream>, tabula_http::TransportError> {
+        if request.uri().path() == "/slow" {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        } else {
+            self.others_at
+                .lock()
+                .expect("times")
+                .push(self.started.elapsed());
+        }
+        self.inner.send(request).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_endpoint_does_not_hold_up_the_others() {
+    let store = Arc::new(MemoryStore::default());
+    let clock = Arc::new(TestClock(Mutex::new(t0())));
+    let transport = Arc::new(SlowOne {
+        inner: MockTransport::new(|_| Ok(status(204))),
+        started: tokio::time::Instant::now(),
+        others_at: Mutex::new(Vec::new()),
+    });
+    let dispatcher = WebhookDispatcher::new(
+        Arc::clone(&store) as Arc<dyn EventOutbox>,
+        Arc::clone(&transport) as Arc<dyn tabula_http::Transport>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        vec![endpoint("slow", &[], None), endpoint("fast", &[], None)],
+        WebhookPolicy::default(),
+    )
+    .expect("dispatcher");
+    dispatcher.dispatch().await.expect("first pass");
+    store
+        .create_job(job(JobKind::Export, "default"), t0())
+        .await
+        .expect("create");
+    let report = dispatcher.dispatch().await.expect("pass");
+    assert_eq!(
+        (report.delivered, report.deferred),
+        (1, 1),
+        "slow times out"
+    );
+    assert_eq!(
+        *transport.others_at.lock().expect("times"),
+        vec![Duration::ZERO],
+        "fast is served while slow waits"
+    );
+}
+
+#[tokio::test]
 async fn endpoints_are_checked() {
     let store = Arc::new(MemoryStore::default());
     let clock = Arc::new(TestClock(Mutex::new(t0())));
@@ -321,4 +418,9 @@ async fn endpoints_are_checked() {
         ..WebhookPolicy::default()
     };
     assert!(build(Vec::new(), no_attempts).is_err());
+    let no_concurrency = WebhookPolicy {
+        concurrency: 0,
+        ..WebhookPolicy::default()
+    };
+    assert!(build(Vec::new(), no_concurrency).is_err());
 }
