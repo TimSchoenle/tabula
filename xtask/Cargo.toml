@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Repository chores: regenerates the committed protobuf code."
+publish = false
+
+[dependencies]
+# A protobuf compiler in Rust: the descriptors come from it rather than from a `protoc` binary,
+# so neither CI nor a contributor installs one, and Renovate moves it like any other crate.
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[lints]
+workspace = true

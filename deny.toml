@@ -38,13 +38,16 @@ deny = [
 # Ecosystem splits, each until its crate converges; the Generate workflow prunes entries that
 # stopped matching. `base64` 0.22 comes with sqlx and testcontainers, the 0.10 `digest` /
 # `crypto-common` line with `crc-fast` under object_store's S3 client; `getrandom`, `hashbrown`,
-# `syn` and `windows-sys` are the usual splits.
+# `syn` and `windows-sys` are the usual splits. `foldhash` and `prettyplease` split under the
+# protobuf code generator, which only the `xtask` runs.
 skip = [
     { crate = "base64" },
     { crate = "crypto-common" },
     { crate = "digest" },
+    { crate = "foldhash" },
     { crate = "getrandom" },
     { crate = "hashbrown" },
+    { crate = "prettyplease" },
     { crate = "syn" },
     { crate = "windows-sys" },
 ]

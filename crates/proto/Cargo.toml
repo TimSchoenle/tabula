@@ -1,0 +1,22 @@
+[package]
+name = "tabula-proto"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The tabula task API (tabula.task.v1): generated protobuf types and tonic client and server."
+# Not on crates.io until 1.0; consumers depend on a git tag.
+publish = false
+
+[dependencies]
+prost = "0.14"
+prost-types = "0.14"
+# Codegen support only: the generated client takes any `GrpcService`, so the host picks the
+# transport (`tonic`'s `transport` feature, a channel of its own, or a test service).
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+
+[lints]
+workspace = true

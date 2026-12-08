@@ -1,3 +1,7 @@
 [env]
 # Every `query!` compiles against the committed `.sqlx` caches; `cargo sqlx prepare` refreshes them.
 SQLX_OFFLINE = "true"
+
+[alias]
+# Repository chores; see `xtask/src/main.rs`.
+xtask = "run --quiet --package xtask --"
