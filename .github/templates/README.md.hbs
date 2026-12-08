@@ -527,6 +527,8 @@ an application must pin terrace-config to a release on the same `terrace-describ
   it leaves to the host.
 - [docs/operations.md](docs/operations.md): key rotation, migrations with external tools,
   upgrades, and data an older release left behind.
+- [docs/runbook.md](docs/runbook.md): what to do when a job fails or stalls, a section goes
+  away, keys or webhooks fail, and after a restore; `tabula-admin` and the Grafana dashboard.
 
 ## Contributing
 

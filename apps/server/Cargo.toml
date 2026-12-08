@@ -18,10 +18,17 @@ repository = "https://github.com/TimSchoenle/tabula"
 name = "tabula-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "tabula-admin"
+path = "src/bin/admin.rs"
+
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "http2"] }
 base64 = "0.22"
+# The recorder behind `GET /metrics`, for the `metrics` facade the libraries already record to.
+# Without its own listener or push gateway: the route is served by the binary's axum.
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,11 +46,13 @@ tabula-store-pg = { path = "../../crates/store-pg", features = ["describe"] }
 terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.0", default-features = false, features = ["loader", "schema-cli"] }
 terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-scalars-v0.1.0" }
 thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { version = "0.14", default-features = false, features = ["server", "router", "codegen"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter", "ansi"] }
+uuid = "1"
 
 [dev-dependencies]
 tempfile = "3"

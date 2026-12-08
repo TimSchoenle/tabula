@@ -51,6 +51,25 @@ the engine's tasks and closes both servers.
   under `requests.hosts` are accepted. The host vouches for the subject, so list backends only,
   never a token a browser holds.
 
+## Metrics
+
+With `[metrics]` set, `GET /metrics` on `metrics.listen` (default `0.0.0.0:9090`) serves the
+`tabula_*` series in the Prometheus text format, with histogram buckets, so
+[`deploy/grafana/tabula.json`](../../deploy/grafana/tabula.json) can chart quantiles. The
+endpoint has no authentication; keep it on the cluster network.
+
+## Administration
+
+`tabula-admin`, in the same image, runs operator commands against the job store with the
+server's configuration: list, show, retry and cancel jobs, list the section catalog, place and
+release legal holds, list and settle recipient notices, and migrate. It prints JSON lines and
+never a subject id or free text. See [the runbook](../../docs/runbook.md) for when to use
+which.
+
+```text
+kubectl exec deploy/tabula-server -- tabula-admin jobs list --kind erase --status failed
+```
+
 ## Not included
 
 No health endpoint yet: probe the ports with a TCP check. The image is built by

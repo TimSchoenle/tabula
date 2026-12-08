@@ -84,6 +84,9 @@ async fn serve(built: Built) -> Result<(), String> {
     let failure: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
     let mut tasks = JoinSet::new();
 
+    if let Some(addr) = built.metrics_listen {
+        serve_metrics(addr, &shutdown, &mut tasks).await?;
+    }
     let keys = key_ring(&built.keys, &shutdown, &mut tasks)?;
     let auth = authenticator(&built.auth)?;
 
@@ -208,6 +211,65 @@ fn stopped(
 }
 
 /// The job store, migrated first when asked to.
+/// Bucket bounds for the `_seconds` histograms: tasks run from milliseconds to an hour.
+const SECONDS_BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
+    3600.0,
+];
+
+/// Bucket bounds for volume sizes, 1 MiB to 16 GiB.
+const BYTES_BUCKETS: &[f64] = &[
+    1_048_576.0,
+    4_194_304.0,
+    16_777_216.0,
+    67_108_864.0,
+    268_435_456.0,
+    1_073_741_824.0,
+    4_294_967_296.0,
+    17_179_869_184.0,
+];
+
+/// Installs the Prometheus recorder for the `tabula_*` series and serves `GET /metrics`.
+async fn serve_metrics(
+    addr: std::net::SocketAddr,
+    shutdown: &CancellationToken,
+    tasks: &mut JoinSet<()>,
+) -> Result<(), String> {
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+    let handle = PrometheusBuilder::new()
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), SECONDS_BUCKETS)
+        .and_then(|b| {
+            b.set_buckets_for_metric(
+                Matcher::Full(tabula_archive::metrics::ARTIFACT_BYTES.to_owned()),
+                BYTES_BUCKETS,
+            )
+        })
+        .and_then(PrometheusBuilder::install_recorder)
+        .map_err(|e| format!("metrics: {e}"))?;
+    tabula_runtime::metrics::describe();
+    tabula_archive::metrics::describe();
+    let router = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(move || std::future::ready(handle.render())),
+    );
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("metrics.listen: {e}"))?;
+    let stop = shutdown.clone();
+    tasks.spawn(async move {
+        tracing::info!(%addr, "tabula serves metrics");
+        let graceful = stop.clone();
+        if let Err(error) = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { graceful.cancelled().await })
+            .await
+        {
+            tracing::error!(%error, "the metrics endpoint stopped");
+            stop.cancel();
+        }
+    });
+    Ok(())
+}
+
 async fn connect(built: &Built) -> Result<Arc<PgJobStore>, String> {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(built.max_connections)
