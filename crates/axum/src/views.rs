@@ -47,7 +47,9 @@ pub struct ExportCreated {
 }
 
 /// A single-use download ticket.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+///
+/// `Debug` leaves out the ticket and the path that carries it.
+#[derive(Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct TicketView {
     /// The ticket: a bearer credential for one download. Shown once; not stored in clear.
     pub ticket: String,
@@ -57,4 +59,14 @@ pub struct TicketView {
     #[serde(with = "time::serde::rfc3339")]
     #[schema(value_type = String, format = DateTime)]
     pub expires_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for TicketView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TicketView")
+            .field("ticket", &"<redacted>")
+            .field("download", &"downloads/<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }

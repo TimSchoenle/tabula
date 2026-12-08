@@ -2,10 +2,11 @@
 
 use axum::Json;
 use axum::body::Body;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
-use http::{HeaderValue, StatusCode, header};
+use http::{HeaderValue, Method, StatusCode, header};
 use secrecy::ExposeSecret;
 use tabula_archive::Download;
 use tabula_core::{
@@ -40,6 +41,14 @@ use crate::views::{ExportCreated, RequestView, TicketView, VolumeView};
     components(schemas(RequestView, VolumeView, ExportCreated, TicketView, Problem))
 )]
 pub(crate) struct ApiDoc;
+
+/// The path parameters, or not found for a path that does not decode (such as invalid UTF-8),
+/// so that every answer is a problem document.
+fn path<T>(extracted: Result<Path<T>, PathRejection>) -> Result<T, ApiError> {
+    extracted
+        .map(|Path(value)| value)
+        .map_err(|_| ApiError::NotFound)
+}
 
 async fn caller(api: &RequestApi, parts: &Parts) -> Result<Caller, ApiError> {
     api.auth
@@ -190,9 +199,10 @@ pub(crate) async fn request_export(
 )]
 pub(crate) async fn request_status(
     State(api): State<RequestApi>,
-    Path(job): Path<String>,
+    job: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let job = path(job)?;
     let caller = caller(&api, &parts).await?;
     let record = owned_job(&api, job_id(&job)?, &caller.subject).await?;
     let request = view(&api, record, &caller.subject).await?;
@@ -219,9 +229,10 @@ pub(crate) async fn request_status(
 )]
 pub(crate) async fn cancel_request(
     State(api): State<RequestApi>,
-    Path(job): Path<String>,
+    job: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let job = path(job)?;
     let caller = caller(&api, &parts).await?;
     let record = owned_job(&api, job_id(&job)?, &caller.subject).await?;
     if record.kind == JobKind::Erase {
@@ -259,9 +270,10 @@ pub(crate) async fn cancel_request(
 )]
 pub(crate) async fn mint_ticket(
     State(api): State<RequestApi>,
-    Path((job, volume)): Path<(String, String)>,
+    params: Result<Path<(String, String)>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let (job, volume) = path(params)?;
     let caller = caller(&api, &parts).await?;
     let job = job_id(&job)?;
     let volume: u32 = volume.parse().map_err(|_| ApiError::NotFound)?;
@@ -295,7 +307,8 @@ pub(crate) async fn mint_ticket(
 }
 
 /// Redeems a download ticket: streams the volume, or redirects to a short-lived URL for it.
-/// The ticket is spent either way; no caller is needed.
+/// The ticket is spent either way; no caller is needed. `HEAD` is refused, as it would spend
+/// the ticket without delivering anything.
 #[utoipa::path(
     get,
     path = "/downloads/{ticket}",
@@ -314,8 +327,17 @@ pub(crate) async fn mint_ticket(
 )]
 pub(crate) async fn download(
     State(api): State<RequestApi>,
-    Path(ticket): Path<String>,
+    method: Method,
+    ticket: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
+    if method == Method::HEAD {
+        let mut refused = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        refused
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return Ok(no_store(refused));
+    }
+    let ticket = path(ticket)?;
     let ticket = Ticket::parse(&ticket).map_err(|_| ApiError::NotFound)?;
     let grant = api
         .hasher

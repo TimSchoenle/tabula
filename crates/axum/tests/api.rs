@@ -294,6 +294,13 @@ async fn a_ticket_downloads_a_volume_once() {
     assert_eq!(ticket["expires_at"], "2027-01-15T08:05:00Z");
     let download = format!("/{}", ticket["download"].as_str().expect("download"));
 
+    let (status, headers, _) = call(&s.router, "HEAD", &download, None).await;
+    assert_eq!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "HEAD would spend the ticket"
+    );
+    assert_eq!(headers[header::ALLOW], "GET");
     let (status, headers, body) = call(&s.router, "GET", &download, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&body[..], b"PK-not-really-a-zip");
@@ -314,6 +321,33 @@ async fn a_ticket_downloads_a_volume_once() {
     assert_eq!(json(&body)["type"], "urn:tabula:problem:gone");
     let (status, _, _) = call(&s.router, "GET", "/downloads/garbage", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_path_that_does_not_decode_is_a_problem() {
+    let s = setup();
+    for (method, uri) in [
+        ("GET", "/requests/%FF"),
+        ("DELETE", "/requests/%FF"),
+        ("POST", "/requests/%FF/volumes/1/tickets"),
+        ("GET", "/downloads/%FF"),
+    ] {
+        let (status, headers, body) = call(&s.router, method, uri, Some("s1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(json(&body)["status"], 404);
+    }
+}
+
+#[test]
+fn a_ticket_view_keeps_the_ticket_out_of_debug() {
+    let view = tabula_axum::TicketView {
+        ticket: "secret-ticket".to_owned(),
+        download: "downloads/secret-ticket".to_owned(),
+        expires_at: t0(),
+    };
+    assert!(!format!("{view:?}").contains("secret-ticket"));
 }
 
 #[tokio::test]

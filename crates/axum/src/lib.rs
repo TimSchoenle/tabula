@@ -46,7 +46,7 @@ pub struct RequestPolicy {
     pub singleton_class: TaskClass,
     /// Attempts per task before it fails for good.
     pub max_attempts: u32,
-    /// Queue priority of the jobs; higher runs first.
+    /// Queue priority of the jobs; lower runs first, as for `NewJob::priority`.
     pub priority: i32,
     /// Give each export the statutory one-month deadline (Art. 12(3)).
     pub statutory_deadline: bool,
