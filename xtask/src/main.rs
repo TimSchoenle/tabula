@@ -6,6 +6,14 @@ use std::process::ExitCode;
 /// The proto files to compile, relative to `proto/`.
 const PROTOS: &[&str] = &["tabula/task/v1/task.proto"];
 
+/// Messages that carry a subject's identifiers, exported rows or a lease token. They get no
+/// derived `Debug`; `crates/proto/src/redact.rs` implements one that leaves those fields out.
+const REDACTED: &[&str] = &[
+    ".tabula.task.v1.Task",
+    ".tabula.task.v1.AppendRowsRequest",
+    ".tabula.task.v1.Restriction",
+];
+
 fn main() -> ExitCode {
     let task = std::env::args().nth(1);
     let result = match task.as_deref() {
@@ -38,6 +46,7 @@ fn proto(root: &Path) -> Result<(), String> {
     tonic_prost_build::configure()
         .build_transport(false)
         .emit_rerun_if_changed(false)
+        .skip_debug(REDACTED)
         .out_dir(&out)
         .compile_fds(descriptors)
         .map_err(|e| format!("generating the code: {e}"))?;

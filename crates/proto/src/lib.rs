@@ -8,6 +8,11 @@
 //!
 //! The client is built without a transport: wrap any [`tonic::client::GrpcService`], such as a
 //! `tonic::transport::Channel`, in it.
+//!
+//! `Task`, `AppendRowsRequest` and `Restriction` carry a subject's identifiers, exported rows or
+//! a lease token. Their `Debug` leaves those fields out.
+
+mod redact;
 
 /// The `tabula` protobuf package.
 pub mod task {

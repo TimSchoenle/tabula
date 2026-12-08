@@ -165,6 +165,7 @@ pub struct Partition {
 }
 /// A claimed task.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct Task {
     #[prost(string, tag = "1")]
     pub task_id: ::prost::alloc::string::String,
@@ -216,6 +217,7 @@ pub struct HeartbeatResponse {
     pub lease_expires_at: ::core::option::Option<::prost_types::Timestamp>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct AppendRowsRequest {
     #[prost(string, tag = "1")]
     pub task_id: ::prost::alloc::string::String,
@@ -308,6 +310,7 @@ pub struct WatchRestrictionsRequest {
 }
 /// One restriction as it stands after a change.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct Restriction {
     #[prost(string, tag = "1")]
     pub id: ::prost::alloc::string::String,
