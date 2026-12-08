@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE tabula.processing_restrictions SET lift_due_at = GREATEST($2, since), lift_note = $3 WHERE id = $1 AND lifted_at IS NULL AND lift_due_at IS NULL RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
+  "query": "UPDATE tabula.processing_restrictions SET lifted_at = lift_due_at, changed_at = lift_due_at WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
   "describe": {
     "columns": [
       {
@@ -116,9 +116,7 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Timestamptz",
-        "Text"
+        "Timestamptz"
       ]
     },
     "nullable": [
@@ -134,5 +132,5 @@
       true
     ]
   },
-  "hash": "7c31332879ae15f785f212f62487c8f3ad0bbc53ce6432ff723445e146e51c38"
+  "hash": "5a2fb44879f01bb20ba42a9ac2a6157e47622ae8a7d99eb474c56de0d981c3ce"
 }

@@ -215,6 +215,9 @@ struct State {
     /// The erasure ledger, keyed by `(erased_at, tenant, digest)` so it lists in order.
     ledger: BTreeMap<(OffsetDateTime, String, String), LedgerEntry>,
     restrictions: BTreeMap<tabula_core::RestrictionId, tabula_core::Restriction>,
+    /// Each restriction's position in the change feed, and the last position handed out.
+    restriction_revs: HashMap<tabula_core::RestrictionId, i64>,
+    restriction_rev: i64,
     /// The audit trail, in order; `audit_swept` events before it were swept.
     audit: Vec<tabula_core::AuditEvent>,
     audit_swept: u64,

@@ -126,9 +126,9 @@ struct Report<'a> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReportError {
-    /// An event belongs to another job.
-    #[error("an audit event belongs to job {0}, not the reported one")]
-    ForeignEvent(JobId),
+    /// An event, by its `seq`, belongs to another job or to a restriction.
+    #[error("audit event {0} does not belong to the reported job")]
+    ForeignEvent(u64),
     /// The report could not be rendered.
     #[error("the report could not be rendered")]
     Render,
@@ -146,7 +146,8 @@ pub enum ReportError {
 /// report holds them in that order, with no subject data, as the trail holds none.
 ///
 /// # Errors
-/// [`ReportError::ForeignEvent`] for an event of another job, [`ReportError::Render`] if the
+/// [`ReportError::ForeignEvent`] for an event of another job or of a restriction,
+/// [`ReportError::Render`] if the
 /// JSON cannot be written.
 pub fn audit_report(
     job: JobId,
@@ -154,8 +155,8 @@ pub fn audit_report(
     generated_at: OffsetDateTime,
     key: &ReportKey,
 ) -> Result<SignedReport, ReportError> {
-    if let Some(foreign) = events.iter().find(|e| e.job != job) {
-        return Err(ReportError::ForeignEvent(foreign.job));
+    if let Some(foreign) = events.iter().find(|e| e.job != Some(job)) {
+        return Err(ReportError::ForeignEvent(foreign.seq));
     }
     let report = Report {
         kind: REPORT_TYPE,
@@ -202,7 +203,7 @@ mod tests {
     fn event(job: JobId, seq: u64) -> AuditEvent {
         AuditEvent {
             seq,
-            job,
+            job: Some(job),
             tenant: TenantId::default(),
             at: OffsetDateTime::UNIX_EPOCH,
             action: AuditAction::JobCreated {
@@ -268,7 +269,7 @@ mod tests {
         let other = JobId::new();
         assert!(matches!(
             audit_report(job, &[event(other, 1)], OffsetDateTime::UNIX_EPOCH, &key(1)),
-            Err(ReportError::ForeignEvent(j)) if j == other
+            Err(ReportError::ForeignEvent(1))
         ));
         let short = ReportKey::from_seed("k", &SecretSlice::from(vec![0; 31]));
         assert_eq!(short.err(), Some(InvalidReportKey::Seed(31)));

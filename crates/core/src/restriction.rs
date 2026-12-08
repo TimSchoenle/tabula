@@ -4,8 +4,14 @@
 //! The engine knows no purposes of its own. A host names them with [`Purpose`] and decides what
 //! each one stops; the store only records which are in force for whom, so every processing site
 //! can join against that record instead of asking per subject.
+//!
+//! A service that cannot join, because its data lives in another database, asks
+//! [`RestrictionStore::is_restricted`], or keeps a local copy: a [`RestrictionFeed`] hands out
+//! every restriction changed since a [`RestrictionCursor`], and
+//! [`RestrictionCache`](crate::RestrictionCache) applies it.
 
 use std::fmt;
+use std::str::FromStr;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -17,6 +23,10 @@ use crate::store::{StoreError, StoreTx};
 
 /// Longest accepted purpose, in bytes.
 const MAX_PURPOSE: usize = 64;
+
+/// Most subjects [`RestrictionStore::restricted_subjects`] returns in one page, and most
+/// changes [`RestrictionFeed::restriction_changes`] returns in one call.
+pub const MAX_RESTRICTION_PAGE: u32 = 10_000;
 
 /// Error returned for a purpose name the engine will not store.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -220,13 +230,15 @@ pub trait RestrictionStore: Send + Sync {
     /// Schedules the lift of a restriction in force for `due`, recording why, and returns it.
     /// It stays in force until [`Self::lift_due`] runs at or after `due`, which leaves the host
     /// time to tell the subject first (Art. 18(3)). `None` when it does not exist, was already
-    /// lifted, or already has a lift scheduled.
+    /// lifted, or already has a lift scheduled. `at` is when the lift was decided, which the
+    /// audit trail records.
     async fn schedule_lift(
         &self,
         tx: &mut dyn StoreTx,
         id: RestrictionId,
         note: &str,
         due: OffsetDateTime,
+        at: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError>;
 
     /// Lifts every restriction whose scheduled lift is due at `now`, and returns them.
@@ -248,17 +260,140 @@ pub trait RestrictionStore: Send + Sync {
     /// The restrictions in force for `subject`.
     async fn active_for(&self, subject: &SubjectRef) -> Result<Vec<Restriction>, StoreError>;
 
+    /// Whether `subject` has a restriction in force for `purpose`. One indexed lookup, for a
+    /// service that checks one subject at a time and cannot join the store's table.
+    async fn is_restricted(
+        &self,
+        subject: &SubjectRef,
+        purpose: &Purpose,
+    ) -> Result<bool, StoreError>;
+
     /// Every restriction `subject` has had, in force and lifted, newest first.
     async fn history_for(&self, subject: &SubjectRef) -> Result<Vec<Restriction>, StoreError>;
 
-    /// Every subject of `tenant` with a restriction in force for `purpose`, for a batch job to
-    /// exclude in one step. Processing sites that read their own tables should join the store's
-    /// table instead, so the exclusion and the read are one statement.
+    /// The subjects of `tenant` with a restriction in force for `purpose`, ordered by id: up to
+    /// `limit` (at most [`MAX_RESTRICTION_PAGE`]) after the id `after`, for a batch job to
+    /// exclude page by page. A page shorter than `limit` is the last. Processing sites that
+    /// read their own tables should join the store's table instead, so the exclusion and the
+    /// read are one statement.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] for a `limit` of 0 or above [`MAX_RESTRICTION_PAGE`].
     async fn restricted_subjects(
         &self,
         tenant: &TenantId,
         purpose: &Purpose,
+        after: Option<&str>,
+        limit: u32,
     ) -> Result<Vec<SubjectRef>, StoreError>;
+}
+
+/// Error returned for a restriction cursor that does not parse.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid restriction cursor: two numbers joined by `.`")]
+pub struct InvalidRestrictionCursor;
+
+/// A position in a [`RestrictionFeed`]: the changes after it are the ones not yet seen. Written
+/// as two numbers joined by `.`, so a consumer can keep it as text; only compare cursors from
+/// the same store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RestrictionCursor {
+    major: i64,
+    minor: i64,
+}
+
+impl RestrictionCursor {
+    /// A cursor from a store's two position numbers.
+    #[must_use]
+    pub const fn new(major: i64, minor: i64) -> Self {
+        Self { major, minor }
+    }
+
+    /// The store's two position numbers.
+    #[must_use]
+    pub const fn parts(self) -> (i64, i64) {
+        (self.major, self.minor)
+    }
+}
+
+impl fmt::Display for RestrictionCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+impl FromStr for RestrictionCursor {
+    type Err = InvalidRestrictionCursor;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (major, minor) = value.split_once('.').ok_or(InvalidRestrictionCursor)?;
+        let number = |s: &str| {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                return Err(InvalidRestrictionCursor);
+            }
+            s.parse::<i64>().map_err(|_| InvalidRestrictionCursor)
+        };
+        Ok(Self::new(number(major)?, number(minor)?))
+    }
+}
+
+impl TryFrom<String> for RestrictionCursor {
+    type Error = InvalidRestrictionCursor;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<RestrictionCursor> for String {
+    fn from(value: RestrictionCursor) -> Self {
+        value.to_string()
+    }
+}
+
+/// A restriction as it stands after a change, at its position in the feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestrictionChange {
+    /// Where the change sits; pass the last one seen as `after` to read on.
+    pub cursor: RestrictionCursor,
+    /// The restriction as the change left it.
+    pub restriction: Restriction,
+}
+
+/// Every restriction change, in commit order, for a service that keeps a local copy.
+///
+/// The feed holds the latest state of each restriction: one changed twice between two reads is
+/// returned once, as it stands, at the position of its last change. A change committed after a
+/// read never lands behind the cursor that read returned, so a consumer that applies every page
+/// in order holds exactly the restrictions in force as of its last read.
+///
+/// # Errors
+/// [`StoreError::Backend`] when storage fails, [`StoreError::Corrupt`] for a stored value that
+/// does not parse or a `limit` of 0 or above [`MAX_RESTRICTION_PAGE`].
+#[async_trait]
+pub trait RestrictionFeed: Send + Sync {
+    /// Up to `limit` restrictions changed after `after` (from the start when `None`), of
+    /// `tenant` only when one is given, in order. Empty when there is nothing newer.
+    async fn restriction_changes(
+        &self,
+        tenant: Option<&TenantId>,
+        after: Option<RestrictionCursor>,
+        limit: u32,
+    ) -> Result<Vec<RestrictionChange>, StoreError>;
+}
+
+/// Checks a page size against [`MAX_RESTRICTION_PAGE`], for stores.
+///
+/// # Errors
+/// [`StoreError::Corrupt`] for 0 or a size above the maximum.
+pub fn check_restriction_page(limit: u32) -> Result<u32, StoreError> {
+    if limit == 0 || limit > MAX_RESTRICTION_PAGE {
+        return Err(StoreError::Corrupt(format!(
+            "a restriction page holds 1 to {MAX_RESTRICTION_PAGE} entries, not {limit}"
+        )));
+    }
+    Ok(limit)
 }
 
 #[cfg(test)]
@@ -283,6 +418,28 @@ mod tests {
         ] {
             assert!(Purpose::new(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn cursors_round_trip_as_text() {
+        for cursor in [
+            RestrictionCursor::new(0, 0),
+            RestrictionCursor::new(812_345, 17),
+            RestrictionCursor::new(-1, i64::MAX),
+        ] {
+            assert_eq!(cursor.to_string().parse(), Ok(cursor));
+        }
+        for bad in ["", "1", "1.", ".1", "a.1", "1.2.3", "1 .2", "+1.2"] {
+            assert!(bad.parse::<RestrictionCursor>().is_err(), "{bad:?}");
+        }
+        assert!(RestrictionCursor::new(1, 9) < RestrictionCursor::new(2, 0));
+    }
+
+    #[test]
+    fn page_sizes_are_bounded() {
+        assert!(check_restriction_page(0).is_err());
+        assert!(check_restriction_page(MAX_RESTRICTION_PAGE + 1).is_err());
+        assert_eq!(check_restriction_page(1), Ok(1));
     }
 
     #[test]

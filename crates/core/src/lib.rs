@@ -22,6 +22,7 @@ pub mod profile;
 pub mod registry;
 pub mod resolve;
 pub mod restriction;
+pub mod restriction_cache;
 pub mod section;
 pub mod state;
 pub mod store;
@@ -69,9 +70,11 @@ pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};
 pub use resolve::{ResolveContext, SubjectResolver};
 pub use restriction::{
-    InvalidPurpose, NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId,
-    RestrictionStore,
+    InvalidPurpose, InvalidRestrictionCursor, MAX_RESTRICTION_PAGE, NewRestriction, Purpose,
+    Restriction, RestrictionBasis, RestrictionChange, RestrictionCursor, RestrictionFeed,
+    RestrictionId, RestrictionStore, check_restriction_page,
 };
+pub use restriction_cache::{RestrictionCache, StaleRestrictions};
 pub use section::{
     EraseContext, ErasePolicy, ExportPolicy, ExtractContext, PlanContext, RowSink, Section,
     SectionEraser, SectionError, SectionErrorKind, SectionInfo,

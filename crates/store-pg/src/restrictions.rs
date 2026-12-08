@@ -1,9 +1,10 @@
-//! Processing restrictions: the Postgres [`RestrictionStore`].
+//! Processing restrictions: the Postgres [`RestrictionStore`] and [`RestrictionFeed`].
 
 use async_trait::async_trait;
 use tabula_core::{
-    NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionId, RestrictionStore,
-    StoreError, StoreTx, SubjectRef, TenantId,
+    NewRestriction, Purpose, Restriction, RestrictionBasis, RestrictionChange, RestrictionCursor,
+    RestrictionFeed, RestrictionId, RestrictionStore, StoreError, StoreTx, SubjectRef, TenantId,
+    check_restriction_page,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -83,8 +84,8 @@ impl RestrictionStore for PgJobStore {
         // restriction, and the objection needs a decision of its own.
         let id = sqlx::query_scalar!(
             "INSERT INTO tabula.processing_restrictions \
-                 (id, subject_ref, purpose, basis, since, external_ref, tenant_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 (id, subject_ref, purpose, basis, since, external_ref, tenant_id, changed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $5) \
              ON CONFLICT (tenant_id, purpose, subject_ref) WHERE lifted_at IS NULL \
              DO UPDATE SET basis = CASE WHEN EXCLUDED.basis = 'objection' \
                                         THEN 'objection' \
@@ -96,7 +97,8 @@ impl RestrictionStore for PgJobStore {
                  lift_note = CASE WHEN EXCLUDED.basis = 'objection' \
                                        AND tabula.processing_restrictions.basis <> 'objection' \
                                   THEN NULL \
-                                  ELSE tabula.processing_restrictions.lift_note END \
+                                  ELSE tabula.processing_restrictions.lift_note END, \
+                 changed_at = GREATEST(EXCLUDED.since, tabula.processing_restrictions.since) \
              RETURNING id",
             RestrictionId::new().as_uuid(),
             new.subject.id(),
@@ -118,19 +120,21 @@ impl RestrictionStore for PgJobStore {
         id: RestrictionId,
         note: &str,
         due: OffsetDateTime,
+        at: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError> {
         let note = checked_note(note)?;
         let tx = self.own_tx(tx)?;
         let row = sqlx::query_as!(
             Row,
             "UPDATE tabula.processing_restrictions \
-             SET lift_due_at = GREATEST($2, since), lift_note = $3 \
+             SET lift_due_at = GREATEST($2, since), lift_note = $3, changed_at = GREATEST($4, since) \
              WHERE id = $1 AND lifted_at IS NULL AND lift_due_at IS NULL \
              RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
                        external_ref",
             id.as_uuid(),
             due,
             note,
+            at,
         )
         .fetch_optional(&mut *tx.tx)
         .await
@@ -143,7 +147,7 @@ impl RestrictionStore for PgJobStore {
         let rows = sqlx::query_as!(
             Row,
             "UPDATE tabula.processing_restrictions \
-             SET lifted_at = lift_due_at \
+             SET lifted_at = lift_due_at, changed_at = lift_due_at \
              WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 \
              RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
                        external_ref",
@@ -167,7 +171,7 @@ impl RestrictionStore for PgJobStore {
         let row = sqlx::query_as!(
             Row,
             "UPDATE tabula.processing_restrictions \
-             SET lifted_at = GREATEST($2, since), lift_note = $3 \
+             SET lifted_at = GREATEST($2, since), lift_note = $3, changed_at = GREATEST($2, since) \
              WHERE id = $1 AND lifted_at IS NULL \
              RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
             id.as_uuid(),
@@ -225,23 +229,121 @@ impl RestrictionStore for PgJobStore {
         rows.into_iter().map(Restriction::try_from).collect()
     }
 
+    async fn is_restricted(
+        &self,
+        subject: &SubjectRef,
+        purpose: &Purpose,
+    ) -> Result<bool, StoreError> {
+        let found = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM tabula.processing_restrictions
+                 WHERE tenant_id = $1 AND purpose = $2 AND subject_ref = $3 AND lifted_at IS NULL
+             ) AS "found!""#,
+            subject.tenant().as_str(),
+            purpose.as_str(),
+            subject.id(),
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(found)
+    }
+
     async fn restricted_subjects(
         &self,
         tenant: &TenantId,
         purpose: &Purpose,
+        after: Option<&str>,
+        limit: u32,
     ) -> Result<Vec<SubjectRef>, StoreError> {
+        let limit = check_restriction_page(limit)?;
+        // `COLLATE "C"` orders by bytes, as the memory store and `after` do, whatever the
+        // database's collation.
         let refs = sqlx::query_scalar!(
-            "SELECT subject_ref FROM tabula.processing_restrictions \
-             WHERE tenant_id = $2 AND purpose = $1 AND lifted_at IS NULL \
-             ORDER BY subject_ref",
+            r#"SELECT subject_ref FROM tabula.processing_restrictions
+             WHERE tenant_id = $2 AND purpose = $1 AND lifted_at IS NULL
+               AND ($3::text IS NULL OR subject_ref COLLATE "C" > $3::text COLLATE "C")
+             ORDER BY subject_ref COLLATE "C"
+             LIMIT $4"#,
             purpose.as_str(),
             tenant.as_str(),
+            after,
+            i64::from(limit),
         )
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
         refs.into_iter()
             .map(|r| SubjectRef::in_tenant(tenant.clone(), r).map_err(corrupt))
+            .collect()
+    }
+}
+
+struct ChangeRow {
+    changed_txn: i64,
+    changed_seq: i64,
+    id: Uuid,
+    tenant_id: String,
+    subject_ref: String,
+    purpose: String,
+    basis: String,
+    since: OffsetDateTime,
+    lifted_at: Option<OffsetDateTime>,
+    lift_due_at: Option<OffsetDateTime>,
+    lift_note: Option<String>,
+    external_ref: Option<String>,
+}
+
+#[async_trait]
+impl RestrictionFeed for PgJobStore {
+    async fn restriction_changes(
+        &self,
+        tenant: Option<&TenantId>,
+        after: Option<RestrictionCursor>,
+        limit: u32,
+    ) -> Result<Vec<RestrictionChange>, StoreError> {
+        let limit = check_restriction_page(limit)?;
+        let (txn, seq) = after.map_or((i64::MIN, i64::MIN), RestrictionCursor::parts);
+        // Only rows whose last change is older than every running transaction: those can no
+        // longer be joined by a change that sorts before them.
+        let rows = sqlx::query_as!(
+            ChangeRow,
+            "SELECT changed_txn, changed_seq, id, tenant_id, subject_ref, purpose, basis, since, \
+                    lifted_at, lift_due_at, lift_note, external_ref \
+             FROM tabula.processing_restrictions \
+             WHERE ($1::text IS NULL OR tenant_id = $1) \
+               AND (changed_txn, changed_seq) > ($2, $3) \
+               AND changed_txn < pg_snapshot_xmin(pg_current_snapshot())::text::bigint \
+             ORDER BY changed_txn, changed_seq \
+             LIMIT $4",
+            tenant.map(TenantId::as_str),
+            txn,
+            seq,
+            i64::from(limit),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|row| {
+                let cursor = RestrictionCursor::new(row.changed_txn, row.changed_seq);
+                let restriction = Restriction::try_from(Row {
+                    id: row.id,
+                    tenant_id: row.tenant_id,
+                    subject_ref: row.subject_ref,
+                    purpose: row.purpose,
+                    basis: row.basis,
+                    since: row.since,
+                    lifted_at: row.lifted_at,
+                    lift_due_at: row.lift_due_at,
+                    lift_note: row.lift_note,
+                    external_ref: row.external_ref,
+                })?;
+                Ok(RestrictionChange {
+                    cursor,
+                    restriction,
+                })
+            })
             .collect()
     }
 }

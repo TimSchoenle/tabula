@@ -2,8 +2,10 @@
 //!
 //! A store appends an [`AuditEvent`] in the same transaction as every change it records: a job
 //! created or changing status, a part recorded, a section erased or verified, a task failing for
-//! good, a deadline extended, a volume written, downloaded or purged. Events name sections,
-//! counts, times and ids; they hold no subject identifier and no row data, so the trail can be
+//! good, a deadline extended, a volume written, downloaded or purged, and each processing
+//! restriction put in force, upgraded to an objection, scheduled to lift or lifted. Events name
+//! sections, purposes, counts, times and ids; they hold no subject identifier and no row data, so
+//! the trail can be
 //! kept for as long as the host needs evidence, independent of the data it describes. Error
 //! texts come from [`SectionError`](crate::SectionError) messages, which must not hold subject
 //! data either.
@@ -16,17 +18,19 @@ use crate::artifact::PurgeReason;
 use crate::id::{ArtifactId, JobId, TenantId};
 use crate::model::{JobKind, JobStatus, TaskPhase};
 use crate::placement::Region;
+use crate::restriction::{Purpose, RestrictionBasis, RestrictionId};
 use crate::store::StoreError;
 
-/// One entry of a job's audit trail.
+/// One entry of the audit trail: of a job, or of a processing restriction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// Position in the store's trail, from 1, rising with every event. Within one job, events
     /// recorded by one change share their time, and `seq` orders them.
     pub seq: u64,
-    /// The job the event belongs to.
-    pub job: JobId,
-    /// The job's tenant.
+    /// The job the event belongs to; `None` for a restriction's event, which names the
+    /// restriction in its detail.
+    pub job: Option<JobId>,
+    /// The job's or the restriction's tenant.
     pub tenant: TenantId,
     /// When the change happened, by the clock the store was given.
     #[serde(with = "time::serde::rfc3339")]
@@ -150,6 +154,46 @@ pub enum AuditAction {
         /// Why it was purged.
         reason: PurgeReason,
     },
+    /// A processing restriction was put in force.
+    #[serde(rename = "restriction.created")]
+    RestrictionCreated {
+        /// The restriction.
+        restriction: RestrictionId,
+        /// What the subject's data may no longer be used for.
+        purpose: Purpose,
+        /// The right it rests on.
+        basis: RestrictionBasis,
+    },
+    /// An objection was raised over a restriction in force, which now rests on it; a lift that
+    /// was scheduled is withdrawn.
+    #[serde(rename = "restriction.upgraded")]
+    RestrictionUpgraded {
+        /// The restriction.
+        restriction: RestrictionId,
+        /// Its purpose.
+        purpose: Purpose,
+        /// The right it now rests on.
+        basis: RestrictionBasis,
+    },
+    /// A lift of a restriction was scheduled; it stays in force until then.
+    #[serde(rename = "restriction.lift_scheduled")]
+    RestrictionLiftScheduled {
+        /// The restriction.
+        restriction: RestrictionId,
+        /// Its purpose.
+        purpose: Purpose,
+        /// When the lift takes effect.
+        #[serde(with = "time::serde::rfc3339")]
+        due: OffsetDateTime,
+    },
+    /// A restriction was lifted: the purpose applies to the subject's data again.
+    #[serde(rename = "restriction.lifted")]
+    RestrictionLifted {
+        /// The restriction.
+        restriction: RestrictionId,
+        /// Its purpose.
+        purpose: Purpose,
+    },
 }
 
 impl AuditAction {
@@ -167,6 +211,22 @@ impl AuditAction {
             Self::ArtifactCreated { .. } => "artifact.created",
             Self::ArtifactDownloaded { .. } => "artifact.downloaded",
             Self::ArtifactPurged { .. } => "artifact.purged",
+            Self::RestrictionCreated { .. } => "restriction.created",
+            Self::RestrictionUpgraded { .. } => "restriction.upgraded",
+            Self::RestrictionLiftScheduled { .. } => "restriction.lift_scheduled",
+            Self::RestrictionLifted { .. } => "restriction.lifted",
+        }
+    }
+
+    /// The restriction the event is about, for a restriction's event.
+    #[must_use]
+    pub const fn restriction(&self) -> Option<RestrictionId> {
+        match self {
+            Self::RestrictionCreated { restriction, .. }
+            | Self::RestrictionUpgraded { restriction, .. }
+            | Self::RestrictionLiftScheduled { restriction, .. }
+            | Self::RestrictionLifted { restriction, .. } => Some(*restriction),
+            _ => None,
         }
     }
 }
@@ -182,6 +242,13 @@ pub trait AuditStore: Send + Sync {
     /// was swept.
     async fn job_audit(&self, job: JobId) -> Result<Vec<AuditEvent>, StoreError>;
 
+    /// Every event of a processing restriction, in order: put in force, upgraded, lift scheduled,
+    /// lifted. Empty for a restriction the store does not know, or whose trail was swept.
+    async fn restriction_audit(
+        &self,
+        restriction: RestrictionId,
+    ) -> Result<Vec<AuditEvent>, StoreError>;
+
     /// Deletes every event recorded before `cutoff` and returns how many. The trail outlives the
     /// data it describes, so the host chooses how long to keep it: as long as it may have to
     /// show what it did for a request.
@@ -196,7 +263,7 @@ mod tests {
     fn an_event_serializes_its_action_by_name() {
         let event = AuditEvent {
             seq: 7,
-            job: JobId::from_uuid(uuid::Uuid::from_u128(1)),
+            job: Some(JobId::from_uuid(uuid::Uuid::from_u128(1))),
             tenant: TenantId::default(),
             at: OffsetDateTime::UNIX_EPOCH,
             action: AuditAction::PartRecorded {
@@ -218,6 +285,8 @@ mod tests {
     #[test]
     fn every_name_matches_its_serialized_tag() {
         let artifact = ArtifactId::new();
+        let restriction = RestrictionId::new();
+        let purpose = Purpose::new("recsys.profiling").expect("valid purpose");
         let actions = [
             AuditAction::JobCreated {
                 kind: JobKind::Export,
@@ -270,10 +339,33 @@ mod tests {
                 volume: 1,
                 reason: PurgeReason::Expired,
             },
+            AuditAction::RestrictionCreated {
+                restriction,
+                purpose: purpose.clone(),
+                basis: RestrictionBasis::Restriction,
+            },
+            AuditAction::RestrictionUpgraded {
+                restriction,
+                purpose: purpose.clone(),
+                basis: RestrictionBasis::Objection,
+            },
+            AuditAction::RestrictionLiftScheduled {
+                restriction,
+                purpose: purpose.clone(),
+                due: OffsetDateTime::UNIX_EPOCH,
+            },
+            AuditAction::RestrictionLifted {
+                restriction,
+                purpose,
+            },
         ];
         for action in actions {
             let json = serde_json::to_value(&action).expect("serializes");
             assert_eq!(json["action"], action.name());
+            assert_eq!(
+                action.restriction().is_some(),
+                action.name().starts_with("restriction."),
+            );
         }
     }
 }

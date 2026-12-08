@@ -29,8 +29,9 @@ use tabula_core::{
     ArtifactId, ArtifactStore, AuditAction, AuditEvent, AuditStore, ClaimedTask, Completion,
     CreateOutcome, ExtendOutcome, ExtensionReason, JobId, JobKind, JobStatus, JobStore,
     LedgerEntry, Namespace, NewJob, NewRestriction, Purpose, Region, Restriction, RestrictionBasis,
-    RestrictionId, RestrictionStore, Settle, SubjectDigest, SubjectIdentifiers, SubjectRef,
-    TaskClass, TaskPhase, TenantId, WorkerId, WorkerProfile, latest_extension,
+    RestrictionChange, RestrictionCursor, RestrictionFeed, RestrictionId, RestrictionStore, Settle,
+    SubjectDigest, SubjectIdentifiers, SubjectRef, TaskClass, TaskPhase, TenantId, WorkerId,
+    WorkerProfile, latest_extension,
 };
 use tabula_core::{
     Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
@@ -529,7 +530,7 @@ pub async fn a_lift_ends_a_restriction_once<S: RestrictionStore + ?Sized>(store:
     assert_eq!(store.active_for(&s2).await.expect("active").len(), 1);
     assert_eq!(store.history_for(&s2).await.expect("history").len(), 2);
     let restricted = store
-        .restricted_subjects(&TenantId::default(), &push.purpose)
+        .restricted_subjects(&TenantId::default(), &push.purpose, None, 100)
         .await
         .expect("subjects");
     assert_eq!(restricted, vec![subject("other")]);
@@ -582,7 +583,7 @@ pub async fn a_scheduled_lift_waits_until_due<S: RestrictionStore + ?Sized>(stor
     let due = t0() + time::Duration::days(14);
     let mut tx = store.begin().await.expect("begin");
     let scheduled = store
-        .schedule_lift(tx.as_mut(), id, "dispute resolved", due)
+        .schedule_lift(tx.as_mut(), id, "dispute resolved", due, t0())
         .await
         .expect("schedule")
         .expect("in force");
@@ -592,7 +593,7 @@ pub async fn a_scheduled_lift_waits_until_due<S: RestrictionStore + ?Sized>(stor
 
     let mut tx = store.begin().await.expect("begin");
     let twice = store
-        .schedule_lift(tx.as_mut(), id, "twice", due)
+        .schedule_lift(tx.as_mut(), id, "twice", due, t0())
         .await
         .expect("schedule");
     assert!(twice.is_none(), "one scheduled lift at a time");
@@ -630,6 +631,7 @@ pub async fn an_objection_withdraws_a_scheduled_lift<S: RestrictionStore + ?Size
             id,
             "accuracy confirmed",
             t0() + time::Duration::DAY,
+            t0(),
         )
         .await
         .expect("schedule");
@@ -693,10 +695,165 @@ pub async fn restrictions_are_kept_per_tenant<S: RestrictionStore + ?Sized>(stor
     );
     assert_eq!(active[0].subject, in_acme.subject);
     let restricted = store
-        .restricted_subjects(&acme, &plain.purpose)
+        .restricted_subjects(&acme, &plain.purpose, None, 100)
         .await
         .expect("subjects");
     assert_eq!(restricted, vec![in_acme.subject.clone()]);
+}
+
+/// One subject is checked with one lookup, and the restricted subjects of a purpose come in
+/// pages ordered by id.
+pub async fn restriction_lookups_are_paged<S: RestrictionStore + ?Sized>(store: &S) {
+    for id in ["p3", "p1", "p4", "p2"] {
+        restrict(
+            store,
+            &new_restriction(id, "ads.targeting", RestrictionBasis::Restriction),
+        )
+        .await;
+    }
+    let ads = Purpose::new("ads.targeting").expect("a valid purpose");
+    let other = Purpose::new("ads.reporting").expect("a valid purpose");
+    assert!(
+        store
+            .is_restricted(&subject("p1"), &ads)
+            .await
+            .expect("lookup")
+    );
+    assert!(
+        !store
+            .is_restricted(&subject("p1"), &other)
+            .await
+            .expect("lookup")
+    );
+    assert!(
+        !store
+            .is_restricted(&subject("p9"), &ads)
+            .await
+            .expect("lookup")
+    );
+
+    let tenant = TenantId::default();
+    let first = store
+        .restricted_subjects(&tenant, &ads, None, 3)
+        .await
+        .expect("page");
+    assert_eq!(first, vec![subject("p1"), subject("p2"), subject("p3")]);
+    let rest = store
+        .restricted_subjects(&tenant, &ads, Some("p3"), 3)
+        .await
+        .expect("page");
+    assert_eq!(rest, vec![subject("p4")], "a short page is the last");
+    assert!(
+        store
+            .restricted_subjects(&tenant, &ads, None, 0)
+            .await
+            .is_err(),
+        "a page holds at least one subject"
+    );
+}
+
+/// Changes after `after`, waiting a little for transactions elsewhere (on Postgres, of other
+/// tests on the same server) that hold back what the feed may hand out.
+async fn feed_after<S: RestrictionFeed + ?Sized>(
+    store: &S,
+    tenant: Option<&TenantId>,
+    after: Option<RestrictionCursor>,
+    at_least: usize,
+) -> Vec<RestrictionChange> {
+    let mut changes = Vec::new();
+    for _ in 0..50 {
+        changes = store
+            .restriction_changes(tenant, after, 100)
+            .await
+            .expect("changes");
+        if changes.len() >= at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    changes
+}
+
+fn ids(changes: &[RestrictionChange]) -> Vec<RestrictionId> {
+    changes.iter().map(|c| c.restriction.id).collect()
+}
+
+/// The feed hands out each restriction once per change, in order, as the change left it; one
+/// changed twice between reads comes once, as it stands. A tenant's feed holds only its own.
+pub async fn the_feed_hands_out_each_change_once<S>(store: &S)
+where
+    S: RestrictionStore + RestrictionFeed + ?Sized,
+{
+    let a = restrict(
+        store,
+        &new_restriction("f1", "ads.targeting", RestrictionBasis::Restriction),
+    )
+    .await;
+    let b = restrict(
+        store,
+        &new_restriction("f2", "ads.targeting", RestrictionBasis::Restriction),
+    )
+    .await;
+    let first = feed_after(store, None, None, 2).await;
+    assert_eq!(ids(&first), vec![a, b]);
+    assert!(first.windows(2).all(|w| w[0].cursor < w[1].cursor));
+    let mut cursor = first.last().map(|c| c.cursor);
+    assert_eq!(
+        store
+            .restriction_changes(None, cursor, 100)
+            .await
+            .expect("changes"),
+        Vec::new(),
+        "nothing is handed out twice"
+    );
+
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .lift(
+            tx.as_mut(),
+            a,
+            "consent renewed",
+            t0() + time::Duration::HOUR,
+        )
+        .await
+        .expect("lift")
+        .expect("in force");
+    store.commit(tx).await.expect("commit");
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .schedule_lift(
+            tx.as_mut(),
+            b,
+            "dispute resolved",
+            t0() + time::Duration::DAY,
+            t0() + time::Duration::HOUR,
+        )
+        .await
+        .expect("schedule")
+        .expect("in force");
+    store.commit(tx).await.expect("commit");
+    restrict(
+        store,
+        &new_restriction("f2", "ads.targeting", RestrictionBasis::Objection),
+    )
+    .await;
+
+    let second = feed_after(store, None, cursor, 2).await;
+    assert_eq!(ids(&second), vec![a, b], "b changed twice and comes once");
+    assert!(second[0].cursor > first[1].cursor);
+    assert!(!second[0].restriction.is_active());
+    assert_eq!(second[1].restriction.basis, RestrictionBasis::Objection);
+    assert_eq!(second[1].restriction.lift_due_at, None);
+    cursor = second.last().map(|c| c.cursor);
+
+    let acme = TenantId::new("acme").expect("a valid tenant");
+    let in_acme = NewRestriction {
+        subject: SubjectRef::in_tenant(acme.clone(), "f1").expect("a valid subject"),
+        ..new_restriction("f1", "ads.targeting", RestrictionBasis::Restriction)
+    };
+    let c = restrict(store, &in_acme).await;
+    assert_eq!(ids(&feed_after(store, None, cursor, 1).await), vec![c]);
+    assert_eq!(ids(&feed_after(store, Some(&acme), None, 1).await), vec![c]);
 }
 
 fn store_id(id: &str) -> StoreId {
@@ -943,7 +1100,10 @@ async fn trail<S: AuditStore + ?Sized>(store: &S, job: JobId) -> Vec<(OffsetDate
         events.windows(2).all(|w| w[0].seq < w[1].seq),
         "seq rises: {events:?}"
     );
-    assert!(events.iter().all(|e| e.job == job), "only the job's events");
+    assert!(
+        events.iter().all(|e| e.job == Some(job)),
+        "only the job's events"
+    );
     let mut trail: Vec<(OffsetDateTime, String)> = events
         .iter()
         .map(|e: &AuditEvent| {
@@ -1255,6 +1415,100 @@ pub async fn the_trail_sweeps_by_time<S: JobStore + AuditStore + ?Sized>(store: 
     assert_eq!(store.sweep_audit(later).await.expect("sweep"), 0);
 }
 
+/// A restriction's trail records it put in force, its lift scheduled, the objection that
+/// withdrew the lift, and its lift, each at the time of the call; no job's trail holds them.
+pub async fn a_restriction_leaves_its_trail<S>(store: &S)
+where
+    S: RestrictionStore + AuditStore + ?Sized,
+{
+    let hour = time::Duration::HOUR;
+    let plain = new_restriction("r1", "ads.targeting", RestrictionBasis::Restriction);
+    let id = restrict(store, &plain).await;
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .schedule_lift(
+            tx.as_mut(),
+            id,
+            "dispute resolved",
+            t0() + time::Duration::DAY,
+            t0() + hour,
+        )
+        .await
+        .expect("schedule")
+        .expect("in force");
+    store.commit(tx).await.expect("commit");
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .restrict(
+            tx.as_mut(),
+            &new_restriction("r1", "ads.targeting", RestrictionBasis::Objection),
+            t0() + hour * 2,
+        )
+        .await
+        .expect("object");
+    store.commit(tx).await.expect("commit");
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .lift(tx.as_mut(), id, "objection upheld", t0() + hour * 3)
+        .await
+        .expect("lift")
+        .expect("in force");
+    store.commit(tx).await.expect("commit");
+
+    let events = store.restriction_audit(id).await.expect("audit");
+    assert!(events.iter().all(|e| e.job.is_none()), "no job: {events:?}");
+    assert!(events.iter().all(|e| e.tenant == TenantId::default()));
+    let purpose = plain.purpose.clone();
+    let mut got: Vec<_> = events
+        .iter()
+        .map(|e| (e.at, serde_json::to_string(&e.action).expect("serializes")))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        expected(vec![
+            (
+                t0(),
+                AuditAction::RestrictionCreated {
+                    restriction: id,
+                    purpose: purpose.clone(),
+                    basis: RestrictionBasis::Restriction,
+                },
+            ),
+            (
+                t0() + hour,
+                AuditAction::RestrictionLiftScheduled {
+                    restriction: id,
+                    purpose: purpose.clone(),
+                    due: t0() + time::Duration::DAY,
+                },
+            ),
+            (
+                t0() + hour * 2,
+                AuditAction::RestrictionUpgraded {
+                    restriction: id,
+                    purpose: purpose.clone(),
+                    basis: RestrictionBasis::Objection,
+                },
+            ),
+            (
+                t0() + hour * 3,
+                AuditAction::RestrictionLifted {
+                    restriction: id,
+                    purpose,
+                },
+            ),
+        ])
+    );
+    assert_eq!(
+        store
+            .restriction_audit(RestrictionId::new())
+            .await
+            .expect("audit"),
+        Vec::new()
+    );
+}
+
 fn endpoint(id: &str) -> EndpointId {
     EndpointId::new(id).expect("a valid endpoint id")
 }
@@ -1284,9 +1538,8 @@ async fn next_events(cursor: &mut dyn EndpointCursor, at_least: usize) -> Vec<Ou
 /// A consumer seen for the first time is sent what is recorded from then on, never missing an
 /// event, and a cursor that moved past an event does not hand it out again.
 ///
-/// A store may also
-/// hand a new consumer events committed just before it was first seen (on Postgres, while an
-/// older transaction elsewhere was still running), but nothing older.
+/// A store may also hand a new consumer events committed just before it was first seen (on
+/// Postgres, while an older transaction elsewhere was still running), but nothing older.
 pub async fn a_new_endpoint_starts_after_existing_events<S>(store: &S)
 where
     S: JobStore + EventOutbox + ?Sized,
@@ -1304,12 +1557,12 @@ where
     let mut events = Vec::new();
     for _ in 0..50 {
         events = cursor.next(100).await.expect("next");
-        if events.iter().any(|e| e.event.job == id) {
+        if events.iter().any(|e| e.event.job == Some(id)) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let created: Vec<JobId> = events.iter().map(|e| e.event.job).collect();
+    let created: Vec<JobId> = events.iter().filter_map(|e| e.event.job).collect();
     assert_eq!(
         created.last(),
         Some(&id),
@@ -1431,8 +1684,10 @@ macro_rules! job_store_conformance {
 }
 
 /// Generates a `#[tokio::test]` per [`RestrictionStore`](tabula_core::RestrictionStore) check in
-/// [`stores`](crate::stores). The argument is an expression, evaluated once per test, that
-/// yields a fresh, empty store; it may `.await`.
+/// [`stores`](crate::stores).
+///
+/// The store must also implement [`RestrictionFeed`](tabula_core::RestrictionFeed). The argument
+/// is an expression, evaluated once per test, that yields a fresh, empty store; it may `.await`.
 #[macro_export]
 macro_rules! restriction_store_conformance {
     ($fresh:expr) => {
@@ -1443,7 +1698,9 @@ macro_rules! restriction_store_conformance {
             a_scheduled_lift_waits_until_due,
             an_objection_withdraws_a_scheduled_lift,
             a_lift_and_a_new_restriction_commit_together,
-            restrictions_are_kept_per_tenant
+            restrictions_are_kept_per_tenant,
+            restriction_lookups_are_paged,
+            the_feed_hands_out_each_change_once
         );
     };
 }
@@ -1469,7 +1726,7 @@ macro_rules! blob_record_conformance {
 /// [`stores`](crate::stores).
 ///
 /// The store must implement [`JobStore`], [`ArtifactStore`],
-/// [`TicketStore`] and [`AuditStore`]. The argument is an expression, evaluated once per test,
+/// [`TicketStore`], [`RestrictionStore`] and [`AuditStore`]. The argument is an expression, evaluated once per test,
 /// that yields a fresh, empty store; it may `.await`.
 #[macro_export]
 macro_rules! audit_store_conformance {
@@ -1478,7 +1735,8 @@ macro_rules! audit_store_conformance {
             an_export_leaves_its_trail,
             an_erasure_leaves_its_trail,
             an_extension_and_a_failure_are_recorded,
-            the_trail_sweeps_by_time
+            the_trail_sweeps_by_time,
+            a_restriction_leaves_its_trail
         );
     };
 }

@@ -158,10 +158,25 @@ selects whom to process**, not ask the store once per subject:
 ```
 
 The partial index `(tenant_id, purpose, subject_ref) WHERE lifted_at IS NULL` serves exactly that
-query. `restricted_subjects(tenant, purpose)` is for a batch job that cannot join. Writes take a `StoreTx` from
-`begin()`, so the host can commit its own record of the request in the same transaction.
-`schedule_lift` and `lift_due` exist for Art. 18(3), which requires telling the subject before a
-lift: schedule the lift, notify the subject, and run `lift_due` periodically.
+query. Writes take a `StoreTx` from `begin()`, so the host can commit its own record of the
+request in the same transaction. `schedule_lift` and `lift_due` exist for Art. 18(3), which
+requires telling the subject before a lift: schedule the lift, notify the subject, and run
+`lift_due` periodically.
+
+A service whose data lives elsewhere cannot join. It has three ways in, from cheapest to set up:
+
+- `is_restricted(subject, purpose)` answers one subject with one indexed lookup;
+  `restricted_subjects(tenant, purpose, after, limit)` lists a purpose's restricted subjects in
+  pages of at most 10,000, ordered by id, for a batch job to exclude.
+- `RestrictionFeed::restriction_changes(tenant, after, limit)` hands out every restriction
+  changed since a `RestrictionCursor`, as it now stands, in commit order: a consumer that
+  applies every page holds exactly the restrictions in force as of its last read. The cursor is
+  text (`txn.seq`), so the consumer keeps it next to its copy.
+- `RestrictionCache` keeps that copy in memory and answers `is_restricted` without a query. Call
+  `refresh` on a timer, and also on a `restriction.changed` webhook for faster updates. It
+  refuses to answer (`StaleRestrictions`) once its last complete refresh is older than the
+  `max_age` it was given, so a service that lost the store fails visibly instead of answering
+  from an old copy; treating that as restricted is the safe reading.
 
 ### Subject identifiers and the erasure ledger
 
@@ -196,13 +211,15 @@ before a time, soonest first, for a host that warns before a deadline is missed.
 The store keeps an audit trail of every request (`AuditStore`), written in the transaction of
 each change it records: the job created and each status change, a deadline extended, each part
 recorded, each partition erased and section verified, a task failing for good, each volume
-written, downloaded and purged. Postgres writes it with triggers (`tabula.job_events`,
-migration 0024), so no write path skips it. Events hold section names, counts, times and ids,
-never a subject identifier or row data, and outlive the job's data: `AuditStore::job_audit(job)`
-still answers after the export is purged or the subject erased. Error texts are the sections'
-own `SectionError` messages, which must not hold subject data either. The trail starts with
-migration 0024; earlier changes are not backfilled. `sweep_audit(cutoff)` deletes events
-recorded before a time; the host decides how long it keeps evidence.
+written, downloaded and purged, and each restriction put in force, upgraded to an objection,
+scheduled to lift or lifted (`restriction_audit(id)`; these carry no job). Postgres writes it with
+triggers (`tabula.job_events`, migrations 0024 and 0026), so no write path skips it. Events
+hold section names, purposes, counts, times and ids, never a subject identifier or row data, and
+outlive the job's data: `AuditStore::job_audit(job)` still answers after the export is purged or
+the subject erased. Error texts are the sections' own `SectionError` messages, which must not
+hold subject data either. The trail starts with migration 0024 (0026 for restrictions); earlier
+changes are not backfilled. `sweep_audit(cutoff)` deletes events recorded before a time; the
+host decides how long it keeps evidence.
 
 `tabula_archive::audit_report(job, &events, now, &key)` renders a job's trail as one JSON
 document and signs it with Ed25519 (`ReportKey`, from a 32-byte seed; `ReportKeySettings` reads
@@ -213,8 +230,9 @@ report checks it against the published public key (`ReportKey::public_key`) with
 ### Job events and webhooks
 
 The audit trail doubles as an outbox. `EventKind` names what a receiver hears about:
-`job.created`, `job.ready` (an export's volumes can be downloaded), `job.failed` and
-`erasure.completed`. `tabula_http::WebhookDispatcher` reads the trail through `EventOutbox` and
+`job.created`, `job.ready` (an export's volumes can be downloaded), `job.failed`,
+`erasure.completed` and `restriction.changed` (which names the restriction and its purpose,
+never the subject). `tabula_http::WebhookDispatcher` reads the trail through `EventOutbox` and
 posts each event to every endpoint that wants it, signed as
 [Standard Webhooks](https://www.standardwebhooks.com/) do (`webhook-id`, `webhook-timestamp`,
 `webhook-signature: v1,<HMAC-SHA256>` with a `whsec_` secret per endpoint). Each endpoint keeps
