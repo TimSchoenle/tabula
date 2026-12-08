@@ -207,7 +207,6 @@ mod tests {
             at: OffsetDateTime::UNIX_EPOCH,
             action: AuditAction::JobCreated {
                 kind: JobKind::Erase,
-                external_ref: "ticket-1".to_owned(),
                 deadline: None,
                 region: None,
             },

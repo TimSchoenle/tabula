@@ -1025,7 +1025,6 @@ where
             t0(),
             AuditAction::JobCreated {
                 kind: JobKind::Export,
-                external_ref: "conformance".to_owned(),
                 deadline: None,
                 region: None,
             },
@@ -1146,7 +1145,6 @@ pub async fn an_erasure_leaves_its_trail<S: JobStore + AuditStore + ?Sized>(stor
             t0(),
             AuditAction::JobCreated {
                 kind: JobKind::Erase,
-                external_ref: "conformance".to_owned(),
                 deadline: None,
                 region: None,
             },
@@ -1204,7 +1202,6 @@ pub async fn an_extension_and_a_failure_are_recorded<S: JobStore + AuditStore + 
             t0(),
             AuditAction::JobCreated {
                 kind: JobKind::Export,
-                external_ref: "conformance".to_owned(),
                 deadline: Some(deadline),
                 region: None,
             },

@@ -229,7 +229,6 @@ struct State {
 struct Job {
     kind: JobKind,
     tenant: TenantId,
-    external_ref: String,
     subject: Option<String>,
     identifiers: SubjectIdentifiers,
     region: Option<Region>,
@@ -385,7 +384,6 @@ impl State {
             Job {
                 kind: job.kind,
                 tenant,
-                external_ref: job.external_ref,
                 subject,
                 identifiers: job.identifiers,
                 region: job.region,

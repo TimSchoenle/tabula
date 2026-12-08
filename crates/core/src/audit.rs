@@ -47,8 +47,6 @@ pub enum AuditAction {
     JobCreated {
         /// Export or erasure.
         kind: JobKind,
-        /// The host's reference for the request.
-        external_ref: String,
         /// When the subject must have an answer, if the job has a deadline.
         #[serde(with = "time::serde::rfc3339::option")]
         deadline: Option<OffsetDateTime>,
@@ -221,7 +219,6 @@ mod tests {
         let actions = [
             AuditAction::JobCreated {
                 kind: JobKind::Export,
-                external_ref: "r".to_owned(),
                 deadline: None,
                 region: None,
             },

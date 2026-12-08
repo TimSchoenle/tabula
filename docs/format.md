@@ -180,7 +180,7 @@ detail keys:
 
 | `action` | `detail` |
 |---|---|
-| `job.created` | `kind`, `external_ref`, `deadline`, `region` |
+| `job.created` | `kind`, `deadline`, `region` |
 | `job.status` | `from`, `to`, `error` (when `to` is `failed`) |
 | `job.deadline_extended` | `deadline`, `original`, `reason` |
 | `part.recorded` | `section`, `seq`, `rows`, `bytes` |
