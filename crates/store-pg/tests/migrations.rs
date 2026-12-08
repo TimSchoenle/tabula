@@ -100,7 +100,7 @@ const APPLIED: &[(i64, &str)] = &[
     ),
     (
         24,
-        "cf85e11677ada5ad0fc8907854db0b86ef2503795958e03c8891992f0b87d5e1e1a9f7e828af2905b80307640e5fca50",
+        "5a9af1e3bc325132ebfb0926e91546453c8f6f2b7f779c86fbde2c12874c515ea0da3802a2312cfbf50891374a45115c",
     ),
     (
         25,
