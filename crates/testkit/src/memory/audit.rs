@@ -137,7 +137,6 @@ fn job_changes(before: &Snapshot, state: &State, events: &mut Vec<(JobId, AuditA
                 *id,
                 AuditAction::JobCreated {
                     kind: job.kind,
-                    external_ref: job.external_ref.clone(),
                     deadline: job.deadline,
                     region: job.region.clone(),
                 },
