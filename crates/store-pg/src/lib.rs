@@ -32,9 +32,9 @@ use sqlx::{Postgres, Transaction};
 use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, ExtendOutcome, ExtensionReason,
     FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId,
-    LedgerEntry, NewJob, NewTask, PartRecord, Partition, ReapReport, Settle, StoreError, StoreId,
-    StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId,
-    WorkerProfile, WrappedKey, next_phase,
+    LedgerEntry, NewJob, NewTask, PartRecord, Partition, ReapReport, Region, Settle, StoreError,
+    StoreId, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TenantId,
+    WorkerId, WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -984,6 +984,7 @@ struct ClaimRow {
     tenant_id: String,
     subject_ref: Option<String>,
     subject_identifiers: serde_json::Value,
+    region: Option<String>,
     as_of: OffsetDateTime,
     options: serde_json::Value,
     part_key_id: Option<String>,
@@ -1009,6 +1010,7 @@ impl ClaimRow {
             attempts: u32::try_from(self.attempts).map_err(corrupt)?,
             subject: subject_of(self.tenant_id, self.subject_ref)?,
             identifiers: serde_json::from_value(self.subject_identifiers).map_err(corrupt)?,
+            region: self.region.map(Region::new).transpose().map_err(corrupt)?,
             as_of: self.as_of,
             options: self.options,
             part_key: match (self.part_key_id, self.part_key) {
@@ -1032,8 +1034,8 @@ async fn insert_job(
         "INSERT INTO tabula.jobs
              (id, kind, subject_ref, external_ref, status, priority, deadline, as_of, options,
               tasks_total, singleton_class, max_attempts, created_at, updated_at, tenant_id,
-              subject_identifiers)
-         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12, $13)",
+              subject_identifiers, region)
+         VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 1, $9, $10, $11, $11, $12, $13, $14)",
         job.id.as_uuid(),
         job.kind.as_str(),
         job.subject.as_ref().map(SubjectRef::id),
@@ -1049,6 +1051,7 @@ async fn insert_job(
             .as_ref()
             .map_or(TenantId::DEFAULT, |s| s.tenant().as_str()),
         identifiers,
+        job.region.as_ref().map(Region::as_str),
     )
     .execute(&mut **tx)
     .await
@@ -1731,8 +1734,8 @@ bump AS (
     WHERE j.id = pick.job_id AND j.in_flight < $6
       AND (j.status IN ('queued', 'running')
            OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))
-    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.subject_identifiers, j.as_of, j.options,
-              j.part_key_id, j.part_key
+    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.subject_identifiers, j.region, j.as_of,
+              j.options, j.part_key_id, j.part_key
 )
 UPDATE tabula.tasks t
 SET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,
@@ -1742,7 +1745,7 @@ WHERE t.id = pick.id AND bump.id = pick.job_id
 RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.kind AS "kind!",
           t.phase AS "phase!", t.class AS "class!", t.section, t.partition, t.seq AS "seq!",
           t.attempts AS "attempts!", bump.tenant_id AS "tenant_id!", bump.subject_ref,
-          bump.subject_identifiers AS "subject_identifiers!", bump.as_of AS "as_of!",
+          bump.subject_identifiers AS "subject_identifiers!", bump.region, bump.as_of AS "as_of!",
           bump.options AS "options!", bump.part_key_id, bump.part_key
 "#,
             worker.as_str(),

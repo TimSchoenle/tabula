@@ -13,11 +13,11 @@ use secrecy::SecretString;
 use tabula_archive::AesKeyRing;
 use tabula_blob::FsBlobStore;
 use tabula_core::{
-    BlobKey, BlobStore, BlobSweep, ClaimedTask, Completion, CreateOutcome, EraseContext,
-    ErasePolicy, ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobId, JobKind, JobPart,
-    JobRecord, JobStore, LeaseId, NewJob, Partition, ReapReport, RowSink, Section, SectionEraser,
-    SectionError, SectionInfo, SectionRegistry, Settle, StoreError, StoreTx, SubjectRef, TaskClass,
-    TaskId, TaskPhase, WorkerId, WorkerProfile,
+    BlobKey, BlobStore, BlobStores, BlobSweep, ClaimedTask, Completion, CreateOutcome,
+    EraseContext, ErasePolicy, ExportPolicy, ExtractContext, FailureKind, Heartbeat, JobId,
+    JobKind, JobPart, JobRecord, JobStore, LeaseId, NewJob, Partition, ReapReport, RowSink,
+    Section, SectionEraser, SectionError, SectionInfo, SectionRegistry, Settle, StoreError,
+    StoreTx, SubjectRef, TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
 };
 use tabula_core::{
     ExtendOutcome, ExtensionReason, LedgerEntry, LedgerKey, Namespace, PlanContext, ResolveContext,
@@ -669,6 +669,7 @@ fn extract_task(seq: u32) -> ClaimedTask {
         attempts: 1,
         subject: Some(SubjectRef::new("subject-1").expect("subject")),
         identifiers: SubjectIdentifiers::new(),
+        region: None,
         as_of: OffsetDateTime::now_utc(),
         options: serde_json::json!({}),
         part_key: None,
@@ -2255,4 +2256,69 @@ async fn a_finalize_without_a_ledger_key_records_nothing() {
     })
     .await;
     assert!(h.stop().await.ledger.lock().expect("lock").is_empty());
+}
+
+/// A job tagged with a region the placement has no stores for fails its extract permanently,
+/// and nothing is written: residency refuses rather than places the part elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extract_of_an_unknown_region_fails_permanently() {
+    use tabula_core::placement::Residency;
+    use tabula_core::{Region, Single, StoreId};
+
+    let root = scratch();
+    let default = StoreId::default_store();
+    let fs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root.0).expect("blob root"));
+    let residency = Residency::new()
+        .region(
+            Region::new("eu").expect("region"),
+            Arc::new(Single(default.clone())),
+        )
+        .with_fallback(Arc::new(Single(default.clone())));
+    let blobs = BlobStores::new([(default, fs)], Arc::new(residency)).expect("stores");
+    let task = ClaimedTask {
+        region: Some(Region::new("us").expect("region")),
+        ..extract_task(0)
+    };
+    let store = FakeStore::new(vec![task], Beat::Extend);
+    let profile = WorkerProfile {
+        classes: vec![class("extract.light")],
+        concurrency: NonZeroU32::MIN,
+        max_task_cost: 100,
+        lease: LEASE,
+    };
+    let config = RuntimeConfig {
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        reap_interval: Duration::from_secs(3600),
+        ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
+    };
+    let section = TestSection::new(Behaviour::Rows(3));
+    let registry = SectionRegistry::new(vec![section as Arc<dyn Section>]).expect("one section");
+    let worker = Worker::new(
+        Arc::clone(&store) as Arc<dyn JobStore>,
+        blobs,
+        registry,
+        profile,
+        Arc::new(SystemClock),
+        config,
+    );
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let run = tokio::spawn(async move { worker.run(token).await.expect("worker runs") });
+    let h = Harness {
+        store,
+        shutdown,
+        run,
+        _root: root,
+    };
+    h.until("fail", |s| !s.calls().is_empty()).await;
+    let store = h.stop().await;
+    assert!(
+        matches!(
+            store.calls().as_slice(),
+            [Call::Fail(_, FailureKind::Permanent, message)] if message.contains("region us")
+        ),
+        "{:?}",
+        store.calls()
+    );
 }

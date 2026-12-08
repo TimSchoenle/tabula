@@ -5,8 +5,13 @@
 //! policy therefore only decides where *new* blobs go: changing it, or adding a store, never
 //! strands a blob written earlier.
 //!
-//! Policies compose. Parts on local disk, volumes spread over two buckets, the second one
-//! taking twice the share of the first:
+//! Policies compose. [`Single`] puts everything in one store, [`Shards`] spreads jobs over several
+//! by weight, [`ByClass`] tiers by [`BlobClass`], and [`Residency`] keeps each job in the stores of
+//! its [`Region`]. Request rates per key prefix are a store's concern, not a policy's: see
+//! [`KeyFanout`](crate::KeyFanout).
+//!
+//! Parts on local disk, volumes spread over two buckets, the second one taking twice the share of
+//! the first:
 //!
 //! ```
 //! use std::sync::Arc;
@@ -20,12 +25,12 @@
 //!     .with(BlobClass::Part, Arc::new(Single(id("local")?)));
 //!
 //! let job = JobId::new();
-//! let part = placement.place(&PlaceRequest::new(BlobClass::Part, job));
+//! let part = placement.place(&PlaceRequest::new(BlobClass::Part, job))?;
 //! assert_eq!(part.store.as_str(), "local");
-//! let volume = placement.place(&PlaceRequest::new(BlobClass::Deliverable, job));
+//! let volume = placement.place(&PlaceRequest::new(BlobClass::Deliverable, job))?;
 //! assert!(["eu-a", "eu-b"].contains(&volume.store.as_str()));
 //! // Every volume of a job goes to the same bucket while the weights stay the same.
-//! assert_eq!(placement.place(&PlaceRequest::new(BlobClass::Deliverable, job)), volume);
+//! assert_eq!(placement.place(&PlaceRequest::new(BlobClass::Deliverable, job))?, volume);
 //! # Ok(())
 //! # }
 //! ```
@@ -38,6 +43,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::blob::{BlobError, BlobKey, BlobStore};
 use crate::id::JobId;
+
+#[cfg(feature = "serde")]
+mod settings;
+
+#[cfg(feature = "serde")]
+pub use settings::{ClassSettings, InvalidPlacement, PlacementSettings, RegionSettings};
 
 /// Longest accepted store id, in bytes.
 const MAX_STORE_ID: usize = 64;
@@ -69,14 +80,7 @@ impl StoreId {
     /// `[a-z0-9_-]`, or a leading `_` or `-`.
     pub fn new(value: impl Into<String>) -> Result<Self, InvalidStoreId> {
         let value = value.into();
-        let bytes = value.as_bytes();
-        let valid = !bytes.is_empty()
-            && bytes.len() <= MAX_STORE_ID
-            && bytes[0].is_ascii_alphanumeric()
-            && bytes
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
-        if valid {
+        if is_name(&value, MAX_STORE_ID) {
             Ok(Self(value))
         } else {
             Err(InvalidStoreId(value))
@@ -122,6 +126,77 @@ impl fmt::Display for StoreId {
     }
 }
 
+/// Longest accepted region tag, in bytes.
+const MAX_REGION: usize = 32;
+
+/// Error returned for a region tag outside the accepted shape.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid region {0:?}: 1 to 32 of [a-z0-9_-], starting with a letter or digit")]
+#[non_exhaustive]
+pub struct InvalidRegion(pub String);
+
+/// Where a job's data must stay, such as `eu` or `us-east`, as the host tags the job.
+///
+/// The engine gives the tag no meaning of its own: a [`Residency`] policy maps it to the stores
+/// that may hold the job's blobs. Tags are 1 to 32 bytes of `[a-z0-9_-]` and start with a letter
+/// or digit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Region(String);
+
+impl Region {
+    /// Validates a tag.
+    ///
+    /// # Errors
+    /// Returns [`InvalidRegion`] for an empty or overlong tag, a character outside
+    /// `[a-z0-9_-]`, or a leading `_` or `-`.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidRegion> {
+        let value = value.into();
+        if is_name(&value, MAX_REGION) {
+            Ok(Self(value))
+        } else {
+            Err(InvalidRegion(value))
+        }
+    }
+
+    /// Returns the tag text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Region {
+    type Error = InvalidRegion;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<Region> for String {
+    fn from(value: Region) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for Region {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Whether `value` is 1 to `max` bytes of `[a-z0-9_-]` starting with a letter or digit.
+fn is_name(value: &str, max: usize) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= max
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
 /// What a blob is for, so a policy can keep, say, working parts on fast local disk and
 /// deliverables in a durable bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,19 +222,47 @@ impl BlobClass {
 /// What a [`Placement`] decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct PlaceRequest {
+pub struct PlaceRequest<'a> {
     /// The kind of blob about to be written.
     pub class: BlobClass,
     /// The job writing it.
     pub job: JobId,
+    /// The job's region, as the host tagged it ([`crate::NewJob::region`]).
+    pub region: Option<&'a Region>,
 }
 
-impl PlaceRequest {
-    /// A request for a blob of `class` written by `job`.
+impl<'a> PlaceRequest<'a> {
+    /// A request for a blob of `class` written by `job`, which has no region.
     #[must_use]
     pub const fn new(class: BlobClass, job: JobId) -> Self {
-        Self { class, job }
+        Self {
+            class,
+            job,
+            region: None,
+        }
     }
+
+    /// The same request for a job tagged with `region`, or with none.
+    #[must_use]
+    pub const fn with_region(mut self, region: Option<&'a Region>) -> Self {
+        self.region = region;
+        self
+    }
+}
+
+/// Error returned when a policy has no store that may hold a blob.
+///
+/// Permanent for the job: retrying places it the same way. Hosts that validate a job's region
+/// before creating it, with [`BlobStores::accepts`], never see it.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Unplaceable {
+    /// The job's region has no stores, and residency forbids placing it anywhere else.
+    #[error("no blob store is configured for region {0}")]
+    UnknownRegion(Region),
+    /// The job has no region, and the policy only places jobs that have one.
+    #[error("the job has no region, and blob placement requires one")]
+    NoRegion,
 }
 
 /// Where a [`Placement`] puts a new blob.
@@ -185,7 +288,11 @@ impl Location {
 pub trait Placement: Send + Sync + fmt::Debug {
     /// Where the blob described by `request` goes. A store the [`BlobStores`] does not hold
     /// fails the write with [`BlobError::UnknownStore`].
-    fn place(&self, request: &PlaceRequest) -> Location;
+    ///
+    /// # Errors
+    /// [`Unplaceable`] when no store may hold the blob, such as a job whose region the policy
+    /// has no stores for.
+    fn place(&self, request: &PlaceRequest<'_>) -> Result<Location, Unplaceable>;
 
     /// Every store a blob of `class` may be placed in, for checks at startup such as whether
     /// each can presign URLs. `None`, the default, means any configured store.
@@ -200,8 +307,8 @@ pub trait Placement: Send + Sync + fmt::Debug {
 pub struct Single(pub StoreId);
 
 impl Placement for Single {
-    fn place(&self, _request: &PlaceRequest) -> Location {
-        Location::new(self.0.clone())
+    fn place(&self, _request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
+        Ok(Location::new(self.0.clone()))
     }
 
     fn candidates(&self, _class: BlobClass) -> Option<Vec<StoreId>> {
@@ -238,7 +345,7 @@ impl ByClass {
 }
 
 impl Placement for ByClass {
-    fn place(&self, request: &PlaceRequest) -> Location {
+    fn place(&self, request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
         self.classes
             .iter()
             .find(|(class, _)| *class == request.class)
@@ -316,7 +423,7 @@ fn score(store: &StoreId, weight: u32, job: JobId) -> f64 {
 }
 
 impl Placement for Shards {
-    fn place(&self, request: &PlaceRequest) -> Location {
+    fn place(&self, request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
         let mut best: Option<(&StoreId, f64)> = None;
         for (id, weight) in &self.stores {
             if *weight == 0 {
@@ -329,7 +436,7 @@ impl Placement for Shards {
         }
         // `new` refuses a set without a positive weight, so there is always a winner.
         let store = best.map_or_else(StoreId::default_store, |(id, _)| id.clone());
-        Location::new(store)
+        Ok(Location::new(store))
     }
 
     /// The stores with a weight above 0: a drained store takes no new blobs.
@@ -341,6 +448,74 @@ impl Placement for Shards {
                 .map(|(id, _)| id.clone())
                 .collect(),
         )
+    }
+}
+
+/// Keeps each job's blobs in the stores of its [`Region`], for data residency: an `eu` job's
+/// exports never leave the `eu` buckets.
+///
+/// A job tagged with a region the policy has no entry for is refused with
+/// [`Unplaceable::UnknownRegion`], never sent to the fallback: a typo in configuration must not
+/// move a subject's data out of its region. Jobs without a region use the fallback, and are
+/// refused with [`Unplaceable::NoRegion`] when there is none.
+#[derive(Clone, Debug, Default)]
+pub struct Residency {
+    regions: BTreeMap<Region, Arc<dyn Placement>>,
+    fallback: Option<Arc<dyn Placement>>,
+}
+
+impl Residency {
+    /// No region placed yet, and no fallback: every job is refused until
+    /// [`Residency::region`] or [`Residency::with_fallback`] says otherwise.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The same policy, placing jobs of `region` with `placement`; a later call for the same
+    /// region replaces the earlier one.
+    #[must_use]
+    pub fn region(mut self, region: Region, placement: Arc<dyn Placement>) -> Self {
+        self.regions.insert(region, placement);
+        self
+    }
+
+    /// The same policy, placing jobs without a region with `placement`.
+    #[must_use]
+    pub fn with_fallback(mut self, placement: Arc<dyn Placement>) -> Self {
+        self.fallback = Some(placement);
+        self
+    }
+
+    /// The policy for jobs of `region`, or for jobs without one.
+    fn policy(&self, region: Option<&Region>) -> Result<&Arc<dyn Placement>, Unplaceable> {
+        match region {
+            Some(region) => self
+                .regions
+                .get(region)
+                .ok_or_else(|| Unplaceable::UnknownRegion(region.clone())),
+            None => self.fallback.as_ref().ok_or(Unplaceable::NoRegion),
+        }
+    }
+}
+
+impl Placement for Residency {
+    fn place(&self, request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
+        self.policy(request.region)?.place(request)
+    }
+
+    /// Every store any region, or the fallback, may place a blob of `class` in; `None` when one
+    /// of them does not say.
+    fn candidates(&self, class: BlobClass) -> Option<Vec<StoreId>> {
+        let mut all = Vec::new();
+        for policy in self.regions.values().chain(self.fallback.as_ref()) {
+            for id in policy.candidates(class)? {
+                if !all.contains(&id) {
+                    all.push(id);
+                }
+            }
+        }
+        Some(all)
     }
 }
 
@@ -438,11 +613,29 @@ impl BlobStores {
     /// The store a new blob described by `request` goes to, and its id to record.
     ///
     /// # Errors
-    /// [`BlobError::UnknownStore`] when the policy picks a store that is not configured.
-    pub fn place(&self, request: &PlaceRequest) -> Result<(StoreId, &dyn BlobStore), BlobError> {
-        let Location { store } = self.placement.place(request);
+    /// [`BlobError::Unplaceable`] when the policy has no store for the blob, such as for a job
+    /// whose region it does not know; [`BlobError::UnknownStore`] when it picks a store that is
+    /// not configured.
+    pub fn place(
+        &self,
+        request: &PlaceRequest<'_>,
+    ) -> Result<(StoreId, &dyn BlobStore), BlobError> {
+        let Location { store } = self.placement.place(request)?;
         let target = self.get(&store)?;
         Ok((store, target))
+    }
+
+    /// Whether a job tagged with `region` (or with none) can be placed, for a host to check
+    /// before it creates the job: a job its policy refuses fails when it first writes a blob.
+    ///
+    /// # Errors
+    /// As [`place`](Self::place), for every class of blob the job may write.
+    pub fn accepts(&self, region: Option<&Region>) -> Result<(), BlobError> {
+        let job = JobId::new();
+        for class in [BlobClass::Part, BlobClass::Deliverable] {
+            self.place(&PlaceRequest::new(class, job).with_region(region))?;
+        }
+        Ok(())
     }
 
     /// The stores a new blob of `class` may go to, by the policy's
@@ -574,8 +767,8 @@ mod tests {
     struct Opaque;
 
     impl Placement for Opaque {
-        fn place(&self, _request: &PlaceRequest) -> Location {
-            Location::new(StoreId::default_store())
+        fn place(&self, _request: &PlaceRequest<'_>) -> Result<Location, Unplaceable> {
+            Ok(Location::new(StoreId::default_store()))
         }
     }
 
@@ -590,7 +783,12 @@ mod tests {
             StoreId::new("b").expect("id"),
         );
         let shards = Shards::new([(a.clone(), 3), (b.clone(), 1)]).expect("shards");
-        let place = |n, class| shards.place(&PlaceRequest::new(class, job(n))).store;
+        let place = |n, class| {
+            shards
+                .place(&PlaceRequest::new(class, job(n)))
+                .expect("placed")
+                .store
+        };
         let mut in_a = 0;
         for n in 0..4000 {
             let store = place(n, BlobClass::Part);
@@ -619,7 +817,10 @@ mod tests {
         let after = Shards::even(ids.clone()).expect("shards");
         for n in 0..2000 {
             let request = PlaceRequest::new(BlobClass::Part, job(n));
-            let (old, new) = (before.place(&request).store, after.place(&request).store);
+            let (old, new) = (
+                before.place(&request).expect("placed").store,
+                after.place(&request).expect("placed").store,
+            );
             assert!(
                 new == old || new == ids[2],
                 "job {n} moved from {old} to {new}"
@@ -638,6 +839,7 @@ mod tests {
             assert_eq!(
                 shards
                     .place(&PlaceRequest::new(BlobClass::Part, job(n)))
+                    .expect("placed")
                     .store,
                 b
             );
@@ -658,8 +860,67 @@ mod tests {
         let tiers = ByClass::new(Arc::new(Single(id("disk"))))
             .with(BlobClass::Deliverable, Arc::new(Single(id("old"))))
             .with(BlobClass::Deliverable, Arc::new(Single(id("bucket"))));
-        let place = |class| tiers.place(&PlaceRequest::new(class, job(1))).store;
+        let place = |class| {
+            tiers
+                .place(&PlaceRequest::new(class, job(1)))
+                .expect("placed")
+                .store
+        };
         assert_eq!(place(BlobClass::Part), id("disk"));
         assert_eq!(place(BlobClass::Deliverable), id("bucket"));
+    }
+
+    #[test]
+    fn regions_are_lowercase_tags() {
+        for good in ["eu", "us-east", "ap_1", "0"] {
+            assert!(Region::new(good).is_ok(), "{good:?} must be accepted");
+        }
+        let long = "a".repeat(33);
+        for bad in ["", "-eu", "EU", "eu/1", "eu.1", long.as_str()] {
+            assert!(Region::new(bad).is_err(), "{bad:?} must be rejected");
+        }
+        let eu = Region::new("eu").expect("region");
+        assert_eq!(serde_json::to_string(&eu).expect("serialize"), "\"eu\"");
+        assert!(serde_json::from_str::<Region>("\"EU\"").is_err());
+    }
+
+    /// Pins residency: each region stays in its own stores, a region-less job takes the
+    /// fallback, and a region the policy does not know is refused rather than sent elsewhere.
+    #[test]
+    fn residency_keeps_a_region_in_its_stores_and_refuses_unknown_ones() {
+        let id = |s: &str| StoreId::new(s).expect("id");
+        let (eu, us, mars) = (
+            Region::new("eu").expect("region"),
+            Region::new("us").expect("region"),
+            Region::new("mars").expect("region"),
+        );
+        let eu_shards = Shards::even([id("eu-a"), id("eu-b")]).expect("shards");
+        let residency = Residency::new()
+            .region(eu.clone(), Arc::new(eu_shards))
+            .region(us.clone(), Arc::new(Single(id("us-1"))));
+        let place = |n, region| {
+            residency.place(&PlaceRequest::new(BlobClass::Deliverable, job(n)).with_region(region))
+        };
+        for n in 0..200 {
+            let store = place(n, Some(&eu)).expect("placed").store;
+            assert!([id("eu-a"), id("eu-b")].contains(&store), "{store}");
+            assert_eq!(place(n, Some(&us)).expect("placed").store, id("us-1"));
+        }
+        assert_eq!(
+            place(1, Some(&mars)),
+            Err(Unplaceable::UnknownRegion(mars.clone()))
+        );
+        assert_eq!(place(1, None), Err(Unplaceable::NoRegion));
+
+        let residency = residency.with_fallback(Arc::new(Single(id("default"))));
+        let place = |region| {
+            residency.place(&PlaceRequest::new(BlobClass::Part, job(1)).with_region(region))
+        };
+        assert_eq!(place(None).expect("placed").store, id("default"));
+        assert_eq!(place(Some(&mars)), Err(Unplaceable::UnknownRegion(mars)));
+        assert_eq!(
+            residency.candidates(BlobClass::Part),
+            Some(vec![id("eu-a"), id("eu-b"), id("us-1"), id("default")])
+        );
     }
 }

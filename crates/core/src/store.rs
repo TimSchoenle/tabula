@@ -13,7 +13,7 @@ use crate::keys::WrappedKey;
 use crate::ledger::LedgerEntry;
 use crate::model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase};
 use crate::namespace::SubjectIdentifiers;
-use crate::placement::StoreId;
+use crate::placement::{Region, StoreId};
 use crate::profile::WorkerProfile;
 
 /// Outcome of [`JobStore::create_job_unless_active`].
@@ -61,6 +61,11 @@ pub struct NewJob {
     /// [`crate::Section::namespace`], or the job fails at planning. Cleared with the subject
     /// when it is erased.
     pub identifiers: SubjectIdentifiers,
+    /// Where the job's data must stay, which a [`crate::placement::Residency`] placement maps
+    /// to stores. `None` for a job without one. Check it with [`crate::BlobStores::accepts`]
+    /// before creating the job: a region the placement does not know fails the job when it
+    /// first writes a blob.
+    pub region: Option<Region>,
     /// The host's request id. Opaque to the engine.
     pub external_ref: String,
     /// Lower runs first.
@@ -168,6 +173,8 @@ pub struct ClaimedTask {
     pub subject: Option<SubjectRef>,
     /// The job's subject identifiers, as [`NewJob::identifiers`].
     pub identifiers: SubjectIdentifiers,
+    /// The job's region, as [`NewJob::region`].
+    pub region: Option<Region>,
     /// The job's as-of time.
     pub as_of: OffsetDateTime,
     /// The job's host-defined options.

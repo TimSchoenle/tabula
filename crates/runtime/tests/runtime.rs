@@ -221,6 +221,7 @@ async fn create_export(store: &dyn JobStore) -> JobId {
                 kind: JobKind::Export,
                 subject: Some(SubjectRef::new("subject-7").expect("subject")),
                 identifiers: SubjectIdentifiers::new(),
+                region: None,
                 external_ref: "request-7".to_owned(),
                 priority: 0,
                 deadline: None,

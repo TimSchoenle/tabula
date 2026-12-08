@@ -9,6 +9,7 @@ pub mod clock;
 #[cfg(feature = "describe")]
 pub mod config;
 pub mod deadline;
+pub mod fanout;
 pub mod id;
 pub mod keys;
 pub mod ledger;
@@ -37,6 +38,7 @@ pub use deadline::{
     DeadlineExtension, ExtendOutcome, ExtensionReason, InvalidReason, add_months, check_extension,
     latest_extension, statutory_deadline,
 };
+pub use fanout::KeyFanout;
 pub use id::{
     ArtifactId, InvalidTenantId, JobId, LeaseId, SectionName, SubjectRef, TaskId, TenantId,
     WorkerId,
@@ -51,9 +53,11 @@ pub use namespace::{
     InvalidIdentifiers, InvalidNamespace, MAX_IDENTIFIERS, Namespace, SubjectIdentifiers,
 };
 pub use placement::{
-    BlobClass, BlobStores, InvalidStoreId, InvalidStores, Location, PlaceRequest, Placement,
-    Single, StoreId,
+    BlobClass, BlobStores, InvalidRegion, InvalidStoreId, InvalidStores, Location, PlaceRequest,
+    Placement, Region, Single, StoreId, Unplaceable,
 };
+#[cfg(feature = "serde")]
+pub use placement::{InvalidPlacement, PlacementSettings};
 pub use profile::{ProfileError, WorkerProfile};
 pub use registry::{RegistryError, SectionRegistry};
 pub use resolve::{ResolveContext, SubjectResolver};

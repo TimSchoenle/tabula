@@ -1096,13 +1096,17 @@ impl Inner {
                 let (section, subject, partition) = self.scoped(task)?;
                 let key = part_key(task.job_id, section.name(), task.seq, task.lease)?;
                 let sealing = self.unwrap_part_key(task)?;
-                let (store, blobs) = self
-                    .blobs
-                    .place(&PlaceRequest::new(BlobClass::Part, task.job_id))
-                    .map_err(|err| {
-                        tracing::error!(job = %task.job_id, error = %err, "tabula cannot place a part");
+                let request = PlaceRequest::new(BlobClass::Part, task.job_id)
+                    .with_region(task.region.as_ref());
+                let (store, blobs) = self.blobs.place(&request).map_err(|err| {
+                    tracing::error!(job = %task.job_id, error = %err, "tabula cannot place a part");
+                    if matches!(err, BlobError::Unplaceable(_)) {
+                        // Placing again gives the same answer: the job's region has no stores.
+                        SectionError::permanent(err.to_string())
+                    } else {
                         SectionError::transient("no configured blob store takes the part")
-                    })?;
+                    }
+                })?;
                 let cx = ExtractContext::new(
                     subject,
                     partition,

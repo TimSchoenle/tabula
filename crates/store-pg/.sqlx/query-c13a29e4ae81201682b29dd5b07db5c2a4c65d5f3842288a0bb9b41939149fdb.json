@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\nWITH pick AS (\n    SELECT c.id, c.job_id, c.phase\n    FROM tabula.tasks c\n    WHERE c.status = 'queued' AND NOT c.held\n      AND c.available_at <= $3\n      AND c.class = ANY($4)\n      AND c.cost <= $5\n      AND EXISTS (\n          SELECT 1 FROM tabula.jobs j\n          WHERE j.id = c.job_id AND j.in_flight < $6\n            AND (j.status IN ('queued', 'running')\n                 OR (j.status = 'succeeded' AND c.phase = 'deliver' AND NOT j.delivery_withdrawn))\n      )\n    ORDER BY c.priority, c.deadline NULLS LAST, c.id\n    LIMIT 1\n    FOR UPDATE OF c SKIP LOCKED\n),\nbump AS (\n    UPDATE tabula.jobs j\n    SET in_flight = j.in_flight + 1,\n        status = CASE WHEN j.status = 'queued' THEN 'running' ELSE j.status END,\n        updated_at = $3\n    FROM pick\n    WHERE j.id = pick.job_id AND j.in_flight < $6\n      AND (j.status IN ('queued', 'running')\n           OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))\n    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.subject_identifiers, j.as_of, j.options,\n              j.part_key_id, j.part_key\n)\nUPDATE tabula.tasks t\nSET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,\n    attempts = t.attempts + 1, updated_at = $3\nFROM pick, bump\nWHERE t.id = pick.id AND bump.id = pick.job_id\nRETURNING t.id AS \"id!\", t.lease_id AS \"lease_id!\", t.job_id AS \"job_id!\", bump.kind AS \"kind!\",\n          t.phase AS \"phase!\", t.class AS \"class!\", t.section, t.partition, t.seq AS \"seq!\",\n          t.attempts AS \"attempts!\", bump.tenant_id AS \"tenant_id!\", bump.subject_ref,\n          bump.subject_identifiers AS \"subject_identifiers!\", bump.as_of AS \"as_of!\",\n          bump.options AS \"options!\", bump.part_key_id, bump.part_key\n",
+  "query": "\nWITH pick AS (\n    SELECT c.id, c.job_id, c.phase\n    FROM tabula.tasks c\n    WHERE c.status = 'queued' AND NOT c.held\n      AND c.available_at <= $3\n      AND c.class = ANY($4)\n      AND c.cost <= $5\n      AND EXISTS (\n          SELECT 1 FROM tabula.jobs j\n          WHERE j.id = c.job_id AND j.in_flight < $6\n            AND (j.status IN ('queued', 'running')\n                 OR (j.status = 'succeeded' AND c.phase = 'deliver' AND NOT j.delivery_withdrawn))\n      )\n    ORDER BY c.priority, c.deadline NULLS LAST, c.id\n    LIMIT 1\n    FOR UPDATE OF c SKIP LOCKED\n),\nbump AS (\n    UPDATE tabula.jobs j\n    SET in_flight = j.in_flight + 1,\n        status = CASE WHEN j.status = 'queued' THEN 'running' ELSE j.status END,\n        updated_at = $3\n    FROM pick\n    WHERE j.id = pick.job_id AND j.in_flight < $6\n      AND (j.status IN ('queued', 'running')\n           OR (j.status = 'succeeded' AND pick.phase = 'deliver' AND NOT j.delivery_withdrawn))\n    RETURNING j.id, j.kind, j.tenant_id, j.subject_ref, j.subject_identifiers, j.region, j.as_of,\n              j.options, j.part_key_id, j.part_key\n)\nUPDATE tabula.tasks t\nSET status = 'leased', lease_owner = $1, lease_id = $7, lease_expires_at = $2,\n    attempts = t.attempts + 1, updated_at = $3\nFROM pick, bump\nWHERE t.id = pick.id AND bump.id = pick.job_id\nRETURNING t.id AS \"id!\", t.lease_id AS \"lease_id!\", t.job_id AS \"job_id!\", bump.kind AS \"kind!\",\n          t.phase AS \"phase!\", t.class AS \"class!\", t.section, t.partition, t.seq AS \"seq!\",\n          t.attempts AS \"attempts!\", bump.tenant_id AS \"tenant_id!\", bump.subject_ref,\n          bump.subject_identifiers AS \"subject_identifiers!\", bump.region, bump.as_of AS \"as_of!\",\n          bump.options AS \"options!\", bump.part_key_id, bump.part_key\n",
   "describe": {
     "columns": [
       {
@@ -148,6 +148,17 @@
       },
       {
         "ordinal": 13,
+        "name": "region",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.jobs",
+            "name": "region"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
         "name": "as_of!",
         "type_info": "Timestamptz",
         "origin": {
@@ -158,7 +169,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "options!",
         "type_info": "Jsonb",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "part_key_id",
         "type_info": "Text",
         "origin": {
@@ -180,7 +191,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "part_key",
         "type_info": "Bytea",
         "origin": {
@@ -216,11 +227,12 @@
       false,
       true,
       false,
+      true,
       false,
       false,
       true,
       true
     ]
   },
-  "hash": "f633ba8d31ff59fa72e2327d55e0d8d316ba11d590c8085570a8200a078ffe7e"
+  "hash": "c13a29e4ae81201682b29dd5b07db5c2a4c65d5f3842288a0bb9b41939149fdb"
 }

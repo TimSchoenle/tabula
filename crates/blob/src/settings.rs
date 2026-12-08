@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tabula_core::{BlobError, BlobStore};
+use tabula_core::{BlobError, BlobStore, KeyFanout};
 
 use crate::FsBlobStore;
 
@@ -69,6 +69,11 @@ pub struct BlobStoreSettings {
     #[serde(default)]
     #[cfg_attr(feature = "describe", config(nested))]
     pub azure: Option<crate::AzureSettings>,
+    /// Spread keys over 256 two-hex-digit prefixes ([`tabula_core::KeyFanout`]), for object
+    /// stores that limit the request rate per prefix. Set it only on an empty store: blobs
+    /// written without it are not found with it, and the other way round.
+    #[serde(default)]
+    pub fanout: bool,
 }
 
 /// Error returned when [`BlobStoreSettings`] cannot open a store.
@@ -107,7 +112,15 @@ impl BlobStoreSettings {
             gcs: None,
             #[cfg(feature = "azure")]
             azure: None,
+            fanout: false,
         }
+    }
+
+    /// The same store, with [`fanout`](Self::fanout) set to `fanout`.
+    #[must_use]
+    pub fn with_fanout(mut self, fanout: bool) -> Self {
+        self.fanout = fanout;
+        self
     }
 
     /// Checks that the selected backend is compiled in and has its settings, without opening
@@ -153,6 +166,15 @@ impl BlobStoreSettings {
     /// directory cannot be created or resolved; [`OpenBlobStoreError::Backend`] when the client
     /// refuses the settings.
     pub fn open(&self, access: Access) -> Result<Arc<dyn BlobStore>, OpenBlobStoreError> {
+        let store = self.open_backend(access)?;
+        Ok(if self.fanout {
+            Arc::new(KeyFanout::new(store))
+        } else {
+            store
+        })
+    }
+
+    fn open_backend(&self, access: Access) -> Result<Arc<dyn BlobStore>, OpenBlobStoreError> {
         self.validate()?;
         match self.backend {
             Backend::Filesystem => {

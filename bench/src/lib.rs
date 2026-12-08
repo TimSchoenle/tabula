@@ -267,6 +267,7 @@ pub fn assemble_export(export: &Export, level: u32) -> Vec<NewArtifact> {
         registry: &export.registry,
         parts: &export.parts,
         part_key: Some(&export.part_key),
+        region: None,
     };
     let terms = Terms {
         ttl: std::time::Duration::from_hours(7 * 24),

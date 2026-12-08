@@ -25,9 +25,9 @@ use async_trait::async_trait;
 use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, DeadlineExtension,
     ExtendOutcome, ExtensionReason, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord,
-    JobStatus, JobStore, LeaseId, LedgerEntry, NewJob, PartRecord, Partition, ReapReport, Settle,
-    StoreError, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TaskStatus,
-    TenantId, WorkerId, WorkerProfile, WrappedKey, check_extension, next_phase,
+    JobStatus, JobStore, LeaseId, LedgerEntry, NewJob, PartRecord, Partition, ReapReport, Region,
+    Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase,
+    TaskStatus, TenantId, WorkerId, WorkerProfile, WrappedKey, check_extension, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -217,6 +217,7 @@ struct Job {
     tenant: TenantId,
     subject: Option<String>,
     identifiers: SubjectIdentifiers,
+    region: Option<Region>,
     status: JobStatus,
     error: Option<String>,
     priority: i32,
@@ -371,6 +372,7 @@ impl State {
                 tenant,
                 subject,
                 identifiers: job.identifiers,
+                region: job.region,
                 status: JobStatus::Queued,
                 error: None,
                 priority: job.priority,
@@ -749,6 +751,7 @@ impl State {
             attempts: task.attempts,
             subject: job.subject_ref()?,
             identifiers: job.identifiers.clone(),
+            region: job.region.clone(),
             as_of: job.as_of,
             options: job.options.clone(),
             part_key: job.part_key.clone(),

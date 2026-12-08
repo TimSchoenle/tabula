@@ -101,13 +101,38 @@ per migration (`crates/store-pg/tests/export.rs`). The Flyway and Liquibase wrap
 
 A release may add migrations and change what workers write. Where a feature changes what a
 reader must understand, the README says to drain the old workers before turning it on: placing
-parts outside the `default` store is one such case. Run `migrate` (or the exported migrations)
+parts outside the `default` store is one such case, and tagging jobs with a `region` (which an
+older worker ignores, placing the job by its own policy) is another. Run `migrate` (or the exported migrations)
 before starting workers of the new release.
 
 To drain: stop the old workers' claims (scale them to zero or stop their claim loop), wait for
 their leases to expire or their tasks to settle, then start the new release. Running tasks of a
 stopped worker are reclaimed after their lease and retried, so draining is about mixed readers,
 not lost work.
+
+## Blob placement
+
+`PlacementSettings` reads a policy from configuration and `validate` checks it against the
+configured store ids:
+
+```toml
+[storage.placement]
+stores = { default = 1 }            # jobs without a region, every class
+
+[storage.placement.regions.eu]
+stores = { eu-a = 1, eu-b = 2 }     # sharded by job, eu-b takes two thirds
+part = { stores = { eu-local = 1 } } # parts on fast disk, volumes in the buckets
+```
+
+To drain a store, set its weight to 0 and keep it configured until the sweeper has removed what
+it holds. To add a region, configure its stores and placement and roll out every worker before
+the host tags any job with it. A job of a region missing from the policy fails permanently when
+it first writes a blob; `BlobStores::accepts` rejects the tag before the job is created.
+
+`fanout = true` on an object store spreads its keys over 256 hashed prefixes (`3f/jobs/...`).
+The prefix comes from the key itself, not from a recorded column, so switching it on or off on a
+store that holds blobs hides them. Give the fanned-out store a new id over a new prefix, route
+new blobs to it, and keep the old one configured until it is empty.
 
 ## Legacy data
 
