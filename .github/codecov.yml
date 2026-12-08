@@ -77,6 +77,9 @@ component_management:
     - component_id: tabula_server
       name: tabula-server
       paths: ['crates/server/**']
+    - component_id: tabula_remote
+      name: tabula-remote
+      paths: ['crates/remote/**']
     - component_id: tabula_testkit
       name: tabula-testkit
       paths: ['crates/testkit/**']
