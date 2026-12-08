@@ -253,7 +253,8 @@ impl From<TenantId> for String {
 /// across tenants.
 ///
 /// Serialized as `{"tenant": "...", "id": "..."}`; a missing `tenant` reads as the default one.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// `Debug` shows the tenant only: the id is personal data.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "SubjectRepr", into = "SubjectRepr")]
 pub struct SubjectRef {
     tenant: TenantId,
@@ -265,6 +266,15 @@ struct SubjectRepr {
     #[serde(default)]
     tenant: TenantId,
     id: String,
+}
+
+impl std::fmt::Debug for SubjectRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubjectRef")
+            .field("tenant", &self.tenant)
+            .field("id", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SubjectRef {

@@ -156,8 +156,8 @@ impl fmt::Display for RestrictionId {
     }
 }
 
-/// A restriction to record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A restriction to record. `Debug` leaves out the host's request id.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewRestriction {
     /// Whose data.
     pub subject: SubjectRef,
@@ -169,8 +169,25 @@ pub struct NewRestriction {
     pub external_ref: Option<String>,
 }
 
+impl fmt::Debug for NewRestriction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewRestriction")
+            .field("subject", &self.subject)
+            .field("purpose", &self.purpose)
+            .field("basis", &self.basis)
+            .field(
+                "external_ref",
+                &self.external_ref.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 /// A recorded restriction, in force until `lifted_at`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` leaves out the lift note and the host's request id, and the subject shows its tenant
+/// only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Restriction {
     /// Its id.
     pub id: RestrictionId,
@@ -191,6 +208,23 @@ pub struct Restriction {
     pub lift_note: Option<String>,
     /// The host's request id.
     pub external_ref: Option<String>,
+}
+
+impl fmt::Debug for Restriction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |value: &Option<String>| value.as_ref().map(|_| "<redacted>");
+        f.debug_struct("Restriction")
+            .field("id", &self.id)
+            .field("subject", &self.subject)
+            .field("purpose", &self.purpose)
+            .field("basis", &self.basis)
+            .field("since", &self.since)
+            .field("lifted_at", &self.lifted_at)
+            .field("lift_due_at", &self.lift_due_at)
+            .field("lift_note", &redacted(&self.lift_note))
+            .field("external_ref", &redacted(&self.external_ref))
+            .finish()
+    }
 }
 
 impl Restriction {
@@ -410,6 +444,30 @@ pub fn check_restriction_page(limit: u32) -> Result<u32, StoreError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_leaves_out_subject_ids_and_notes() {
+        let restriction = Restriction {
+            id: RestrictionId::new(),
+            subject: SubjectRef::new("subject-42").expect("valid subject"),
+            purpose: Purpose::new("ads").expect("valid purpose"),
+            basis: RestrictionBasis::Restriction,
+            since: OffsetDateTime::UNIX_EPOCH,
+            lifted_at: Some(OffsetDateTime::UNIX_EPOCH),
+            lift_due_at: None,
+            lift_note: Some("note-text".to_owned()),
+            external_ref: Some("ref-77".to_owned()),
+        };
+        let change = RestrictionChange {
+            cursor: RestrictionCursor::new(1, 2),
+            restriction,
+        };
+        let shown = format!("{change:?}");
+        for secret in ["subject-42", "note-text", "ref-77"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("ads"), "the purpose stays: {shown}");
+    }
+
     use super::*;
 
     #[test]
