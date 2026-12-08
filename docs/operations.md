@@ -115,6 +115,11 @@ Releases whose migrations need more than that:
   restriction's trail at the time of its previous change, so stop them too where those times
   matter. 0027 fills existing restrictions in batches outside a transaction, and 0029/0030
   build their indexes `CONCURRENTLY` (see the Flyway note above).
+- Migrations 0032 and 0033 (legal holds): the new release writes audit actions an older reader
+  does not know (`section.exempted`, `hold.placed`, `hold.released`), so an older webhook
+  dispatcher stops at the first one, as above. Stop the previous release's dispatchers before a
+  worker of the new release plans an erasure or a hold is placed. The migrations themselves
+  write no events.
 
 To drain: stop the old workers' claims (scale them to zero or stop their claim loop), wait for
 their leases to expire or their tasks to settle, then start the new release. Running tasks of a
