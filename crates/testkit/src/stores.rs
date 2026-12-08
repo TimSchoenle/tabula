@@ -972,6 +972,24 @@ fn status(from: JobStatus, to: JobStatus) -> AuditAction {
     }
 }
 
+/// Mints a ticket for volume 1 of `job` and redeems it at `at`.
+async fn download<S>(store: &S, job: JobId, digest: char, at: OffsetDateTime)
+where
+    S: TicketStore + ?Sized,
+{
+    let digest = TicketDigest::new(digest.to_string().repeat(64)).expect("a valid digest");
+    let minted = store
+        .mint_ticket(job, 1, &subject("s"), &digest, Duration::from_secs(60), at)
+        .await
+        .expect("mint");
+    assert_eq!(minted, MintOutcome::Minted);
+    store
+        .redeem_ticket(&digest, at)
+        .await
+        .expect("redeem")
+        .expect("a fresh ticket redeems");
+}
+
 /// An export's trail records its creation, start, part, volume, success, download and purge,
 /// each at the time of the call that made it.
 pub async fn an_export_leaves_its_trail<S>(store: &S)
@@ -988,24 +1006,11 @@ where
     };
     complete(store, &assemble, done).await;
     let later = t0() + Duration::from_secs(60);
-    let digest = TicketDigest::new("3".repeat(64)).expect("a valid digest");
-    let minted = store
-        .mint_ticket(
-            job,
-            1,
-            &subject("s"),
-            &digest,
-            Duration::from_secs(60),
-            later,
-        )
-        .await
-        .expect("mint");
-    assert_eq!(minted, MintOutcome::Minted);
-    store
-        .redeem_ticket(&digest, later)
-        .await
-        .expect("redeem")
-        .expect("a fresh ticket redeems");
+    download(store, job, '3', later).await;
+    // A redemption that read its clock before the first one but commits after it keeps its own
+    // time, though the artifact's last download stays the later one.
+    let earlier = later - Duration::from_secs(30);
+    download(store, job, '4', earlier).await;
     let expired = t0() + Duration::from_secs(7200);
     let claims = store
         .claim_purges(Duration::ZERO, Duration::from_secs(60), expired, 10)
@@ -1049,6 +1054,14 @@ where
                 artifact: id,
                 volume: 1,
                 downloads: 1,
+            },
+        ),
+        (
+            earlier,
+            AuditAction::ArtifactDownloaded {
+                artifact: id,
+                volume: 1,
+                downloads: 2,
             },
         ),
         (

@@ -96,7 +96,12 @@ BEGIN
     END IF;
     IF NEW.downloads > OLD.downloads THEN
         INSERT INTO tabula.job_events (tenant_id, job_id, at, action, detail)
-        VALUES (NEW.tenant_id, NEW.job_id, NEW.last_download_at, 'artifact.downloaded',
+        -- redeem_ticket sets tabula.download_at for its transaction: last_download_at is the
+        -- maximum over concurrent redemptions, not this one's time.
+        VALUES (NEW.tenant_id, NEW.job_id,
+                COALESCE(NULLIF(current_setting('tabula.download_at', true), '')::timestamptz,
+                         NEW.last_download_at),
+                'artifact.downloaded',
                 jsonb_build_object('artifact', NEW.id, 'volume', NEW.volume,
                                    'downloads', NEW.downloads));
     END IF;
