@@ -41,6 +41,7 @@ pub const MAX_TICKET_TTL: Duration = Duration::from_hours(1);
 
 /// How requests made through the router are created.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RequestPolicy {
     /// The class the job's singleton tasks (plan, assemble, ...) run in.
     pub singleton_class: TaskClass,

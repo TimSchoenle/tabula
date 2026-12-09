@@ -282,6 +282,7 @@ pub struct PresignOptions {
 /// Error returned for a download name that a `Content-Disposition` header cannot carry as is.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("download name {0:?} must be 1 to 255 of [A-Za-z0-9._-]")]
+#[non_exhaustive]
 pub struct InvalidDownloadName(pub String);
 
 impl PresignOptions {

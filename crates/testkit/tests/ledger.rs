@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use secrecy::SecretBox;
 use tabula_core::{
-    Clock, JobId, JobKind, JobStore, LedgerEntry, LedgerKey, NewJob, SubjectIdentifiers,
-    SubjectRef, TaskClass, TenantId, WorkerId, WorkerProfile,
+    Clock, JobId, JobKind, JobStore, LedgerEntry, LedgerKey, NewJob, SubjectRef, TaskClass,
+    TenantId, WorkerId, WorkerProfile,
 };
 use tabula_runtime::{BlobLedger, LedgerKeeper, reapply_erasures};
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore};
@@ -37,30 +37,23 @@ fn class() -> TaskClass {
 }
 
 fn erasure(subject: SubjectRef) -> NewJob {
-    NewJob {
-        id: JobId::new(),
-        kind: JobKind::Erase,
-        subject: Some(subject),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "restore".to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: datetime!(2027-03-01 0:00 UTC),
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: class(),
-    }
+    NewJob::new(
+        JobKind::Erase,
+        Some(subject),
+        "restore".to_owned(),
+        datetime!(2027-03-01 0:00 UTC),
+        class(),
+    )
 }
 
 /// Erases `subject` through to the finalize commit, recording it in the store's ledger.
 async fn erase(store: &MemoryStore, key: &LedgerKey, subject: &SubjectRef, at: OffsetDateTime) {
-    let profile = WorkerProfile {
-        classes: vec![class()],
-        concurrency: std::num::NonZeroU32::MIN,
-        max_task_cost: 10,
-        lease: Duration::from_secs(10),
-    };
+    let profile = WorkerProfile::new(
+        vec![class()],
+        std::num::NonZeroU32::MIN,
+        10,
+        Duration::from_secs(10),
+    );
     let worker = WorkerId::new("w").expect("worker");
     let job = erasure(subject.clone());
     let id = job.id;

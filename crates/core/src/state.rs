@@ -7,6 +7,7 @@ use crate::model::{JobKind, JobStatus, TaskPhase, TaskStatus};
 /// Error returned for a transition the state machine does not allow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("illegal transition from {from:?} to {to:?}")]
+#[non_exhaustive]
 pub struct TransitionError<S: fmt::Debug> {
     /// The current state.
     pub from: S,

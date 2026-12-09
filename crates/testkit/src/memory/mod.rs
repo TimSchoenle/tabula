@@ -49,6 +49,7 @@ use artifacts::Artifact;
 
 /// Tuning for [`MemoryStore`], with the meaning and defaults of `tabula_store_pg::PgStoreConfig`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct MemoryStoreConfig {
     /// Most tasks of one job leased at once, so one job cannot take every worker.
     pub max_in_flight_per_job: NonZeroU32,

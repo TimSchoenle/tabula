@@ -6,10 +6,7 @@ use tabula_archive::{InvalidTerms, MAX_TTL, Terms};
 
 #[test]
 fn terms_hold_to_the_recordable_range() {
-    let terms = Terms {
-        ttl: Duration::from_hours(24 * 7),
-        max_downloads: 5,
-    };
+    let terms = Terms::new(Duration::from_hours(24 * 7), 5);
     assert_eq!(terms.validate(), Ok(()));
     for (ttl, max_downloads, expected) in [
         (Duration::ZERO, 1, InvalidTerms::Ttl(Duration::ZERO)),
@@ -25,7 +22,7 @@ fn terms_hold_to_the_recordable_range() {
             InvalidTerms::MaxDownloads(u32::MAX),
         ),
     ] {
-        let terms = Terms { ttl, max_downloads };
+        let terms = Terms::new(ttl, max_downloads);
         assert_eq!(terms.validate(), Err(expected));
     }
 }

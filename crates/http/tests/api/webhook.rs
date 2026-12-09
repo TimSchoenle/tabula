@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tabula_core::{
-    Clock, EndpointId, EventKind, EventOutbox, JobId, JobKind, JobStore, NewJob, NewRestriction,
-    Purpose, RestrictionBasis, RestrictionStore, SubjectIdentifiers, SubjectRef, TaskClass,
-    TenantId,
+    Clock, EndpointId, EventKind, EventOutbox, JobKind, JobStore, NewJob, NewRestriction, Purpose,
+    RestrictionBasis, RestrictionStore, SubjectRef, TaskClass, TenantId,
 };
 use tabula_http::mock::{MockTransport, status};
 use tabula_http::{
@@ -40,29 +39,25 @@ fn t0() -> OffsetDateTime {
 
 fn job(kind: JobKind, tenant: &str) -> NewJob {
     let tenant = TenantId::new(tenant).expect("tenant");
-    NewJob {
-        id: JobId::new(),
+    NewJob::new(
         kind,
-        subject: Some(SubjectRef::in_tenant(tenant, "s1").expect("subject")),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "ticket-7".to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: t0(),
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: TaskClass::new("control").expect("class"),
-    }
+        Some(SubjectRef::in_tenant(tenant, "s1").expect("subject")),
+        "ticket-7".to_owned(),
+        t0(),
+        TaskClass::new("control").expect("class"),
+    )
 }
 
 fn endpoint(id: &str, events: &[EventKind], tenant: Option<&str>) -> WebhookEndpoint {
-    WebhookEndpoint {
-        id: EndpointId::new(id).expect("id"),
-        url: format!("https://hooks.example/{id}").parse().expect("url"),
-        secret: WebhookSecret::parse(SECRET).expect("secret"),
-        events: events.iter().copied().collect::<BTreeSet<_>>(),
-        tenant: tenant.map(|t| TenantId::new(t).expect("tenant")),
+    {
+        let mut v = WebhookEndpoint::new(
+            EndpointId::new(id).expect("id"),
+            format!("https://hooks.example/{id}").parse().expect("url"),
+            WebhookSecret::parse(SECRET).expect("secret"),
+        );
+        v.events = events.iter().copied().collect::<BTreeSet<_>>();
+        v.tenant = tenant.map(|t| TenantId::new(t).expect("tenant"));
+        v
     }
 }
 
@@ -180,12 +175,11 @@ async fn a_restriction_change_is_posted_without_its_subject() {
     let id = restrictions
         .restrict(
             tx.as_mut(),
-            &NewRestriction {
-                subject: SubjectRef::new("subject-42").expect("subject"),
-                purpose: Purpose::new("ads.targeting").expect("purpose"),
-                basis: RestrictionBasis::Objection,
-                external_ref: None,
-            },
+            &NewRestriction::new(
+                SubjectRef::new("subject-42").expect("subject"),
+                Purpose::new("ads.targeting").expect("purpose"),
+                RestrictionBasis::Objection,
+            ),
             t0(),
         )
         .await
@@ -224,10 +218,11 @@ fn signatures_match_the_standard_webhooks_reference() {
 
 #[tokio::test]
 async fn a_failed_delivery_is_retried_with_backoff_and_then_given_up() {
-    let policy = WebhookPolicy {
-        max_attempts: 3,
-        retry_base: Duration::from_secs(10),
-        ..WebhookPolicy::default()
+    let policy = {
+        let mut v = WebhookPolicy::default();
+        v.max_attempts = 3;
+        v.retry_base = Duration::from_secs(10);
+        v
     };
     let s = setup(vec![endpoint("crm", &[], None)], policy);
     s.dispatcher.dispatch().await.expect("first pass");
@@ -425,14 +420,16 @@ async fn endpoints_are_checked() {
     let mut with_password = endpoint("b", &[], None);
     with_password.url = "https://user:pw@hooks.example/".parse().expect("url");
     assert!(build(vec![with_password], WebhookPolicy::default()).is_err());
-    let no_attempts = WebhookPolicy {
-        max_attempts: 0,
-        ..WebhookPolicy::default()
+    let no_attempts = {
+        let mut v = WebhookPolicy::default();
+        v.max_attempts = 0;
+        v
     };
     assert!(build(Vec::new(), no_attempts).is_err());
-    let no_concurrency = WebhookPolicy {
-        concurrency: 0,
-        ..WebhookPolicy::default()
+    let no_concurrency = {
+        let mut v = WebhookPolicy::default();
+        v.concurrency = 0;
+        v
     };
     assert!(build(Vec::new(), no_concurrency).is_err());
 }

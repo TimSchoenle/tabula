@@ -24,6 +24,7 @@ pub struct LedgerKey(SecretBox<[u8]>);
 /// A ledger key shorter than [`MIN_LEDGER_KEY_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a ledger key needs at least {MIN_LEDGER_KEY_BYTES} bytes, got {0}")]
+#[non_exhaustive]
 pub struct ShortLedgerKey(pub usize);
 
 impl LedgerKey {

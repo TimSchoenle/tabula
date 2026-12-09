@@ -737,19 +737,20 @@ fn start_configured(
     configure: impl FnOnce(Worker) -> Worker,
 ) -> Harness {
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root.0).expect("blob root"));
-    let profile = WorkerProfile {
-        classes: vec![class("extract.light")],
-        concurrency: NonZeroU32::new(concurrency).expect("nonzero"),
-        max_task_cost: 100,
-        lease: LEASE,
-    };
-    let config = RuntimeConfig {
-        poll_min: Duration::from_millis(10),
-        poll_max: Duration::from_millis(50),
-        shutdown_grace: grace,
-        settle_timeout: Duration::from_secs(1),
-        reap_interval: Duration::from_secs(3600),
-        ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
+    let profile = WorkerProfile::new(
+        vec![class("extract.light")],
+        NonZeroU32::new(concurrency).expect("nonzero"),
+        100,
+        LEASE,
+    );
+    let config = {
+        let mut v = RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100);
+        v.poll_min = Duration::from_millis(10);
+        v.poll_max = Duration::from_millis(50);
+        v.shutdown_grace = grace;
+        v.settle_timeout = Duration::from_secs(1);
+        v.reap_interval = Duration::from_secs(3600);
+        v
     };
     let mut worker = Worker::new(
         Arc::clone(&store) as Arc<dyn JobStore>,
@@ -2280,17 +2281,13 @@ async fn an_extract_of_an_unknown_region_fails_permanently() {
         ..extract_task(0)
     };
     let store = FakeStore::new(vec![task], Beat::Extend);
-    let profile = WorkerProfile {
-        classes: vec![class("extract.light")],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 100,
-        lease: LEASE,
-    };
-    let config = RuntimeConfig {
-        poll_min: Duration::from_millis(10),
-        poll_max: Duration::from_millis(50),
-        reap_interval: Duration::from_secs(3600),
-        ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
+    let profile = WorkerProfile::new(vec![class("extract.light")], NonZeroU32::MIN, 100, LEASE);
+    let config = {
+        let mut v = RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100);
+        v.poll_min = Duration::from_millis(10);
+        v.poll_max = Duration::from_millis(50);
+        v.reap_interval = Duration::from_secs(3600);
+        v
     };
     let section = TestSection::new(Behaviour::Rows(3));
     let registry = SectionRegistry::new(vec![section as Arc<dyn Section>]).expect("one section");

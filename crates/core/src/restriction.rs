@@ -157,7 +157,10 @@ impl fmt::Display for RestrictionId {
 }
 
 /// A restriction to record. `Debug` leaves out the host's request id.
+///
+/// Built with [`NewRestriction::new`]; set the other fields on the result.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NewRestriction {
     /// Whose data.
     pub subject: SubjectRef,
@@ -167,6 +170,19 @@ pub struct NewRestriction {
     pub basis: RestrictionBasis,
     /// The host's request id, opaque to the engine.
     pub external_ref: Option<String>,
+}
+
+impl NewRestriction {
+    /// A restriction of `subject`'s data for `purpose`, on `basis`, with no external reference.
+    #[must_use]
+    pub const fn new(subject: SubjectRef, purpose: Purpose, basis: RestrictionBasis) -> Self {
+        Self {
+            subject,
+            purpose,
+            basis,
+            external_ref: None,
+        }
+    }
 }
 
 impl fmt::Debug for NewRestriction {

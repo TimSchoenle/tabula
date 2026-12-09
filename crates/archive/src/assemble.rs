@@ -358,6 +358,7 @@ pub struct ArchiveJob<'a> {
     serde(deny_unknown_fields)
 )]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct Terms {
     /// Time from the end of the assembly until the volumes expire: 1 second to 365 days.
     #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
@@ -387,6 +388,12 @@ pub enum InvalidTerms {
 }
 
 impl Terms {
+    /// Volumes that expire `ttl` after assembly and allow `max_downloads` downloads each.
+    #[must_use]
+    pub const fn new(ttl: Duration, max_downloads: u32) -> Self {
+        Self { ttl, max_downloads }
+    }
+
     /// Checks the TTL and the download limit. Nothing calls it implicitly: a host that loads the
     /// terms calls it once after loading.
     ///
@@ -1312,10 +1319,7 @@ pub(crate) mod tests {
                 part_key: self.part_key.as_ref().map(|(_, wrapped)| wrapped),
                 region: None,
             };
-            let terms = Terms {
-                ttl: Duration::from_secs(3600),
-                max_downloads,
-            };
+            let terms = Terms::new(Duration::from_secs(3600), max_downloads);
             let keys = ring("k1", &[("k1", 1)]);
             assemble(&config, job, terms, blobs, &keys, &FixedClock).await
         }
@@ -1717,10 +1721,7 @@ pub(crate) mod tests {
             region: None,
         };
         let config = ArchiveConfig::new("host", 1_000_000, 1_000).expect("config");
-        let terms = Terms {
-            ttl: Duration::from_secs(3600),
-            max_downloads: 3,
-        };
+        let terms = Terms::new(Duration::from_secs(3600), 3);
         let result = assemble(&config, job, terms, &scratch.stores, &keys, &FixedClock).await;
         assert!(matches!(result, Err(ArchiveError::Key)), "{result:?}");
     }

@@ -22,6 +22,7 @@ use crate::store::StoreError;
 /// restricted is the safe reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the restriction cache is stale (last synchronised {synced_at:?})")]
+#[non_exhaustive]
 pub struct StaleRestrictions {
     /// When the last refresh that reached the end of the feed finished, `None` if none has.
     pub synced_at: Option<OffsetDateTime>,

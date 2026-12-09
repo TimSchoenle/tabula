@@ -12,6 +12,7 @@ pub struct Ident(String);
 /// Error returned for a name that is not an [`Ident`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0:?} is not an identifier: use 1 to 63 of [a-z0-9_], not starting with a digit")]
+#[non_exhaustive]
 pub struct InvalidIdent(pub String);
 
 impl Ident {

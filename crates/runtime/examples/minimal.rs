@@ -25,7 +25,6 @@ use secrecy::SecretString;
 use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
 use tabula_core::PlanContext;
-use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     BlobKey, BlobStore, BlobStores, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId,
     JobKind, JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section,
@@ -191,31 +190,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let job = JobId::new();
     store
         .create_job(
-            NewJob {
-                id: job,
-                kind: JobKind::Export,
-                subject: Some(SubjectRef::new("alice")?),
-                identifiers: SubjectIdentifiers::new(),
-                region: None,
-                external_ref: "request-1".to_owned(),
-                priority: 0,
-                deadline: None,
-                as_of: OffsetDateTime::now_utc(),
-                options: serde_json::json!({}),
-                max_attempts: 3,
-                singleton_class: class("control")?,
+            {
+                let mut v = NewJob::new(
+                    JobKind::Export,
+                    Some(SubjectRef::new("alice")?),
+                    "request-1".to_owned(),
+                    OffsetDateTime::now_utc(),
+                    class("control")?,
+                );
+                v.id = job;
+                v
             },
             OffsetDateTime::now_utc(),
         )
         .await?;
 
     // One worker that claims every class; a larger host splits heavy extracts onto their own.
-    let profile = WorkerProfile {
-        classes: vec![class("control")?, class("light")?, class("heavy")?],
-        concurrency: NonZeroU32::new(2).ok_or("concurrency")?,
-        max_task_cost: 1_000_000,
-        lease: Duration::from_secs(30),
-    };
+    let profile = WorkerProfile::new(
+        vec![class("control")?, class("light")?, class("heavy")?],
+        NonZeroU32::new(2).ok_or("concurrency")?,
+        1_000_000,
+        Duration::from_secs(30),
+    );
     let finisher = Arc::new(PrintingFinisher {
         keys: Arc::clone(&keys),
         parts: Mutex::default(),

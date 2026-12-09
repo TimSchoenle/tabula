@@ -138,7 +138,10 @@ impl fmt::Display for RecipientId {
 /// A correction to record.
 ///
 /// `Debug` leaves out the note and the host's reference, and the subject shows its tenant only.
+///
+/// Built with [`NewRectification::new`]; set the other fields on the result.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NewRectification {
     /// Whose data was corrected.
     pub subject: SubjectRef,
@@ -152,6 +155,18 @@ pub struct NewRectification {
 }
 
 impl NewRectification {
+    /// A correction of `sections` of `subject`'s data, described by `note`, with no external
+    /// reference.
+    #[must_use]
+    pub fn new(subject: SubjectRef, sections: BTreeSet<String>, note: impl Into<String>) -> Self {
+        Self {
+            subject,
+            sections,
+            note: note.into(),
+            external_ref: None,
+        }
+    }
+
     /// Checks the rectification before a store records it.
     ///
     /// # Errors
@@ -488,11 +503,14 @@ mod tests {
 
     #[test]
     fn rectifications_are_checked_and_redacted() {
-        let mut new = NewRectification {
-            subject: SubjectRef::new("user-1").expect("subject"),
-            sections: BTreeSet::from(["profile".to_owned()]),
-            note: "corrected the postal address".into(),
-            external_ref: Some("ticket-9".into()),
+        let mut new = {
+            let mut v = NewRectification::new(
+                SubjectRef::new("user-1").expect("subject"),
+                BTreeSet::from(["profile".to_owned()]),
+                "corrected the postal address",
+            );
+            v.external_ref = Some("ticket-9".into());
+            v
         };
         assert!(new.check().is_ok());
         let shown = format!("{new:?}");

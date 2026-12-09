@@ -214,6 +214,7 @@ impl TaskStatus {
 /// Error returned for a [`TaskClass`] that is not a valid class name.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid task class {0:?}: expected dot-separated lowercase segments of [a-z0-9_]")]
+#[non_exhaustive]
 pub struct InvalidTaskClass(pub String);
 
 /// A named scheduling class, such as `extract.light`. Hosts choose their own names; workers

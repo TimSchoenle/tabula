@@ -9,14 +9,13 @@ use std::time::Duration;
 
 use secrecy::SecretBox;
 use sqlx::PgPool;
-use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     ArtifactId, ArtifactStore, ClaimedTask, Completion, FailureKind, Heartbeat, JobId, JobKind,
     JobStatus, JobStore, MintOutcome, Minted, NewArtifact, NewJob, PurgeReason, ReapReport, Settle,
     StoreError, StoreId, SubjectRef, TaskClass, TaskPhase, TenantId, Ticket, TicketDigest,
     TicketHasher, TicketScheme, TicketStore, VolumeRef, WorkerId, WorkerProfile, WrappedKey,
 };
-use tabula_store_pg::{PgJobStore, PgStoreConfig, ResumeReport};
+use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -66,12 +65,12 @@ async fn claim(store: &PgJobStore, phase: TaskPhase) -> ClaimedTask {
 }
 
 async fn try_claim(store: &PgJobStore) -> Option<ClaimedTask> {
-    let profile = WorkerProfile {
-        classes: vec![TaskClass::new("control").expect("class")],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 1000,
-        lease: Duration::from_secs(30),
-    };
+    let profile = WorkerProfile::new(
+        vec![TaskClass::new("control").expect("class")],
+        NonZeroU32::MIN,
+        1000,
+        Duration::from_secs(30),
+    );
     let worker = WorkerId::new("w").expect("worker");
     store.claim(&worker, &profile, t0()).await.expect("claim")
 }
@@ -82,20 +81,13 @@ async fn assembling(store: &PgJobStore) -> ClaimedTask {
 }
 
 async fn assembling_for(store: &PgJobStore, name: &str) -> ClaimedTask {
-    let job = NewJob {
-        id: JobId::new(),
-        kind: JobKind::Export,
-        subject: Some(subject(name)),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "request-1".to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: t0(),
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: TaskClass::new("control").expect("class"),
-    };
+    let job = NewJob::new(
+        JobKind::Export,
+        Some(subject(name)),
+        "request-1".to_owned(),
+        t0(),
+        TaskClass::new("control").expect("class"),
+    );
     store.create_job(job, t0()).await.expect("create");
     let plan = claim(store, TaskPhase::Plan).await;
     complete(store, &plan, Vec::new()).await;
@@ -185,12 +177,12 @@ async fn completing_the_assembly_ends_the_job_and_queues_its_delivery() {
     assert_eq!(before.delivered_at, None);
 
     // Let the retry's backoff pass, then deliver.
-    let profile = WorkerProfile {
-        classes: vec![TaskClass::new("control").expect("class")],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 1000,
-        lease: Duration::from_secs(30),
-    };
+    let profile = WorkerProfile::new(
+        vec![TaskClass::new("control").expect("class")],
+        NonZeroU32::MIN,
+        1000,
+        Duration::from_secs(30),
+    );
     let worker = WorkerId::new("w").expect("worker");
     let retried = store
         .claim(&worker, &profile, at(600))
@@ -349,7 +341,7 @@ async fn resuming_queues_exactly_one_assemble_task_per_job() {
         complete(&store, &task, vec![artifact(1)]).await;
     }
     let left = store.resume_failed_assembly(PENDING, GONE, t0()).await;
-    assert_eq!(left, Ok(ResumeReport::default()));
+    assert_eq!(left.map(|r| (r.resumed, r.expired)), Ok((0, 0)));
 }
 
 #[tokio::test]
@@ -361,13 +353,7 @@ async fn a_job_whose_parts_were_swept_is_not_resumed() {
         .await
         .expect("sweep");
     let report = store.resume_failed_assembly(PENDING, GONE, t0()).await;
-    assert_eq!(
-        report,
-        Ok(ResumeReport {
-            resumed: 0,
-            expired: 1
-        })
-    );
+    assert_eq!(report.map(|r| (r.resumed, r.expired)), Ok((0, 1)));
     let record = store.job(job).await.expect("read").expect("job");
     assert_eq!(record.status, JobStatus::Failed);
     assert_eq!(record.error.as_deref(), Some(GONE));
@@ -596,20 +582,13 @@ async fn the_orphan_lock_is_exclusive_until_dropped() {
 
 /// A queued export of subject `a` for `external_ref`, created at `created`.
 async fn export_for(store: &PgJobStore, external_ref: &str, created: OffsetDateTime) -> JobId {
-    let job = NewJob {
-        id: JobId::new(),
-        kind: JobKind::Export,
-        subject: Some(subject("a")),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: external_ref.to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: created,
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: TaskClass::new("control").expect("class"),
-    };
+    let job = NewJob::new(
+        JobKind::Export,
+        Some(subject("a")),
+        external_ref.to_owned(),
+        created,
+        TaskClass::new("control").expect("class"),
+    );
     let id = job.id;
     store.create_job(job, created).await.expect("create");
     id
@@ -642,13 +621,7 @@ async fn resuming_keeps_one_active_export_per_subject() {
     let blocked = archive_pending(&store, "b").await;
     let active = assembling_for(&store, "b").await;
     let report = store.resume_failed_assembly(PENDING, GONE, t0()).await;
-    assert_eq!(
-        report,
-        Ok(ResumeReport {
-            resumed: 1,
-            expired: 2
-        })
-    );
+    assert_eq!(report.map(|r| (r.resumed, r.expired)), Ok((1, 2)));
     assert_eq!(status(&store, newer).await, JobStatus::Running);
     assert_eq!(status(&store, active.job_id).await, JobStatus::Running);
     for job in [older, blocked] {
@@ -665,7 +638,7 @@ async fn a_waiting_job_that_was_deleted_is_not_resumed() {
     let ended = store.cancel_or_purge(job, PENDING, t0()).await;
     assert_eq!(ended, Ok((JobStatus::Running, 0)));
     let report = store.resume_failed_assembly(PENDING, GONE, t0()).await;
-    assert_eq!(report, Ok(ResumeReport::default()));
+    assert_eq!(report.map(|r| (r.resumed, r.expired)), Ok((0, 0)));
     assert_eq!(status(&store, job).await, JobStatus::Cancelled);
 }
 
@@ -750,13 +723,7 @@ async fn a_job_whose_sweep_began_is_not_resumed() {
         Ok(true)
     );
     let report = store.resume_failed_assembly(PENDING, GONE, at(61)).await;
-    assert_eq!(
-        report,
-        Ok(ResumeReport {
-            resumed: 0,
-            expired: 1
-        })
-    );
+    assert_eq!(report.map(|r| (r.resumed, r.expired)), Ok((0, 1)));
     assert_eq!(status(&store, job).await, JobStatus::Failed);
 }
 
@@ -768,13 +735,7 @@ async fn a_job_with_a_newer_finished_export_is_not_resumed() {
     let older = archive_pending(&store, "a").await;
     let newer = exported(&store).await;
     let report = store.resume_failed_assembly(PENDING, GONE, t0()).await;
-    assert_eq!(
-        report,
-        Ok(ResumeReport {
-            resumed: 0,
-            expired: 1
-        })
-    );
+    assert_eq!(report.map(|r| (r.resumed, r.expired)), Ok((0, 1)));
     assert_eq!(status(&store, older).await, JobStatus::Failed);
     assert_eq!(status(&store, newer).await, JobStatus::Succeeded);
 }

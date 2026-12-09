@@ -63,12 +63,7 @@ fn worker() -> WorkerId {
 }
 
 fn profile() -> WorkerProfile {
-    WorkerProfile {
-        classes: vec![class()],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 10,
-        lease: Duration::from_secs(10),
-    }
+    WorkerProfile::new(vec![class()], NonZeroU32::MIN, 10, Duration::from_secs(10))
 }
 
 fn subject(id: &str) -> SubjectRef {
@@ -76,20 +71,15 @@ fn subject(id: &str) -> SubjectRef {
 }
 
 fn new_job(kind: JobKind, subject_id: &str, deadline: Option<OffsetDateTime>) -> NewJob {
-    NewJob {
-        id: JobId::new(),
+    let mut job = NewJob::new(
         kind,
-        subject: Some(subject(subject_id)),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "conformance".to_owned(),
-        priority: 0,
-        deadline,
-        as_of: t0(),
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: class(),
-    }
+        Some(subject(subject_id)),
+        "conformance",
+        t0(),
+        class(),
+    );
+    job.deadline = deadline;
+    job
 }
 
 fn digest(n: u32) -> SubjectDigest {
@@ -260,9 +250,10 @@ pub async fn a_plan_records_resolved_identifiers<S: JobStore + ?Sized>(store: &S
 /// claims without one.
 pub async fn every_claim_carries_the_jobs_region<S: JobStore + ?Sized>(store: &S) {
     let eu = Region::new("eu-west").expect("a valid region");
-    let tagged = NewJob {
-        region: Some(eu.clone()),
-        ..new_job(JobKind::Erase, "s1", None)
+    let tagged = {
+        let mut v = new_job(JobKind::Erase, "s1", None);
+        v.region = Some(eu.clone());
+        v
     };
     store.create_job(tagged, t0()).await.expect("create");
     let plan = claim(store, t0()).await;
@@ -490,12 +481,13 @@ pub async fn due_jobs_are_listed_soonest_first<S: JobStore + ?Sized>(store: &S) 
 }
 
 fn new_restriction(subject_id: &str, purpose: &str, basis: RestrictionBasis) -> NewRestriction {
-    NewRestriction {
-        subject: subject(subject_id),
-        purpose: Purpose::new(purpose).expect("a valid purpose"),
+    let mut restriction = NewRestriction::new(
+        subject(subject_id),
+        Purpose::new(purpose).expect("a valid purpose"),
         basis,
-        external_ref: Some("request-1".to_owned()),
-    }
+    );
+    restriction.external_ref = Some("request-1".to_owned());
+    restriction
 }
 
 async fn restrict<S: RestrictionStore + ?Sized>(
@@ -661,7 +653,11 @@ pub async fn due_lifts_come_in_batches<S: RestrictionStore + ?Sized>(store: &S) 
     for (n, days) in [(1, 3), (2, 1), (3, 2)] {
         let id = restrict(
             store,
-            &new_restriction(&format!("b{n}"), "notify.push", RestrictionBasis::Restriction),
+            &new_restriction(
+                &format!("b{n}"),
+                "notify.push",
+                RestrictionBasis::Restriction,
+            ),
         )
         .await;
         let due = t0() + time::Duration::days(days);
@@ -749,9 +745,10 @@ pub async fn a_lift_and_a_new_restriction_commit_together<S: RestrictionStore + 
 pub async fn restrictions_are_kept_per_tenant<S: RestrictionStore + ?Sized>(store: &S) {
     let acme = TenantId::new("acme").expect("a valid tenant");
     let plain = new_restriction("s1", "notify.push", RestrictionBasis::Restriction);
-    let in_acme = NewRestriction {
-        subject: SubjectRef::in_tenant(acme.clone(), "s1").expect("a valid subject"),
-        ..plain.clone()
+    let in_acme = {
+        let mut v = plain.clone();
+        v.subject = SubjectRef::in_tenant(acme.clone(), "s1").expect("a valid subject");
+        v
     };
     let default_id = restrict(store, &plain).await;
     let acme_id = restrict(store, &in_acme).await;
@@ -917,9 +914,10 @@ where
     cursor = second.last().map(|c| c.cursor);
 
     let acme = TenantId::new("acme").expect("a valid tenant");
-    let in_acme = NewRestriction {
-        subject: SubjectRef::in_tenant(acme.clone(), "f1").expect("a valid subject"),
-        ..new_restriction("f1", "ads.targeting", RestrictionBasis::Restriction)
+    let in_acme = {
+        let mut v = new_restriction("f1", "ads.targeting", RestrictionBasis::Restriction);
+        v.subject = SubjectRef::in_tenant(acme.clone(), "f1").expect("a valid subject");
+        v
     };
     let c = restrict(store, &in_acme).await;
     assert_eq!(ids(&feed_after(store, None, cursor, 1).await), vec![c]);
@@ -2043,14 +2041,14 @@ where
 }
 
 fn new_hold(subject_id: &str, sections: Option<&[&str]>) -> NewHold {
-    NewHold {
-        subject: subject(subject_id),
-        sections: sections.map(|names| names.iter().map(|&n| n.to_owned()).collect()),
-        basis: HoldBasis::LegalObligation,
-        reason: "  invoices are kept for ten years  ".to_owned(),
-        until: None,
-        external_ref: Some("case-1".to_owned()),
-    }
+    let mut hold = NewHold::new(
+        subject(subject_id),
+        HoldBasis::LegalObligation,
+        "  invoices are kept for ten years  ",
+    );
+    hold.sections = sections.map(|names| names.iter().map(|&n| n.to_owned()).collect());
+    hold.external_ref = Some("case-1".to_owned());
+    hold
 }
 
 async fn place<S: LegalHoldStore + ?Sized>(store: &S, new: &NewHold, at: OffsetDateTime) -> HoldId {
@@ -2067,9 +2065,10 @@ pub async fn a_hold_keeps_data_until_its_end<S: LegalHoldStore + ?Sized>(store: 
     let open = place(store, &new_hold("s1", None), t0()).await;
     let fixed = place(
         store,
-        &NewHold {
-            until: Some(ends),
-            ..new_hold("s1", Some(&["invoices"]))
+        &{
+            let mut v = new_hold("s1", Some(&["invoices"]));
+            v.until = Some(ends);
+            v
         },
         t0(),
     )
@@ -2135,9 +2134,10 @@ pub async fn a_hold_is_released_once<S: LegalHoldStore + ?Sized>(store: &S) {
     let open = place(store, &new_hold("s1", None), t0()).await;
     let fixed = place(
         store,
-        &NewHold {
-            until: Some(ends),
-            ..new_hold("s1", Some(&["invoices"]))
+        &{
+            let mut v = new_hold("s1", Some(&["invoices"]));
+            v.until = Some(ends);
+            v
         },
         t0(),
     )
@@ -2181,9 +2181,10 @@ pub async fn a_hold_is_released_once<S: LegalHoldStore + ?Sized>(store: &S) {
         store
             .place_hold(
                 tx.as_mut(),
-                &NewHold {
-                    until: Some(t0()),
-                    ..new_hold("s1", None)
+                &{
+                    let mut v = new_hold("s1", None);
+                    v.until = Some(t0());
+                    v
                 },
                 t0()
             )
@@ -2294,12 +2295,13 @@ fn recipient(id: &str) -> RecipientId {
 }
 
 fn new_rectification(subject_id: &str) -> NewRectification {
-    NewRectification {
-        subject: subject(subject_id),
-        sections: ["profile".to_owned()].into(),
-        note: " corrected the postal address ".to_owned(),
-        external_ref: Some("ticket-1".to_owned()),
-    }
+    let mut rectification = NewRectification::new(
+        subject(subject_id),
+        ["profile".to_owned()].into(),
+        " corrected the postal address ",
+    );
+    rectification.external_ref = Some("ticket-1".to_owned());
+    rectification
 }
 
 async fn record<S: RectificationStore + ?Sized>(
@@ -2328,9 +2330,10 @@ pub async fn a_rectification_is_recorded_per_subject<S: RectificationStore + ?Si
         .record_rectification(tx.as_mut(), &new_rectification("s3"), t0())
         .await
         .expect("record");
-    let empty = NewRectification {
-        sections: std::collections::BTreeSet::new(),
-        ..new_rectification("s1")
+    let empty = {
+        let mut v = new_rectification("s1");
+        v.sections = std::collections::BTreeSet::new();
+        v
     };
     assert!(matches!(
         store.record_rectification(tx.as_mut(), &empty, t0()).await,

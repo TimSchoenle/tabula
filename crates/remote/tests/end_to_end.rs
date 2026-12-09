@@ -15,7 +15,7 @@ use tabula_core::{
     BlobStores, Clock, EraseContext, ErasePolicy, ExportPolicy, ExtractContext, JobId, JobKind,
     JobStatus, JobStore, NewJob, NewRestriction, Partition, PlanContext, Purpose, RestrictionBasis,
     RestrictionStore, RowSink, Section, SectionCatalog, SectionEraser, SectionError, SectionInfo,
-    SubjectIdentifiers, SubjectRef, TaskClass, WorkerProfile,
+    SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_proto::task::v1::task_service_server::TaskServiceServer;
 use tabula_remote::{
@@ -223,24 +223,22 @@ async fn server() -> Server {
             .expect("the server runs");
     });
 
-    let profile = WorkerProfile {
-        classes: vec![class("control"), class("light"), class("heavy")],
-        concurrency: NonZeroU32::new(4).expect("nonzero"),
-        max_task_cost: 100,
-        lease: Duration::from_secs(30),
-    };
-    let runtime = RuntimeConfig {
-        poll_max: Duration::from_millis(100),
-        ..RuntimeConfig::new(class("light"), class("heavy"), 50)
+    let profile = WorkerProfile::new(
+        vec![class("control"), class("light"), class("heavy")],
+        NonZeroU32::new(4).expect("nonzero"),
+        100,
+        Duration::from_secs(30),
+    );
+    let runtime = {
+        let mut v = RuntimeConfig::new(class("light"), class("heavy"), 50);
+        v.poll_max = Duration::from_millis(100);
+        v
     };
     let mut engine = EngineConfig::new(
         profile,
         runtime,
         ArchiveConfig::new("export", 64 << 20, 1 << 20).expect("archive"),
-        Terms {
-            ttl: Duration::from_hours(24),
-            max_downloads: 3,
-        },
+        Terms::new(Duration::from_hours(24), 3),
     );
     engine.refresh = Duration::from_millis(50);
     let engine = Engine::new(
@@ -287,19 +285,16 @@ async fn job(store: &MemoryStore, kind: JobKind, subject: &str) -> JobId {
     let now = OffsetDateTime::now_utc();
     store
         .create_job(
-            NewJob {
-                id,
-                kind,
-                subject: Some(SubjectRef::new(subject).expect("subject")),
-                identifiers: SubjectIdentifiers::new(),
-                region: None,
-                external_ref: "r".to_owned(),
-                priority: 0,
-                deadline: None,
-                as_of: now,
-                options: serde_json::json!({}),
-                max_attempts: 3,
-                singleton_class: class("control"),
+            {
+                let mut v = NewJob::new(
+                    kind,
+                    Some(SubjectRef::new(subject).expect("subject")),
+                    "r".to_owned(),
+                    now,
+                    class("control"),
+                );
+                v.id = id;
+                v
             },
             now,
         )
@@ -434,12 +429,11 @@ async fn restrictions_reach_the_local_copy() {
         .store
         .restrict(
             tx.as_mut(),
-            &NewRestriction {
-                subject: subject.clone(),
-                purpose: purpose.clone(),
-                basis: RestrictionBasis::Objection,
-                external_ref: None,
-            },
+            &NewRestriction::new(
+                subject.clone(),
+                purpose.clone(),
+                RestrictionBasis::Objection,
+            ),
             now,
         )
         .await

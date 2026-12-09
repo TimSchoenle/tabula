@@ -40,6 +40,7 @@ pub trait PurgeAudit: Send + Sync {
     serde(deny_unknown_fields)
 )]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct SweeperConfig {
     /// Wait between passes.
     #[cfg_attr(feature = "serde", serde(with = "terrace_scalars::duration"))]
@@ -231,6 +232,7 @@ impl SweeperConfig {
 
 /// What one pass removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SweepReport {
     /// Artifacts whose blob was deleted.
     pub purged: u64,

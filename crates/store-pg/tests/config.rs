@@ -7,9 +7,10 @@ use tabula_store_pg::{InvalidPgStoreConfig, PgStoreConfig};
 #[test]
 fn the_defaults_pass_and_an_inverted_retry_range_does_not() {
     assert_eq!(PgStoreConfig::default().validate(), Ok(()));
-    let config = PgStoreConfig {
-        retry_base: Duration::from_mins(10),
-        ..PgStoreConfig::default()
+    let config = {
+        let mut v = PgStoreConfig::default();
+        v.retry_base = Duration::from_mins(10);
+        v
     };
     assert_eq!(
         config.validate(),
@@ -18,9 +19,10 @@ fn the_defaults_pass_and_an_inverted_retry_range_does_not() {
             max: Duration::from_mins(5),
         })
     );
-    let config = PgStoreConfig {
-        max_defer: Duration::ZERO,
-        ..PgStoreConfig::default()
+    let config = {
+        let mut v = PgStoreConfig::default();
+        v.max_defer = Duration::ZERO;
+        v
     };
     assert_eq!(
         config.validate(),

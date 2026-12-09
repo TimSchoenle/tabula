@@ -157,6 +157,7 @@ impl fmt::Display for TaskId {
 /// Error returned when a text identifier is empty or too long.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{what} must be 1 to {max} characters and not blank")]
+#[non_exhaustive]
 pub struct InvalidText {
     /// The name of the rejected type.
     pub what: &'static str,
@@ -372,6 +373,7 @@ impl From<WorkerId> for String {
 /// Error returned for a section name outside the allowed set.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid section name {0:?}: expected 1 to 64 characters of [a-z0-9_-], not a device name")]
+#[non_exhaustive]
 pub struct InvalidSectionName(pub String);
 
 /// The stable name of a section. It goes into blob keys and metric labels, so it is restricted

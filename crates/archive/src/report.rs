@@ -101,6 +101,7 @@ impl ReportKey {
 
 /// A report and its signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SignedReport {
     /// The report, as UTF-8 JSON. Keep these exact bytes: the signature covers them.
     pub body: Vec<u8>,

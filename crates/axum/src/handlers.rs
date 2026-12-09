@@ -10,8 +10,8 @@ use http::{HeaderValue, Method, StatusCode, header};
 use secrecy::ExposeSecret;
 use tabula_archive::Download;
 use tabula_core::{
-    CreateOutcome, JobId, JobKind, JobRecord, JobStatus, Minted, NewJob, StoreError,
-    SubjectIdentifiers, SubjectRef, Ticket, VolumeRef, statutory_deadline,
+    CreateOutcome, JobId, JobKind, JobRecord, JobStatus, Minted, NewJob, StoreError, SubjectRef,
+    Ticket, VolumeRef, statutory_deadline,
 };
 use utoipa::OpenApi;
 use uuid::Uuid;
@@ -142,23 +142,21 @@ pub(crate) async fn request_export(
     let caller = caller(&api, &parts).await?;
     let now = api.clock.now();
     let id = JobId::new();
-    let job = NewJob {
-        id,
-        kind: JobKind::Export,
-        subject: Some(caller.subject.clone()),
-        identifiers: SubjectIdentifiers::new(),
-        region: caller.region,
-        external_ref: format!("api:{id}"),
-        priority: api.policy.priority,
-        deadline: api
-            .policy
-            .statutory_deadline
-            .then(|| statutory_deadline(now)),
-        as_of: now,
-        options: serde_json::json!({}),
-        max_attempts: api.policy.max_attempts,
-        singleton_class: api.policy.singleton_class.clone(),
-    };
+    let mut job = NewJob::new(
+        JobKind::Export,
+        Some(caller.subject.clone()),
+        format!("api:{id}"),
+        now,
+        api.policy.singleton_class.clone(),
+    );
+    job.id = id;
+    job.region = caller.region;
+    job.priority = api.policy.priority;
+    job.deadline = api
+        .policy
+        .statutory_deadline
+        .then(|| statutory_deadline(now));
+    job.max_attempts = api.policy.max_attempts;
     let (job, created) = match api
         .jobs
         .create_job_unless_active(job, now)

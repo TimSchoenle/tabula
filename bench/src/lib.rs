@@ -269,10 +269,7 @@ pub fn assemble_export(export: &Export, level: u32) -> Vec<NewArtifact> {
         part_key: Some(&export.part_key),
         region: None,
     };
-    let terms = Terms {
-        ttl: std::time::Duration::from_hours(7 * 24),
-        max_downloads: 3,
-    };
+    let terms = Terms::new(std::time::Duration::from_hours(7 * 24), 3);
     block_on(assemble(
         &config,
         job,

@@ -113,7 +113,10 @@ impl fmt::Display for HoldBasis {
 /// A hold to place.
 ///
 /// `Debug` leaves out the reason and the host's reference, and the subject shows its tenant only.
+///
+/// Built with [`NewHold::new`]; set the other fields on the result.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NewHold {
     /// Whose data.
     pub subject: SubjectRef,
@@ -130,6 +133,20 @@ pub struct NewHold {
 }
 
 impl NewHold {
+    /// A hold on every section of `subject`'s data, on `basis`, for `reason`, with no end and
+    /// no external reference.
+    #[must_use]
+    pub fn new(subject: SubjectRef, basis: HoldBasis, reason: impl Into<String>) -> Self {
+        Self {
+            subject,
+            sections: None,
+            basis,
+            reason: reason.into(),
+            until: None,
+            external_ref: None,
+        }
+    }
+
     /// Checks the hold before a store records it, placed at `at`.
     ///
     /// # Errors
@@ -394,14 +411,11 @@ mod tests {
     #[test]
     fn new_holds_are_checked() {
         let at = datetime!(2026-01-01 0:00 UTC);
-        let mut new = NewHold {
-            subject: SubjectRef::new("user-1").expect("subject"),
-            sections: None,
-            basis: HoldBasis::LegalClaims,
-            reason: "pending lawsuit".into(),
-            until: None,
-            external_ref: None,
-        };
+        let mut new = NewHold::new(
+            SubjectRef::new("user-1").expect("subject"),
+            HoldBasis::LegalClaims,
+            "pending lawsuit",
+        );
         assert!(new.check(at).is_ok());
         assert!(!format!("{new:?}").contains("lawsuit"));
         new.until = Some(at);
