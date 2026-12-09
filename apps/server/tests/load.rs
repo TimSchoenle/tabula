@@ -89,7 +89,16 @@ fn loads_a_server_without_the_request_api() {
     assert_eq!(built.engine.refresh, Duration::from_secs(30));
     assert!(built.requests.is_none());
     assert!(built.ledger.is_none());
+    assert!(built.metrics_listen.is_none());
     assert!(built.migrate);
+}
+
+#[test]
+fn serves_metrics_when_configured() {
+    let built = load("[metrics]\n").expect("valid");
+    assert_eq!(built.metrics_listen.map(|a| a.port()), Some(9090));
+    let refused = load("[metrics]\nlisten = \"nowhere\"\n");
+    assert!(refused.is_err());
 }
 
 #[test]

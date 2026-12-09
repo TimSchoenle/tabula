@@ -77,6 +77,10 @@ pub struct Config {
     #[serde(default)]
     #[config(nested)]
     pub requests: Option<RequestSettings>,
+    /// The Prometheus scrape endpoint for the `tabula_*` metrics; off when unset.
+    #[serde(default)]
+    #[config(nested)]
+    pub metrics: Option<MetricsSettings>,
     /// The blob stores, by id: 1 to 64 of `[a-z0-9_-]`. With one store, `placement` may be left
     /// out.
     #[config(element)]
@@ -180,6 +184,16 @@ pub struct WorkerSettings {
     pub tenants: Option<Vec<String>>,
 }
 
+/// The metrics endpoint.
+#[derive(Debug, Deserialize, Describe)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSettings {
+    /// Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep
+    /// it on the cluster network.
+    #[serde(default = "defaults::metrics_listen")]
+    pub listen: String,
+}
+
 /// The request API.
 #[derive(Debug, Deserialize, Describe)]
 #[serde(deny_unknown_fields)]
@@ -262,6 +276,9 @@ mod defaults {
     pub(super) fn requests_listen() -> String {
         "0.0.0.0:8080".to_owned()
     }
+    pub(super) fn metrics_listen() -> String {
+        "0.0.0.0:9090".to_owned()
+    }
     pub(super) const fn lease() -> Duration {
         Duration::from_mins(1)
     }
@@ -317,6 +334,8 @@ pub struct Built {
     pub auth: AuthSettings,
     /// The request API, when served.
     pub requests: Option<BuiltRequests>,
+    /// The metrics endpoint's address, when served.
+    pub metrics_listen: Option<SocketAddr>,
     /// Every store, with the placement over them.
     pub blobs: BlobStores,
     /// The key ring's settings, opened by `main` (it may watch a directory).
@@ -527,6 +546,11 @@ impl Config {
             scopes,
             auth: self.auth,
             requests,
+            metrics_listen: self
+                .metrics
+                .as_ref()
+                .map(|m| address("metrics.listen", &m.listen))
+                .transpose()?,
             blobs,
             keys: self.keys,
             engine,

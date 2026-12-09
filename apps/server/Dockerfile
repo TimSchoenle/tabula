@@ -95,9 +95,9 @@ WORKDIR ${EXECUTION_DIRECTORY}/apps/server
 # `target/` is removed in the same step, so this layer holds the binaries and nothing else.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARGETARCH} \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETARCH} \
-    cargo build --locked --release --target "${BUILD_TARGET}" -p tabula-server-app --bin tabula-server && \
+    cargo build --locked --release --target "${BUILD_TARGET}" -p tabula-server-app --bin tabula-server --bin tabula-admin && \
     mkdir -p /out && \
-    cp "target/${BUILD_TARGET}/release/tabula-server" /out/ && \
+    cp "target/${BUILD_TARGET}/release/tabula-server" "target/${BUILD_TARGET}/release/tabula-admin" /out/ && \
     rm -rf target
 
 RUN strip --strip-all /out/* && \
@@ -143,8 +143,11 @@ COPY --from=builder --chmod=555 /out/ ./
 
 USER ${USER_ID}:${GROUP_ID}
 
-# Documentation, not a rule: `tasks.listen` (gRPC task API) and `requests.listen` (request API)
-# decide the real addresses and default to these ports.
-EXPOSE 50051 8080
+# Documentation, not a rule: `tasks.listen` (gRPC task API), `requests.listen` (request API) and
+# `metrics.listen` decide the real addresses and default to these ports.
+EXPOSE 50051 8080 9090
+
+# `tabula-admin` sits next to the server; on PATH so `kubectl exec <pod> -- tabula-admin ...` works.
+ENV PATH=${EXECUTION_DIRECTORY}
 
 ENTRYPOINT ["./tabula-server"]
