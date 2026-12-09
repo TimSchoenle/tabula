@@ -1,0 +1,57 @@
+# A workspace of its own, like `examples/terrace`: the binary pulls in terrace-config, a gRPC and
+# an HTTP server, and a log formatter, none of which the libraries' `Cargo.lock` and
+# `cargo deny` budget have a use for.
+[workspace]
+
+[package]
+name = "tabula-server-app"
+version = "0.0.0"
+edition = "2024"
+authors = ["Tim Schönle"]
+license = "MIT"
+publish = false
+default-run = "tabula-server"
+description = "The tabula-server process: task API, engine, sweeper and request API from one configuration."
+repository = "https://github.com/TimSchoenle/tabula"
+
+[[bin]]
+name = "tabula-server"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "http2"] }
+base64 = "0.22"
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The pool is the binary's; TLS through rustls on aws-lc-rs, already in the tree.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-aws-lc-rs"] }
+tabula-archive = { path = "../../crates/archive", features = ["describe"] }
+tabula-axum = { path = "../../crates/axum" }
+tabula-blob = { path = "../../crates/blob", features = ["describe", "s3", "gcs", "azure"] }
+tabula-core = { path = "../../crates/core", features = ["describe"] }
+tabula-proto = { path = "../../crates/proto" }
+tabula-runtime = { path = "../../crates/runtime", features = ["describe"] }
+tabula-server = { path = "../../crates/server" }
+tabula-store-pg = { path = "../../crates/store-pg", features = ["describe"] }
+# Must pin the release examples/terrace pins, for the same `terrace-describe` tag.
+terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.0", default-features = false, features = ["loader", "schema-cli"] }
+terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-scalars-v0.1.0" }
+thiserror = "2"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tonic = { version = "0.14", default-features = false, features = ["server", "router", "codegen"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter", "ansi"] }
+
+[dev-dependencies]
+tempfile = "3"
+terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.0", default-features = false, features = ["loader", "schema-cli", "testing"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

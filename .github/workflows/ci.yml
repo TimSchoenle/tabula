@@ -102,7 +102,7 @@ jobs:
                   hit[fuzz]=true; hit[fmt]=true ;;
                 bench/*)
                   hit[bench]=true; hit[fmt]=true ;;
-                examples/terrace/*)
+                examples/terrace/* | apps/server/*)
                   hit[config]=true; hit[fmt]=true ;;
                 proto/*)
                   hit[proto]=true ;;
@@ -172,6 +172,7 @@ jobs:
       - run: cargo fmt --all --check --manifest-path fuzz/Cargo.toml
       - run: cargo fmt --all --check --manifest-path bench/Cargo.toml
       - run: cargo fmt --all --check --manifest-path examples/terrace/Cargo.toml
+      - run: cargo fmt --all --check --manifest-path apps/server/Cargo.toml
 
   clippy:
     name: clippy (${{ matrix.name }})
@@ -515,15 +516,16 @@ jobs:
           printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\nuse tabula_http as _;\nuse tabula_axum as _;\nuse tabula_proto as _;\nuse tabula_server as _;\n\nfn main() {}\n' > src/main.rs
           cargo build
 
-  # The settings types behind the `serde` and `describe` features, and `examples/terrace/`, a
-  # workspace of its own that loads them through terrace-config. None of the jobs above enable
-  # those features, and none reach the example.
+  # The settings types behind the `serde` and `describe` features, `examples/terrace/`, a
+  # workspace of its own that loads them through terrace-config, and `apps/server/`, the
+  # tabula-server binary, loaded the same way. None of the jobs above enable those features, and
+  # none reach either workspace.
   config:
     name: config
     needs: changes
     if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.config == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: read
     env:
@@ -557,6 +559,19 @@ jobs:
       # The rendering itself, so a key terrace-config refuses fails here rather than in a service.
       - name: Render the schema
         working-directory: examples/terrace
+        run: |
+          set -euo pipefail
+          for format in markdown toml json-schema; do
+            cargo run --locked --quiet --bin schema -- --format "$format" > /dev/null
+          done
+      - name: Test the server
+        working-directory: apps/server
+        run: cargo test --locked
+      - name: Lint the server
+        working-directory: apps/server
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Render the server's schema
+        working-directory: apps/server
         run: |
           set -euo pipefail
           for format in markdown toml json-schema; do

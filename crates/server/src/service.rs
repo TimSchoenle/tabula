@@ -18,6 +18,7 @@ use tabula_core::{BlobStores, JobStore};
 use tabula_proto::task::v1 as pb;
 use tabula_proto::task::v1::task_service_server::TaskService;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::auth::{AuthError, Authenticator, Principal, Scope, Scopes, bearer};
@@ -97,6 +98,7 @@ pub struct TaskApi {
     parts: TaskApiParts,
     config: TaskApiConfig,
     protocol: Protocol,
+    shutdown: CancellationToken,
 }
 
 type Watch = Pin<Box<dyn Stream<Item = Result<pb::WatchRestrictionsResponse, Status>> + Send>>;
@@ -119,7 +121,18 @@ impl TaskApi {
             parts,
             config,
             protocol: Protocol::new(p.major, p.minor),
+            shutdown: CancellationToken::new(),
         })
+    }
+
+    /// Ends every open `WatchRestrictions` stream with `UNAVAILABLE` once `shutdown` is
+    /// cancelled, so a graceful shutdown, which waits for open streams, can finish; the worker
+    /// reconnects to another replica from its cursor. Without it the streams run until their
+    /// callers close them.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     async fn caller<T>(&self, request: &Request<T>) -> Result<(Principal, &Scope), Status> {
@@ -418,6 +431,8 @@ impl TaskApi {
             synced: after.is_some(),
             pending: std::collections::VecDeque::new(),
             poll: self.config.restriction_poll,
+            shutdown: self.shutdown.clone(),
+            ended: false,
         };
         Box::pin(futures::stream::unfold(state, WatchState::next))
     }
@@ -432,6 +447,9 @@ struct WatchState {
     synced: bool,
     pending: std::collections::VecDeque<pb::WatchRestrictionsResponse>,
     poll: Duration,
+    shutdown: CancellationToken,
+    /// The shutdown status was sent; the stream ends.
+    ended: bool,
 }
 
 const WATCH_PAGE: u32 = 500;
@@ -439,6 +457,16 @@ const WATCH_PAGE: u32 = 500;
 impl WatchState {
     async fn next(mut self) -> Option<(Result<pb::WatchRestrictionsResponse, Status>, Self)> {
         loop {
+            if self.ended {
+                return None;
+            }
+            if self.shutdown.is_cancelled() {
+                self.ended = true;
+                return Some((
+                    Err(Status::unavailable("tabula-server is shutting down")),
+                    self,
+                ));
+            }
             if let Some(message) = self.pending.pop_front() {
                 return Some((Ok(message), self));
             }
@@ -476,7 +504,10 @@ impl WatchState {
                 });
             }
             if self.pending.is_empty() {
-                tokio::time::sleep(self.poll).await;
+                tokio::select! {
+                    () = tokio::time::sleep(self.poll) => {}
+                    () = self.shutdown.cancelled() => {}
+                }
             }
         }
     }

@@ -16,6 +16,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+http = "1"
 # Verifies ServiceAccount and OIDC tokens. aws-lc-rs is already in the tree under the object
 # stores and rustls; the pure-Rust backend would bring `rsa`, which carries an open advisory.
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
@@ -28,11 +29,14 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 secrecy = { workspace = true }
 tabula-archive = { path = "../archive" }
+tabula-axum = { path = "../axum" }
 tabula-core = { path = "../core" }
 tabula-proto = { path = "../proto" }
+tabula-runtime = { path = "../runtime" }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["fs", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time", "macros"] }
+tokio-util = { workspace = true }
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
@@ -40,7 +44,11 @@ uuid = { workspace = true }
 [dev-dependencies]
 base64 = { workspace = true }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+prost-types = "0.14"
+serde_json = { workspace = true }
+tabula-runtime = { path = "../runtime" }
 tabula-testkit = { path = "../testkit" }
+tokio-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
 [lints]

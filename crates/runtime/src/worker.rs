@@ -406,6 +406,23 @@ pub enum WorkerError {
     LeaseTooShort(Duration),
 }
 
+/// Asked before a job is planned.
+///
+/// For a host whose registry can fall behind the sections that exist, such as one built from
+/// a catalog that services register into. A plan made from a
+/// stale registry would leave a section out of the job for good: an erasure would succeed
+/// without it.
+#[async_trait]
+pub trait PlanGate: Send + Sync {
+    /// `Ok` when this worker's registry is current and `task`, a job's root plan, may run.
+    /// Return [`SectionError::not_ready`] to hand the plan back unattempted until the registry
+    /// caught up.
+    ///
+    /// # Errors
+    /// The [`SectionError`] the plan fails with instead.
+    async fn ready(&self, task: &ClaimedTask) -> Result<(), SectionError>;
+}
+
 /// One worker process's share of the queue.
 pub struct Worker {
     inner: Inner,
@@ -424,6 +441,7 @@ struct Inner {
     part_keys: Option<Arc<dyn KeyProvider>>,
     resolver: Option<Arc<dyn SubjectResolver>>,
     ledger: Option<Arc<LedgerKey>>,
+    plan_gate: Option<Arc<dyn PlanGate>>,
 }
 
 /// How a task ended, before it is settled with the store.
@@ -477,6 +495,7 @@ impl Worker {
                 part_keys: None,
                 resolver: None,
                 ledger: None,
+                plan_gate: None,
             },
         }
     }
@@ -533,6 +552,13 @@ impl Worker {
     #[must_use]
     pub fn with_external_finalizer(mut self, finalizer: Arc<dyn ExternalFinalizer>) -> Self {
         self.inner.finalizer = FinalizeHook::External(finalizer);
+        self
+    }
+
+    /// Asks `gate` before every job's plan, export and erasure alike; see [`PlanGate`].
+    #[must_use]
+    pub fn with_plan_gate(mut self, gate: Arc<dyn PlanGate>) -> Self {
+        self.inner.plan_gate = Some(gate);
         self
     }
 
@@ -1270,6 +1296,9 @@ impl Inner {
         task: &ClaimedTask,
         cancel: CancellationToken,
     ) -> Result<Completion, SectionError> {
+        if let Some(gate) = &self.plan_gate {
+            gate.ready(task).await?;
+        }
         if task.kind == JobKind::Erase {
             return self.plan_erasure(task, cancel).await;
         }

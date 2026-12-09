@@ -20,15 +20,21 @@
 
 mod auth;
 mod convert;
+mod engine;
 mod grant;
+mod host;
 mod jwks;
+mod remote;
 mod service;
 mod token_review;
 mod upload;
 
 pub use auth::{AuthError, Authenticator, FallbackAuthenticator, Principal, Scope, Scopes, bearer};
+pub use engine::{ArchiveFinisher, Engine, EngineConfig, EngineError, EngineParts};
 pub use grant::GrantKey;
+pub use host::{HostAuthenticate, REGION_HEADER, SUBJECT_HEADER, TENANT_HEADER};
 pub use jwks::{HttpJwks, JwksSource, JwtAuthenticator, JwtPolicy, StaticJwks};
+pub use remote::{CatalogRegistries, catalog_registries};
 pub use service::{TaskApi, TaskApiConfig, TaskApiParts};
 pub use token_review::{IN_CLUSTER_API, IN_CLUSTER_CA, IN_CLUSTER_TOKEN, TokenReviewAuthenticator};
 pub use upload::UploadLimits;

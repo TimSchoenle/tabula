@@ -410,6 +410,12 @@ audience `tabula`, checked against the cluster issuer's keys (`JwtAuthenticator`
 the rows with the job's part key, so services never hold keys. See
 [crates/server/README.md](crates/server/README.md).
 
+The `tabula-server` binary in [apps/server/](apps/server/README.md) runs all of it from one
+configuration: the task API, an engine that rebuilds its workers from the section catalog
+(remote sections become proxies in `svc.<name>`, a section whose service neither claims nor
+registers for `engine.gone_after` is marked gone and its jobs fail or skip it), the sweeper, and
+optionally the request API for host backends. Replicas share only Postgres and the blob stores.
+
 ### Configuration
 
 Every settings type deserializes with feature `serde` and implements terrace-describe's
