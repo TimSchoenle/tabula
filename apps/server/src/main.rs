@@ -136,19 +136,8 @@ async fn serve(built: Built) -> Result<(), String> {
         }
     });
 
-    if let Some((addr, router, listener)) = requests {
-        let stop = shutdown.clone();
-        let failed = Arc::clone(&failure);
-        tasks.spawn(async move {
-            tracing::info!(%addr, "tabula serves the request API");
-            let graceful = stop.clone();
-            if let Err(error) = axum::serve(listener, router)
-                .with_graceful_shutdown(async move { graceful.cancelled().await })
-                .await
-            {
-                stopped("request API", &error, &failed, &stop);
-            }
-        });
+    if let Some(bound) = requests {
+        spawn_requests(bound, &shutdown, &failure, &mut tasks);
     }
 
     let engine = Engine::new(
@@ -182,6 +171,27 @@ async fn serve(built: Built) -> Result<(), String> {
     shutdown.cancel();
     while tasks.join_next().await.is_some() {}
     failure.get().map_or(Ok(()), |error| Err(error.clone()))
+}
+
+/// Serves the request API until `shutdown`.
+fn spawn_requests(
+    (addr, router, listener): (SocketAddr, axum::Router, tokio::net::TcpListener),
+    shutdown: &CancellationToken,
+    failure: &Arc<OnceLock<String>>,
+    tasks: &mut JoinSet<()>,
+) {
+    let stop = shutdown.clone();
+    let failed = Arc::clone(failure);
+    tasks.spawn(async move {
+        tracing::info!(%addr, "tabula serves the request API");
+        let graceful = stop.clone();
+        if let Err(error) = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { graceful.cancelled().await })
+            .await
+        {
+            stopped("request API", &error, &failed, &stop);
+        }
+    });
 }
 
 /// A server stopped on its own: logs it, records it as the process's failure and stops the rest.
