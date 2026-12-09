@@ -74,6 +74,12 @@ fn inverted_or_zero_timings_are_refused() {
     sweeper.orphan_grace = MIN_ORPHAN_GRACE;
     sweeper.batch = 0;
     assert_eq!(sweeper.validate(), Err(InvalidSweeperConfig::Zero("batch")));
+    sweeper.batch = 1;
+    let sweeper = sweeper.with_job_retention(Duration::ZERO);
+    assert_eq!(
+        sweeper.validate(),
+        Err(InvalidSweeperConfig::Zero("job_retention"))
+    );
 }
 
 #[cfg(feature = "serde")]
@@ -103,6 +109,19 @@ fn configuration_names_the_required_keys_and_defaults_the_rest() {
     let mut expected = SweeperConfig::new(Duration::from_mins(1), Duration::from_hours(24));
     expected.batch = 8;
     assert_eq!(sweeper, expected);
+    assert!(
+        serde_json::to_value(sweeper)
+            .expect("writes")
+            .get("job_retention")
+            .is_none(),
+        "no retention is left out"
+    );
+    let retained: SweeperConfig =
+        serde_json::from_str(r#"{"interval":"1m","orphan_grace":"1d","job_retention":"90d"}"#)
+            .expect("reads");
+    assert_eq!(retained.job_retention, Some(Duration::from_hours(90 * 24)));
+    let written = serde_json::to_value(retained).expect("writes");
+    assert_eq!(written["job_retention"], "90d");
     assert!(
         serde_json::from_str::<SweeperConfig>(r#"{"interval":"1m","orphan_grace":"1d","x":1}"#)
             .is_err(),

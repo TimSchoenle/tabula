@@ -15,7 +15,7 @@ use tabula_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::metrics::ARTIFACTS_PURGED;
+use crate::metrics::{ARTIFACTS_PURGED, JOBS_PRUNED};
 
 /// Keys checked against the store at once.
 const ORPHAN_BATCH: usize = 256;
@@ -93,6 +93,22 @@ pub struct SweeperConfig {
         config(scalar_from = "terrace_scalars::DurationText")
     )]
     pub temp_grace: Duration,
+    /// Age after its end at which a job's row is deleted, with its tasks, parts, artifacts and
+    /// tickets. Unset (the default) keeps every job. A job is only deleted once its blob sweeps
+    /// ran and none of its volumes can still be downloaded; its audit trail stays.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            with = "optional_duration",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    #[cfg_attr(
+        feature = "describe",
+        config(scalar_from = "terrace_scalars::DurationText")
+    )]
+    pub job_retention: Option<Duration>,
 }
 
 /// The timings [`SweeperConfig::new`] gives, and configuration falls back to.
@@ -110,6 +126,38 @@ mod defaults {
     }
     pub(super) const fn temp_grace() -> Duration {
         Duration::from_hours(1)
+    }
+}
+
+/// `terrace_scalars::duration` for an optional duration: absent or `null` is `None`.
+#[cfg(feature = "serde")]
+mod optional_duration {
+    use std::time::Duration;
+
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    /// Wraps a duration so it reads with `terrace_scalars::duration`.
+    #[derive(serde::Deserialize)]
+    struct Text(#[serde(with = "terrace_scalars::duration")] Duration);
+
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `with` passes the field by reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<Duration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(duration) => terrace_scalars::duration::serialize(duration, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Duration>, D::Error> {
+        Ok(Option::<Text>::deserialize(deserializer)?.map(|Text(duration)| duration))
     }
 }
 
@@ -140,15 +188,24 @@ impl SweeperConfig {
             claim_lease: defaults::claim_lease(),
             batch: defaults::batch(),
             temp_grace: defaults::temp_grace(),
+            job_retention: None,
         }
+    }
+
+    /// The same timings, deleting each job `retention` after it ended (see
+    /// [`job_retention`](Self::job_retention)).
+    #[must_use]
+    pub const fn with_job_retention(mut self, retention: Duration) -> Self {
+        self.job_retention = Some(retention);
+        self
     }
 
     /// Checks the timings. Nothing calls it implicitly: a host that loads the settings calls it
     /// once after loading.
     ///
     /// # Errors
-    /// [`InvalidSweeperConfig::Zero`] for a zero `interval`, `claim_lease`, `temp_grace` or
-    /// `batch`; [`InvalidSweeperConfig::OrphanGrace`] for an `orphan_grace` below
+    /// [`InvalidSweeperConfig::Zero`] for a zero `interval`, `claim_lease`, `temp_grace`,
+    /// `batch` or `job_retention`; [`InvalidSweeperConfig::OrphanGrace`] for an `orphan_grace` below
     /// [`MIN_ORPHAN_GRACE`].
     pub fn validate(&self) -> Result<(), InvalidSweeperConfig> {
         for (name, zero) in [
@@ -156,6 +213,10 @@ impl SweeperConfig {
             ("claim_lease", self.claim_lease.is_zero()),
             ("temp_grace", self.temp_grace.is_zero()),
             ("batch", self.batch == 0),
+            (
+                "job_retention",
+                self.job_retention.is_some_and(|r| r.is_zero()),
+            ),
         ] {
             if zero {
                 return Err(InvalidSweeperConfig::Zero(name));
@@ -175,6 +236,8 @@ pub struct SweepReport {
     pub purged: u64,
     /// Blobs nothing referred to.
     pub orphans: u64,
+    /// Jobs deleted after their [`job_retention`](SweeperConfig::job_retention).
+    pub jobs_pruned: u64,
 }
 
 /// Failure of a sweep pass. The next pass retries what it left.
@@ -227,6 +290,7 @@ impl Sweeper {
                 Ok(report) if report != SweepReport::default() => tracing::info!(
                     purged = report.purged,
                     orphans = report.orphans,
+                    jobs_pruned = report.jobs_pruned,
                     "tabula swept export artifacts"
                 ),
                 Ok(_) => {}
@@ -239,7 +303,8 @@ impl Sweeper {
         }
     }
 
-    /// Runs one pass: every due artifact, then the orphans, then leftover temporary files.
+    /// Runs one pass: every due artifact, then the orphans, then leftover temporary files, then
+    /// the jobs past their retention.
     ///
     /// # Errors
     /// [`SweepError`] when the store fails, or a blob cannot be listed or deleted: the first
@@ -254,13 +319,44 @@ impl Sweeper {
         let purged = self.purge_artifacts(shutdown).await;
         let orphans = self.delete_orphans(shutdown).await;
         let temps = self.blobs.sweep_temporaries(self.config.temp_grace).await;
+        let jobs = self.prune_jobs(shutdown).await;
         let (purged, purge_error) = purged;
         let orphans = orphans?;
         if let Some(err) = purge_error {
             return Err(err);
         }
         temps?;
-        Ok(SweepReport { purged, orphans })
+        Ok(SweepReport {
+            purged,
+            orphans,
+            jobs_pruned: jobs?,
+        })
+    }
+
+    /// Deletes the jobs that ended more than `job_retention` ago, a batch at a time. Runs after
+    /// the purges, so a job whose last volume was just purged goes in the same pass.
+    async fn prune_jobs(&self, shutdown: &CancellationToken) -> Result<u64, SweepError> {
+        let Some(retention) = self.config.job_retention else {
+            return Ok(0);
+        };
+        let Some(cutoff) = time::Duration::try_from(retention)
+            .ok()
+            .and_then(|retention| self.clock.now().checked_sub(retention))
+        else {
+            return Ok(0);
+        };
+        let mut pruned = 0;
+        while !shutdown.is_cancelled() {
+            let batch = self.store.prune_jobs(cutoff, self.config.batch).await?;
+            pruned += batch;
+            if batch < u64::from(self.config.batch) {
+                break;
+            }
+        }
+        if pruned > 0 {
+            crate::metrics::counter!(JOBS_PRUNED).increment(pruned);
+        }
+        Ok(pruned)
     }
 
     /// Purges every due artifact once at most: one that fails is left claimed for a later pass,

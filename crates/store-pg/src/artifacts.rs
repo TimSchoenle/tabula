@@ -6,9 +6,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::{Postgres, Transaction};
 use tabula_core::{
-    ArtifactId, ArtifactStore, Deliverable, DeliveryFormat, DownloadGrant, JobId, JobKind,
-    JobStatus, JobStore as _, MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason,
-    StoreError, StoreId, SubjectRef, TenantId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
+    ArtifactId, ArtifactStore, BLOB_SWEEPS, Deliverable, DeliveryFormat, DownloadGrant, JobId,
+    JobKind, JobStatus, JobStore as _, MintOutcome, NewArtifact, OrphanLock, PurgeClaim,
+    PurgeReason, StoreError, StoreId, SubjectRef, TenantId, TicketDigest, TicketStore, VolumeRef,
+    WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -749,5 +750,38 @@ impl ArtifactStore for PgJobStore {
         .await
         .map_err(backend)?;
         Ok(locked.then(|| Box::new(PgOrphanLock { tx }) as Box<dyn OrphanLock>))
+    }
+
+    async fn prune_jobs(
+        &self,
+        ended_before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        // Child rows go by ON DELETE CASCADE; `job_events` has no foreign key, so the trail stays.
+        // The sweep count is written out so the query matches `jobs_prune_idx`.
+        const _: () = assert!(
+            BLOB_SWEEPS == 2,
+            "jobs_prune_idx and prune_jobs assume 2 sweeps"
+        );
+        let done = sqlx::query!(
+            "DELETE FROM tabula.jobs WHERE id IN (
+                 SELECT j.id FROM tabula.jobs j
+                 WHERE j.finished_at IS NOT NULL AND j.blob_sweeps >= 2
+                   AND j.finished_at < $1
+                   AND j.status IN ('succeeded', 'failed', 'cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tabula.artifacts a
+                       WHERE a.job_id = j.id AND a.blob_deleted_at IS NULL)
+                 ORDER BY j.finished_at
+                 LIMIT $2
+                 FOR UPDATE SKIP LOCKED
+             )",
+            ended_before,
+            i64::from(limit),
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(done.rows_affected())
     }
 }

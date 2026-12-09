@@ -9,7 +9,8 @@ The worker and the sweeper of the [tabula](../../README.md) engine.
   rest; `with_resolver` resolves missing subject identifiers; `with_erasure_ledger` records
   finished erasures.
 - `Sweeper` deletes expired and purged deliverables, the blobs of finished jobs, and orphans,
-  in every configured blob store.
+  in every configured blob store, and, with a `job_retention`, the rows of jobs that ended
+  longer ago.
 - `LedgerKeeper` keeps the erasure ledger's blob copy; `reapply_erasures` queues erasures again
   after a database restore.
 
