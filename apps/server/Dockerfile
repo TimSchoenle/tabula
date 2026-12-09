@@ -107,6 +107,57 @@ RUN strip --strip-all /out/* && \
       echo "Skipping UPX compression for ${BUILD_TARGET}" ; \
     fi
 
+# The configuration contract, and the labels that make it discoverable.
+#
+# `FROM chef` rather than `FROM builder`: the generator (`schema`) reads the same source tree with
+# the same toolchain, but nothing it emits depends on the release binaries having linked, so it
+# need not queue behind the release build. Both files come out of one stage, from one source
+# tree, in one build: CI checks the `LABEL` block in `runtime` against `contract.labels` after
+# the image exists, and a document generated at some other time could disagree with it.
+FROM chef AS contract-builder
+
+ARG EXECUTION_DIRECTORY
+ARG TARGETARCH
+ARG VERSION
+
+ENV SQLX_OFFLINE=true
+# A debug build whose only output is two text files: debug info would be dead weight.
+ENV CARGO_PROFILE_DEV_DEBUG=0
+
+COPY --from=planner ${EXECUTION_DIRECTORY}/recipe.json recipe.json
+COPY --from=planner ${EXECUTION_DIRECTORY}/apps/server/recipe.json apps/server/recipe.json
+
+# The generator's dependencies from the same recipes as `builder`'s, cached as a layer that
+# changes only with the manifests and lock files. Caches of its own: this stage runs concurrently
+# with `builder`, and two cargo processes sharing one `$CARGO_HOME/git` lock each other out.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-contract-${TARGETARCH} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-contract-${TARGETARCH} \
+    cargo chef cook --no-build --recipe-path recipe.json && \
+    cd apps/server && \
+    cargo chef cook -p tabula-server-app --recipe-path recipe.json
+
+COPY . .
+WORKDIR ${EXECUTION_DIRECTORY}/apps/server
+
+# `--version` only when the build was told a release. Absent, the document omits the field, which
+# keeps it identical to the committed `docs/config.contract.json`.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-contract-${TARGETARCH} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-contract-${TARGETARCH} \
+    sh -eu -c '\
+      mkdir -p /out ; \
+      if [ -n "${VERSION:-}" ] ; then set -- --version "${VERSION}" ; else set -- ; fi ; \
+      cargo run --locked --quiet -p tabula-server-app --bin schema -- --format contract "$@" > /out/contract.json ; \
+      cargo run --locked --quiet -p tabula-server-app --bin schema -- --format labels "$@" > /out/contract.labels ; \
+      rm -rf target \
+    '
+
+# The two generated files and nothing else:
+#
+#   docker buildx build -f apps/server/Dockerfile --target contract-export \
+#     --output type=local,dest=./contract-out .
+FROM scratch AS contract-export
+COPY --from=contract-builder /out/ /
+
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS env
 ARG USER_ID
 
@@ -133,10 +184,25 @@ ARG release=unreleased
 LABEL version=${version} \
       release=${release}
 
+# Emitted verbatim by `cargo run --bin schema -- --format dockerfile` (in apps/server), never
+# hand-edited: a `LABEL` key cannot be interpolated, so CI compares this region with the
+# generator (`Config Contract`) and the built image's labels with `contract.labels` from the same
+# build. The markers are what that check cuts on.
+# terrace-config:labels:begin
+LABEL dev.terrace.config.contract.version="1" \
+      dev.terrace.config.contract.path="/config/contract.json" \
+      dev.terrace.config.prefix="TABULA_"
+# terrace-config:labels:end
+
 COPY --from=env /etc/passwd /etc/passwd
 COPY --from=env /etc/group /etc/group
 # Object stores, JWKS and Postgres over TLS verify against the system roots.
 COPY --from=env /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+
+# The offline copy of the contract, at the path `dev.terrace.config.contract.path` names, for
+# anything holding the image without a registry. The release also attaches it to the pushed
+# digest as an OCI referrer.
+COPY --from=contract-builder /out/contract.json /config/contract.json
 
 WORKDIR ${EXECUTION_DIRECTORY}
 COPY --from=builder --chmod=555 /out/ ./

@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Repository chores: regenerates the committed protobuf code."
+description = "Repository chores: regenerates the committed protobuf code and the server's configuration reference."
 publish = false
 
 [dependencies]

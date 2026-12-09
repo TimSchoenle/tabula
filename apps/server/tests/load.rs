@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tabula_core::GonePolicy;
-use tabula_server_app::{BuildError, Config, loader};
+use tabula_server_app::{BuildError, Config, LOG_FORMAT_VAR, LOG_LEVEL_VAR, LogFormat, loader};
 use terrace_config::testing::Harness;
 
 // The filesystem root is filled in per test: it needs a real path.
@@ -174,4 +174,46 @@ fn refuses_a_short_lease_token_key() {
     let message = err.to_string();
     assert!(message.starts_with("tasks.lease_token_key"), "{message}");
     assert!(!message.contains("c2hvcnQ"), "the key is not repeated");
+}
+
+#[test]
+fn reads_the_log_settings() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let read = |extra: &str| {
+        Harness::over(loader()).run(|jail| {
+            jail.config(toml(root.path(), extra))?;
+            jail.secret("database_url", DATABASE_URL)?;
+            jail.secret_key("keys.keys.k1", KEY)?;
+            jail.secret_key("tasks.lease_token_key", KEY)?;
+            let config: Config = jail.load()?;
+            Ok(config.telemetry)
+        })
+    };
+    let defaults = read("");
+    assert_eq!(defaults.log_level, "info");
+    assert_eq!(defaults.log_format, LogFormat::Json);
+    let set =
+        read("[telemetry]\nlog_level = \"warn,tabula_server=debug\"\nlog_format = \"plain\"\n");
+    assert_eq!(set.log_level, "warn,tabula_server=debug");
+    assert_eq!(set.log_format, LogFormat::Plain);
+}
+
+/// The bootstrap logger reads these two variables itself, before anything is loaded; they must
+/// be the names the loader derives for the keys.
+#[test]
+fn the_bootstrap_log_variables_are_the_loaders() {
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/config.contract.json"))
+            .expect("the committed contract parses");
+    let env = |path: &str| {
+        contract["schema"]["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .find(|key| key["path"] == path)
+            .and_then(|key| key["env"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(env("telemetry.log_level").as_deref(), Some(LOG_LEVEL_VAR));
+    assert_eq!(env("telemetry.log_format").as_deref(), Some(LOG_FORMAT_VAR));
 }

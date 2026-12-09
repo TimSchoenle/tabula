@@ -1,0 +1,957 @@
+{
+  "$id": "https://github.com/TimSchoenle/tabula/apps/server/config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "archive": {
+      "additionalProperties": false,
+      "properties": {
+        "compression_level": {
+          "description": "DEFLATE level of every entry: 0 stores, 9 compresses hardest.",
+          "maximum": 9,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "compression_memory": {
+          "description": "About how many bytes compression may hold: 3 MiB per parallel entry at least.",
+          "minimum": 3145728,
+          "type": "integer"
+        },
+        "encoding": {
+          "description": "How rows are written into part entries: `ndjson` as stored, `json` as one array per\npart, or `csv` with a header row.",
+          "enum": [
+            "ndjson",
+            "json",
+            "csv"
+          ],
+          "type": "string"
+        },
+        "format": {
+          "description": "How volumes are packaged: `sealed` for the host to open and stream, or `aes_zip` for a\npassword-protected ZIP the blob store can serve.",
+          "enum": [
+            "sealed",
+            "aes_zip"
+          ],
+          "type": "string"
+        },
+        "parallel_entries": {
+          "description": "Parts of a volume compressed at once, each on its own blocking thread.",
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "prefix": {
+          "description": "Start of every volume's file name: 1 to 32 of `[a-z0-9-]`.",
+          "type": "string"
+        },
+        "volume_max_bytes": {
+          "description": "Largest volume, in bytes; at least four parts of the largest size.",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "prefix",
+        "volume_max_bytes"
+      ],
+      "type": "object"
+    },
+    "auth": {
+      "additionalProperties": false,
+      "properties": {
+        "audience": {
+          "default": "tabula",
+          "description": "The audience tokens must be minted for (`aud`).",
+          "type": "string"
+        },
+        "bearer_token_path": {
+          "description": "A token file sent when fetching keys, for an issuer that serves them only to\nauthenticated callers (the Kubernetes API server).",
+          "type": "string"
+        },
+        "ca_path": {
+          "description": "CA bundle for the issuer, such as the cluster CA.",
+          "type": "string"
+        },
+        "issuer": {
+          "description": "The token issuer (`iss`): in Kubernetes, the API server's service-account issuer.",
+          "examples": [
+            "https://app.example.com"
+          ],
+          "type": "string"
+        },
+        "jwks_uri": {
+          "description": "The issuer's key set; discovered from the issuer when unset.",
+          "examples": [
+            "https://app.example.com"
+          ],
+          "type": "string"
+        },
+        "timeout": {
+          "default": "10s",
+          "description": "Longest a key fetch or token review may take.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "token_review": {
+          "default": false,
+          "description": "Fall back to the cluster's TokenReview API when the key set cannot be fetched. Needs\nthe `system:auth-delegator` ClusterRole.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "issuer"
+      ],
+      "type": "object"
+    },
+    "blobs": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "azure": {
+            "additionalProperties": false,
+            "properties": {
+              "access_key": {
+                "description": "The account's access key, which also signs presigned (SAS) URLs.",
+                "type": "string",
+                "writeOnly": true
+              },
+              "account": {
+                "description": "Storage account name.",
+                "type": "string"
+              },
+              "container": {
+                "description": "Container every object goes into. It must exist.",
+                "type": "string"
+              },
+              "endpoint": {
+                "description": "Base URL of an account-addressed service, such as a sovereign cloud or a custom domain;\ncontainers are addressed directly under it. `None` uses\n`https://<account>.blob.core.windows.net`. Emulators that put the account in the path\n(Azurite) are not supported. Plain `http://` is accepted only when spelled out here.",
+                "examples": [
+                  "https://app.example.com"
+                ],
+                "type": "string"
+              },
+              "prefix": {
+                "description": "Key prefix every object is stored under, so one container can hold several stores.",
+                "examples": [
+                  "tabula",
+                  "tenants/acme"
+                ],
+                "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "backend": {
+            "description": "The kind of store.",
+            "enum": [
+              "filesystem",
+              "s3",
+              "gcs",
+              "azure"
+            ],
+            "type": "string"
+          },
+          "fanout": {
+            "description": "Spread keys over 256 two-hex-digit prefixes ([`tabula_core::KeyFanout`]), for object\nstores that limit the request rate per prefix. Set it only on an empty store: blobs\nwritten without it are not found with it, and the other way round.",
+            "type": "boolean"
+          },
+          "gcs": {
+            "additionalProperties": false,
+            "properties": {
+              "bucket": {
+                "description": "Bucket every object goes into. It must exist.",
+                "type": "string"
+              },
+              "prefix": {
+                "description": "Key prefix every object is stored under, so one bucket can hold several stores.",
+                "examples": [
+                  "tabula",
+                  "tenants/acme"
+                ],
+                "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                "type": "string"
+              },
+              "service_account_key": {
+                "description": "A service account key, the JSON document itself, which also signs presigned URLs. `None`\nuses application default credentials: the file `GOOGLE_APPLICATION_CREDENTIALS` names,\nthen gcloud's well-known file, then the metadata server. Those cannot be checked to sign\nURLs at startup, so a store without a key offers no presigning.",
+                "type": "string",
+                "writeOnly": true
+              }
+            },
+            "type": "object"
+          },
+          "root": {
+            "description": "Directory of a `filesystem` store, owned by the engine alone.",
+            "type": "string"
+          },
+          "s3": {
+            "additionalProperties": false,
+            "properties": {
+              "access_key_id": {
+                "description": "Access key id.",
+                "type": "string",
+                "writeOnly": true
+              },
+              "bucket": {
+                "description": "Bucket every object goes into. It must exist.",
+                "type": "string"
+              },
+              "endpoint": {
+                "description": "Base URL of the service, such as `https://s3.eu-central-1.amazonaws.com` or\n`http://rustfs:9000`; such a service root needs `path_style`, and without it the endpoint\nmust be the bucket's own URL. `None` uses AWS's endpoint for the region. Plain `http://`\nis accepted only when spelled out here.",
+                "examples": [
+                  "https://app.example.com"
+                ],
+                "type": "string"
+              },
+              "path_style": {
+                "description": "Addresses the bucket in the path (`endpoint/bucket/key`) instead of the host name.\nRequired when `endpoint` is a service root, as with most self-hosted servers.",
+                "type": "boolean"
+              },
+              "prefix": {
+                "description": "Key prefix every object is stored under, so one bucket can hold several stores.",
+                "examples": [
+                  "tabula",
+                  "tenants/acme"
+                ],
+                "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                "type": "string"
+              },
+              "region": {
+                "description": "Signing region.",
+                "type": "string"
+              },
+              "secret_access_key": {
+                "description": "Secret access key.",
+                "type": "string",
+                "writeOnly": true
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "backend"
+        ],
+        "type": "object"
+      },
+      "description": "The blob stores, by id: 1 to 64 of `[a-z0-9_-]`. With one store, `placement` may be left\nout.",
+      "type": "object"
+    },
+    "database_url": {
+      "description": "The Postgres URL of the job store. Supply it from the secrets directory or a `_FILE`\nvariable, never from the TOML file.",
+      "type": "string",
+      "writeOnly": true
+    },
+    "engine": {
+      "additionalProperties": false,
+      "properties": {
+        "gone": {
+          "default": "fail",
+          "description": "What happens to a gone section's tasks: `fail` the job, or `skip_exports`.",
+          "enum": [
+            "fail",
+            "skip_exports"
+          ],
+          "type": "string"
+        },
+        "gone_after": {
+          "default": "1d",
+          "description": "How long a section's service may go without claiming or registering before the section\nis marked gone.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "profile": {
+          "additionalProperties": false,
+          "properties": {
+            "classes": {
+              "description": "Task classes this worker claims.",
+              "items": {
+                "examples": [
+                  "control",
+                  "extract.light",
+                  "extract.heavy"
+                ],
+                "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "concurrency": {
+              "description": "Tasks run at once.",
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "lease": {
+              "description": "How long a claimed task may go without a heartbeat before another worker may take it.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "max_task_cost": {
+              "description": "Largest task cost this worker will claim.",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "classes",
+            "concurrency",
+            "max_task_cost",
+            "lease"
+          ],
+          "type": "object"
+        },
+        "refresh": {
+          "default": "30s",
+          "description": "How often the section catalog is read.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "runtime": {
+          "additionalProperties": false,
+          "properties": {
+            "blob_sweep_delay": {
+              "description": "Wait after a job ends before each of its blob sweeps (see [`JobStore::blob_sweeps_due`]).\nMust be at least twice the lease plus `settle_timeout`, so a writer that lost its lease\nhas stopped.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "blob_sweep_timeout": {
+              "description": "Longest one job's blob sweep may delete for; a slower one is abandoned and deferred. The\njob is held twice as long (see [`JobStore::begin_blob_sweep`]), so a retry never starts\nwhile a delete may still run.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "heavy_class": {
+              "description": "Class given to partitions costing more than `heavy_cost`.",
+              "examples": [
+                "control",
+                "extract.light",
+                "extract.heavy"
+              ],
+              "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+              "type": "string"
+            },
+            "heavy_cost": {
+              "description": "The light/heavy threshold, in estimated rows.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "light_class": {
+              "description": "Class given to partitions costing at most `heavy_cost`.",
+              "examples": [
+                "control",
+                "extract.light",
+                "extract.heavy"
+              ],
+              "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+              "type": "string"
+            },
+            "poll_max": {
+              "description": "Longest idle wait between empty claims.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "poll_min": {
+              "description": "First idle wait between empty claims; doubles up to `poll_max`.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "reap_interval": {
+              "description": "How often this worker repairs expired leases (see [`JobStore::reap`]) and sweeps the\nblobs of ended jobs.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "settle_timeout": {
+              "description": "Longest wait for one store call that settles a task, so a hung store cannot hang\nshutdown.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            },
+            "shutdown_grace": {
+              "description": "How long in-flight tasks may run on after shutdown before their leases are released.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "light_class",
+            "heavy_class",
+            "heavy_cost"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "profile",
+        "runtime"
+      ],
+      "type": "object"
+    },
+    "keys": {
+      "additionalProperties": false,
+      "properties": {
+        "current": {
+          "description": "Id of the key that wraps new data keys, when `keys` holds the ring.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "Directory holding one file per key and a `current` file, as a mounted Secret lays it out.",
+          "type": "string"
+        },
+        "keys": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The keys, by id, each 32 bytes of standard base64. Previous keys stay listed until no\ndata key wrapped with them remains.",
+          "type": "object",
+          "writeOnly": true
+        }
+      },
+      "type": "object"
+    },
+    "ledger_key": {
+      "description": "The key erasure-ledger digests are made with: at least 32 bytes of standard base64.\nWithout it, erasures are not recorded for replay after a backup restore.",
+      "type": "string",
+      "writeOnly": true
+    },
+    "max_connections": {
+      "default": 16,
+      "description": "Connections the server keeps to Postgres.",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "metrics": {
+      "additionalProperties": false,
+      "properties": {
+        "listen": {
+          "default": "0.0.0.0:9090",
+          "description": "Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep\nit on the cluster network.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "migrate": {
+      "default": true,
+      "description": "Apply tabula's migrations at startup. Turn off when the schema is migrated by another\ntool (`export_migrations`).",
+      "type": "boolean"
+    },
+    "placement": {
+      "additionalProperties": false,
+      "properties": {
+        "deliverable": {
+          "additionalProperties": false,
+          "properties": {
+            "stores": {
+              "additionalProperties": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "description": "The stores, by id, each with its weight.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "part": {
+          "additionalProperties": false,
+          "properties": {
+            "stores": {
+              "additionalProperties": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "description": "The stores, by id, each with its weight.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "regions": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "deliverable": {
+                "additionalProperties": false,
+                "properties": {
+                  "stores": {
+                    "additionalProperties": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": "The stores, by id, each with its weight.",
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "part": {
+                "additionalProperties": false,
+                "properties": {
+                  "stores": {
+                    "additionalProperties": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": "The stores, by id, each with its weight.",
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "stores": {
+                "additionalProperties": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Stores for every class of blob, by id, each with its weight.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "description": "Placement of the jobs tagged with each region.",
+          "type": "object"
+        },
+        "stores": {
+          "additionalProperties": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Stores for every class of blob of a job without a region, by id, each with its weight.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "requests": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery": {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "default": "host_stream",
+              "description": "`host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.",
+              "enum": [
+                "host_stream",
+                "presigned_redirect"
+              ],
+              "type": "string"
+            },
+            "redirect_ttl": {
+              "default": "5m",
+              "description": "How long a redirect URL stays valid, minted anew per download; 1s to 1h.",
+              "examples": [
+                "30s",
+                "15m",
+                "1h 30m",
+                "90d"
+              ],
+              "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "hosts": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "tenants": {
+                "description": "The tenants it may act in; every tenant when unset.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "description": "The host backends allowed to act for their subjects, by credential, each with the\ntenants it may act in.",
+          "type": "object"
+        },
+        "listen": {
+          "default": "0.0.0.0:8080",
+          "description": "Address the HTTP server listens on.",
+          "type": "string"
+        },
+        "max_attempts": {
+          "default": 5,
+          "description": "Attempts per task of a requested job.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "singleton_class": {
+          "description": "The class the requested jobs' singleton tasks run in; one of the engine's classes.",
+          "examples": [
+            "control",
+            "extract.light",
+            "extract.heavy"
+          ],
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+          "type": "string"
+        },
+        "ticket_key": {
+          "description": "Key tickets are digested with (HMAC-SHA-256): at least 32 bytes of standard base64.\nPlain SHA-256 when unset.",
+          "type": "string",
+          "writeOnly": true
+        },
+        "ticket_ttl": {
+          "default": "5m",
+          "description": "How long a minted ticket can be redeemed; at most an hour.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "store": {
+      "additionalProperties": false,
+      "properties": {
+        "max_defer": {
+          "default": "7d",
+          "description": "How long after its creation a job without a deadline may keep deferring tasks whose\nsource is not ready; a job with a deadline defers until the deadline instead.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "max_in_flight_per_job": {
+          "default": 8,
+          "description": "Most tasks of one job leased at once, so one job cannot take every worker.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "retry_after_max": {
+          "default": "1h",
+          "description": "Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a\nhostile `Retry-After` cannot park a task for years.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "retry_base": {
+          "default": "1s",
+          "description": "Delay before the first retry; doubles per attempt.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "retry_max": {
+          "default": "5m",
+          "description": "Longest retry delay.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "sweeper": {
+      "additionalProperties": false,
+      "properties": {
+        "batch": {
+          "description": "Artifacts claimed at once.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "claim_lease": {
+          "description": "How long a claimed purge may take before another sweeper retries it.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "drain": {
+          "description": "Wait after the last download of an exhausted or expired artifact, so its reader has opened\nthe blob. With presigned redirects, at least their lifetime\n(`tabula_archive::Delivery::check_drain`).",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "interval": {
+          "description": "Wait between passes.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "orphan_grace": {
+          "description": "Age at which a blob nothing refers to is deleted. At least an hour: a blob is written\nbefore the row that refers to it.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "temp_grace": {
+          "description": "Age at which a temporary file from a write that never finished is deleted. Writes still\nstreaming stay younger than this.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "interval",
+        "orphan_grace"
+      ],
+      "type": "object"
+    },
+    "tasks": {
+      "additionalProperties": false,
+      "properties": {
+        "lease": {
+          "default": "1m",
+          "description": "How long a claimed task stays leased without a heartbeat.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "lease_token_key": {
+          "description": "The key lease tokens are sealed with: 32 bytes of standard base64, the same on every\nreplica. Changing it invalidates every lease in flight; their tasks are retried.",
+          "type": "string",
+          "writeOnly": true
+        },
+        "listen": {
+          "default": "0.0.0.0:50051",
+          "description": "Address the gRPC server listens on.",
+          "type": "string"
+        },
+        "max_claim": {
+          "default": 16,
+          "description": "Most tasks one claim returns.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_part_bytes": {
+          "default": 67108864,
+          "description": "Largest part a remote extract may produce, in bytes; the archive's volume cap is checked\nagainst it.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_wait": {
+          "default": "20s",
+          "description": "Longest a claim waits for work before answering with none.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "telemetry": {
+      "additionalProperties": false,
+      "properties": {
+        "log_format": {
+          "default": "json",
+          "description": "How each record is written: `json`, one object per line, or `plain` text.",
+          "enum": [
+            "json",
+            "plain"
+          ],
+          "type": "string"
+        },
+        "log_level": {
+          "default": "info",
+          "description": "Which records are written, as `tracing` filter directives: a level (`info`), or a level\nper target (`warn,tabula_server=debug`).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "terms": {
+      "additionalProperties": false,
+      "properties": {
+        "max_downloads": {
+          "description": "Downloads each volume allows: 1 to 2147483647, the artifact store's 32-bit count.",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "ttl": {
+          "description": "Time from the end of the assembly until the volumes expire: 1 second to 365 days.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ttl",
+        "max_downloads"
+      ],
+      "type": "object"
+    },
+    "workers": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "sections": {
+            "description": "The sections it may register and serve; each has one owner.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tenants": {
+            "description": "The tenants whose restrictions it may watch; every tenant when unset.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sections"
+        ],
+        "type": "object"
+      },
+      "description": "Each remote worker's credential (the token's `sub`, for a ServiceAccount\n`system:serviceaccount:<namespace>:<name>`) and what it may serve.",
+      "type": "object"
+    }
+  },
+  "required": [
+    "blobs",
+    "auth",
+    "archive",
+    "terms",
+    "engine",
+    "sweeper"
+  ],
+  "title": "tabula-server configuration",
+  "type": "object"
+}

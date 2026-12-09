@@ -1,0 +1,610 @@
+# Configuration for a service reading TABULA_-prefixed keys.
+#
+# Generated from the configuration type, so it lists every key that type can carry and nothing
+# else. Each key shows the value it already has, commented out: a commented key and a deleted key
+# mean the same thing to the loader, so uncomment one only to change it. A key that is not
+# commented out has no default, and nothing loads until something supplies it.
+#
+# Three layers can supply any key below, and all three win over this file: the environment
+# variable named above the key, a file named by that variable plus `_FILE`, and a key-named file
+# in the secrets directory. A secret belongs in one of those — this file is usually committed.
+#
+# Read before this file exists:
+#
+#   TABULA_CONFIG — config, default `config.toml`
+#     Names the TOML layer: a file, or a directory whose `*.toml` files are all merged in name
+#     order.
+#
+#   TABULA_SECRETS_DIR — secrets dir
+#     Names a directory of key-named files — a mounted Kubernetes `Secret` volume. Each file
+#     supplies the key its name spells.
+
+# The Postgres URL of the job store. Supply it from the secrets directory or a `_FILE`
+# variable, never from the TOML file.
+# Type: SecretString
+# Also from: TABULA_DATABASE_URL, TABULA_DATABASE_URL_FILE=/path/to/file, database_url in the
+#   secrets directory
+# Required: nothing loads until this key is supplied.
+# Secret: the value below is a placeholder.
+database_url = "<secret>"
+
+# Connections the server keeps to Postgres.
+# Type: u32
+# Also from: TABULA_MAX_CONNECTIONS, TABULA_MAX_CONNECTIONS_FILE=/path/to/file, max_connections in
+#   the secrets directory
+# max_connections = 16
+
+# Apply tabula's migrations at startup. Turn off when the schema is migrated by another
+# tool (`export_migrations`).
+# Type: bool
+# Also from: TABULA_MIGRATE, TABULA_MIGRATE_FILE=/path/to/file, migrate in the secrets directory
+# migrate = true
+
+# Each remote worker's credential (the token's `sub`, for a ServiceAccount
+# `system:serviceaccount:<namespace>:<name>`) and what it may serve.
+# Type: BTreeMap<String, WorkerSettings>
+# Also from: TABULA_WORKERS, TABULA_WORKERS_FILE=/path/to/file, workers in the secrets directory
+# Unset by default: the value below is only the shape.
+# workers = {}
+
+# The blob stores, by id: 1 to 64 of `[a-z0-9_-]`. With one store, `placement` may be left
+# out.
+# Type: BTreeMap<String, BlobStoreSettings>
+# Matches at *.azure.prefix: ^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$
+# Matches at *.gcs.prefix: ^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$
+# Matches at *.s3.prefix: ^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$
+# Also from: TABULA_BLOBS, TABULA_BLOBS_FILE=/path/to/file, blobs in the secrets directory
+# Required: nothing loads until this key is supplied.
+blobs = {}
+
+# The key erasure-ledger digests are made with: at least 32 bytes of standard base64.
+# Without it, erasures are not recorded for replay after a backup restore.
+# Type: SecretString
+# Also from: TABULA_LEDGER_KEY, TABULA_LEDGER_KEY_FILE=/path/to/file, ledger_key in the secrets
+#   directory
+# Secret: the value below is a placeholder.
+# ledger_key = "<secret>"
+
+[store]
+# Most tasks of one job leased at once, so one job cannot take every worker.
+# Type: NonZeroU32
+# Also from: TABULA_STORE__MAX_IN_FLIGHT_PER_JOB,
+#   TABULA_STORE__MAX_IN_FLIGHT_PER_JOB_FILE=/path/to/file, store__max_in_flight_per_job in the
+#   secrets directory
+# max_in_flight_per_job = 8
+
+# Delay before the first retry; doubles per attempt.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_STORE__RETRY_BASE, TABULA_STORE__RETRY_BASE_FILE=/path/to/file,
+#   store__retry_base in the secrets directory
+# retry_base = "1s"
+
+# Longest retry delay.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_STORE__RETRY_MAX, TABULA_STORE__RETRY_MAX_FILE=/path/to/file, store__retry_max
+#   in the secrets directory
+# retry_max = "5m"
+
+# Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a
+# hostile `Retry-After` cannot park a task for years.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_STORE__RETRY_AFTER_MAX, TABULA_STORE__RETRY_AFTER_MAX_FILE=/path/to/file,
+#   store__retry_after_max in the secrets directory
+# retry_after_max = "1h"
+
+# How long after its creation a job without a deadline may keep deferring tasks whose
+# source is not ready; a job with a deadline defers until the deadline instead.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_STORE__MAX_DEFER, TABULA_STORE__MAX_DEFER_FILE=/path/to/file, store__max_defer
+#   in the secrets directory
+# max_defer = "7d"
+
+[tasks]
+# Address the gRPC server listens on.
+# Type: String
+# Also from: TABULA_TASKS__LISTEN, TABULA_TASKS__LISTEN_FILE=/path/to/file, tasks__listen in the
+#   secrets directory
+# listen = "0.0.0.0:50051"
+
+# The key lease tokens are sealed with: 32 bytes of standard base64, the same on every
+# replica. Changing it invalidates every lease in flight; their tasks are retried.
+# Type: SecretString
+# Also from: TABULA_TASKS__LEASE_TOKEN_KEY, TABULA_TASKS__LEASE_TOKEN_KEY_FILE=/path/to/file,
+#   tasks__lease_token_key in the secrets directory
+# Required: nothing loads until this key is supplied.
+# Secret: the value below is a placeholder.
+lease_token_key = "<secret>"
+
+# How long a claimed task stays leased without a heartbeat.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_TASKS__LEASE, TABULA_TASKS__LEASE_FILE=/path/to/file, tasks__lease in the
+#   secrets directory
+# lease = "1m"
+
+# Longest a claim waits for work before answering with none.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_TASKS__MAX_WAIT, TABULA_TASKS__MAX_WAIT_FILE=/path/to/file, tasks__max_wait in
+#   the secrets directory
+# max_wait = "20s"
+
+# Most tasks one claim returns.
+# Type: u32
+# Also from: TABULA_TASKS__MAX_CLAIM, TABULA_TASKS__MAX_CLAIM_FILE=/path/to/file, tasks__max_claim
+#   in the secrets directory
+# max_claim = 16
+
+# Largest part a remote extract may produce, in bytes; the archive's volume cap is checked
+# against it.
+# Type: u64
+# Also from: TABULA_TASKS__MAX_PART_BYTES, TABULA_TASKS__MAX_PART_BYTES_FILE=/path/to/file,
+#   tasks__max_part_bytes in the secrets directory
+# max_part_bytes = 67108864
+
+[auth]
+# The token issuer (`iss`): in Kubernetes, the API server's service-account issuer.
+# Type: url
+# Also from: TABULA_AUTH__ISSUER, TABULA_AUTH__ISSUER_FILE=/path/to/file, auth__issuer in the
+#   secrets directory
+# Required: nothing loads until this key is supplied.
+issuer = "https://app.example.com"
+
+# The audience tokens must be minted for (`aud`).
+# Type: String
+# Also from: TABULA_AUTH__AUDIENCE, TABULA_AUTH__AUDIENCE_FILE=/path/to/file, auth__audience in
+#   the secrets directory
+# audience = "tabula"
+
+# The issuer's key set; discovered from the issuer when unset.
+# Type: url
+# Also from: TABULA_AUTH__JWKS_URI, TABULA_AUTH__JWKS_URI_FILE=/path/to/file, auth__jwks_uri in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# jwks_uri = "https://app.example.com"
+
+# CA bundle for the issuer, such as the cluster CA.
+# Type: PathBuf
+# Also from: TABULA_AUTH__CA_PATH, TABULA_AUTH__CA_PATH_FILE=/path/to/file, auth__ca_path in the
+#   secrets directory
+# Unset by default: the value below is only the shape.
+# ca_path = "<value>"
+
+# A token file sent when fetching keys, for an issuer that serves them only to
+# authenticated callers (the Kubernetes API server).
+# Type: PathBuf
+# Also from: TABULA_AUTH__BEARER_TOKEN_PATH, TABULA_AUTH__BEARER_TOKEN_PATH_FILE=/path/to/file,
+#   auth__bearer_token_path in the secrets directory
+# Unset by default: the value below is only the shape.
+# bearer_token_path = "<value>"
+
+# Fall back to the cluster's TokenReview API when the key set cannot be fetched. Needs
+# the `system:auth-delegator` ClusterRole.
+# Type: bool
+# Also from: TABULA_AUTH__TOKEN_REVIEW, TABULA_AUTH__TOKEN_REVIEW_FILE=/path/to/file,
+#   auth__token_review in the secrets directory
+# token_review = false
+
+# Longest a key fetch or token review may take.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_AUTH__TIMEOUT, TABULA_AUTH__TIMEOUT_FILE=/path/to/file, auth__timeout in the
+#   secrets directory
+# timeout = "10s"
+
+# [requests]
+# Address the HTTP server listens on.
+# Type: String
+# Also from: TABULA_REQUESTS__LISTEN, TABULA_REQUESTS__LISTEN_FILE=/path/to/file, requests__listen
+#   in the secrets directory
+# listen = "0.0.0.0:8080"
+
+# The host backends allowed to act for their subjects, by credential, each with the
+# tenants it may act in.
+# Type: BTreeMap<String, HostSettings>
+# Also from: TABULA_REQUESTS__HOSTS, TABULA_REQUESTS__HOSTS_FILE=/path/to/file, requests__hosts in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# hosts = {}
+
+# How long a minted ticket can be redeemed; at most an hour.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_REQUESTS__TICKET_TTL, TABULA_REQUESTS__TICKET_TTL_FILE=/path/to/file,
+#   requests__ticket_ttl in the secrets directory
+# ticket_ttl = "5m"
+
+# Attempts per task of a requested job.
+# Type: u32
+# Also from: TABULA_REQUESTS__MAX_ATTEMPTS, TABULA_REQUESTS__MAX_ATTEMPTS_FILE=/path/to/file,
+#   requests__max_attempts in the secrets directory
+# max_attempts = 5
+
+# The class the requested jobs' singleton tasks run in; one of the engine's classes.
+# Type: task class
+# Matches: ^[a-z0-9_]+(\.[a-z0-9_]+)*$
+# Also from: TABULA_REQUESTS__SINGLETON_CLASS,
+#   TABULA_REQUESTS__SINGLETON_CLASS_FILE=/path/to/file, requests__singleton_class in the secrets
+#   directory
+# Unset by default: the value below is only the shape.
+# singleton_class = "control"
+
+# Key tickets are digested with (HMAC-SHA-256): at least 32 bytes of standard base64.
+# Plain SHA-256 when unset.
+# Type: SecretString
+# Also from: TABULA_REQUESTS__TICKET_KEY, TABULA_REQUESTS__TICKET_KEY_FILE=/path/to/file,
+#   requests__ticket_key in the secrets directory
+# Secret: the value below is a placeholder.
+# ticket_key = "<secret>"
+
+# [requests.delivery]
+# `host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.
+# Type: ChannelKind — one of: host_stream, presigned_redirect
+# Also from: TABULA_REQUESTS__DELIVERY__CHANNEL,
+#   TABULA_REQUESTS__DELIVERY__CHANNEL_FILE=/path/to/file, requests__delivery__channel in the
+#   secrets directory
+# channel = "host_stream"
+
+# How long a redirect URL stays valid, minted anew per download; 1s to 1h.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_REQUESTS__DELIVERY__REDIRECT_TTL,
+#   TABULA_REQUESTS__DELIVERY__REDIRECT_TTL_FILE=/path/to/file, requests__delivery__redirect_ttl
+#   in the secrets directory
+# redirect_ttl = "5m"
+
+# [metrics]
+# Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep
+# it on the cluster network.
+# Type: String
+# Also from: TABULA_METRICS__LISTEN, TABULA_METRICS__LISTEN_FILE=/path/to/file, metrics__listen in
+#   the secrets directory
+# listen = "0.0.0.0:9090"
+
+[placement]
+# Stores for every class of blob of a job without a region, by id, each with its weight.
+# Type: BTreeMap<StoreId, u32>
+# Also from: TABULA_PLACEMENT__STORES, TABULA_PLACEMENT__STORES_FILE=/path/to/file,
+#   placement__stores in the secrets directory
+# Unset by default: the value below is only the shape.
+# stores = {}
+
+# Placement of the jobs tagged with each region.
+# Type: BTreeMap<Region, RegionSettings>
+# Also from: TABULA_PLACEMENT__REGIONS, TABULA_PLACEMENT__REGIONS_FILE=/path/to/file,
+#   placement__regions in the secrets directory
+# Unset by default: the value below is only the shape.
+# regions = {}
+
+# [placement.part]
+# The stores, by id, each with its weight.
+# Type: BTreeMap<StoreId, u32>
+# Also from: TABULA_PLACEMENT__PART__STORES, TABULA_PLACEMENT__PART__STORES_FILE=/path/to/file,
+#   placement__part__stores in the secrets directory
+# Unset by default: the value below is only the shape.
+# stores = {}
+
+# [placement.deliverable]
+# The stores, by id, each with its weight.
+# Type: BTreeMap<StoreId, u32>
+# Also from: TABULA_PLACEMENT__DELIVERABLE__STORES,
+#   TABULA_PLACEMENT__DELIVERABLE__STORES_FILE=/path/to/file, placement__deliverable__stores in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# stores = {}
+
+[keys]
+# Directory holding one file per key and a `current` file, as a mounted Secret lays it out.
+# Type: PathBuf
+# Also from: TABULA_KEYS__DIR, TABULA_KEYS__DIR_FILE=/path/to/file, keys__dir in the secrets
+#   directory
+# Unset by default: the value below is only the shape.
+# dir = "<value>"
+
+# Id of the key that wraps new data keys, when `keys` holds the ring.
+# Type: String
+# Also from: TABULA_KEYS__CURRENT, TABULA_KEYS__CURRENT_FILE=/path/to/file, keys__current in the
+#   secrets directory
+# Unset by default: the value below is only the shape.
+# current = "<value>"
+
+# The keys, by id, each 32 bytes of standard base64. Previous keys stay listed until no
+# data key wrapped with them remains.
+# Type: BTreeMap<String, SecretString>
+# Also from: TABULA_KEYS__KEYS, TABULA_KEYS__KEYS_FILE=/path/to/file, keys__keys in the secrets
+#   directory
+# Secret: the value below is a placeholder.
+# keys = "<secret>"
+
+[archive]
+# Start of every volume's file name: 1 to 32 of `[a-z0-9-]`.
+# Type: String
+# Also from: TABULA_ARCHIVE__PREFIX, TABULA_ARCHIVE__PREFIX_FILE=/path/to/file, archive__prefix in
+#   the secrets directory
+# Required: nothing loads until this key is supplied.
+prefix = "<value>"
+
+# Largest volume, in bytes; at least four parts of the largest size.
+# Type: u64
+# Also from: TABULA_ARCHIVE__VOLUME_MAX_BYTES,
+#   TABULA_ARCHIVE__VOLUME_MAX_BYTES_FILE=/path/to/file, archive__volume_max_bytes in the secrets
+#   directory
+# Required: nothing loads until this key is supplied.
+volume_max_bytes = 0
+
+# DEFLATE level of every entry: 0 stores, 9 compresses hardest.
+# Type: u32
+# Also from: TABULA_ARCHIVE__COMPRESSION_LEVEL,
+#   TABULA_ARCHIVE__COMPRESSION_LEVEL_FILE=/path/to/file, archive__compression_level in the
+#   secrets directory
+# Unset by default: the value below is only the shape.
+# compression_level = 0
+
+# How volumes are packaged: `sealed` for the host to open and stream, or `aes_zip` for a
+# password-protected ZIP the blob store can serve.
+# Type: DeliveryFormat — one of: sealed, aes_zip
+# Also from: TABULA_ARCHIVE__FORMAT, TABULA_ARCHIVE__FORMAT_FILE=/path/to/file, archive__format in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# format = "<value>"
+
+# Parts of a volume compressed at once, each on its own blocking thread.
+# Type: u32
+# Also from: TABULA_ARCHIVE__PARALLEL_ENTRIES,
+#   TABULA_ARCHIVE__PARALLEL_ENTRIES_FILE=/path/to/file, archive__parallel_entries in the secrets
+#   directory
+# Unset by default: the value below is only the shape.
+# parallel_entries = 0
+
+# About how many bytes compression may hold: 3 MiB per parallel entry at least.
+# Type: u64
+# Also from: TABULA_ARCHIVE__COMPRESSION_MEMORY,
+#   TABULA_ARCHIVE__COMPRESSION_MEMORY_FILE=/path/to/file, archive__compression_memory in the
+#   secrets directory
+# Unset by default: the value below is only the shape.
+# compression_memory = 0
+
+# How rows are written into part entries: `ndjson` as stored, `json` as one array per
+# part, or `csv` with a header row.
+# Type: ExportEncoding — one of: ndjson, json, csv
+# Also from: TABULA_ARCHIVE__ENCODING, TABULA_ARCHIVE__ENCODING_FILE=/path/to/file,
+#   archive__encoding in the secrets directory
+# Unset by default: the value below is only the shape.
+# encoding = "<value>"
+
+[terms]
+# Time from the end of the assembly until the volumes expire: 1 second to 365 days.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_TERMS__TTL, TABULA_TERMS__TTL_FILE=/path/to/file, terms__ttl in the secrets
+#   directory
+# Required: nothing loads until this key is supplied.
+ttl = "30s"
+
+# Downloads each volume allows: 1 to 2147483647, the artifact store's 32-bit count.
+# Type: u32
+# Also from: TABULA_TERMS__MAX_DOWNLOADS, TABULA_TERMS__MAX_DOWNLOADS_FILE=/path/to/file,
+#   terms__max_downloads in the secrets directory
+# Required: nothing loads until this key is supplied.
+max_downloads = 0
+
+[engine]
+# How often the section catalog is read.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__REFRESH, TABULA_ENGINE__REFRESH_FILE=/path/to/file, engine__refresh in
+#   the secrets directory
+# refresh = "30s"
+
+# How long a section's service may go without claiming or registering before the section
+# is marked gone.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__GONE_AFTER, TABULA_ENGINE__GONE_AFTER_FILE=/path/to/file,
+#   engine__gone_after in the secrets directory
+# gone_after = "1d"
+
+# What happens to a gone section's tasks: `fail` the job, or `skip_exports`.
+# Type: GonePolicy — one of: fail, skip_exports
+# Also from: TABULA_ENGINE__GONE, TABULA_ENGINE__GONE_FILE=/path/to/file, engine__gone in the
+#   secrets directory
+# gone = "fail"
+
+[engine.profile]
+# Task classes this worker claims.
+# Type: Vec<TaskClass>
+# Matches at *: ^[a-z0-9_]+(\.[a-z0-9_]+)*$
+# Also from: TABULA_ENGINE__PROFILE__CLASSES, TABULA_ENGINE__PROFILE__CLASSES_FILE=/path/to/file,
+#   engine__profile__classes in the secrets directory
+# Required: nothing loads until this key is supplied.
+classes = []
+
+# Tasks run at once.
+# Type: NonZeroU32
+# Also from: TABULA_ENGINE__PROFILE__CONCURRENCY,
+#   TABULA_ENGINE__PROFILE__CONCURRENCY_FILE=/path/to/file, engine__profile__concurrency in the
+#   secrets directory
+# Required: nothing loads until this key is supplied.
+concurrency = 0
+
+# Largest task cost this worker will claim.
+# Type: u64
+# Also from: TABULA_ENGINE__PROFILE__MAX_TASK_COST,
+#   TABULA_ENGINE__PROFILE__MAX_TASK_COST_FILE=/path/to/file, engine__profile__max_task_cost in
+#   the secrets directory
+# Required: nothing loads until this key is supplied.
+max_task_cost = 0
+
+# How long a claimed task may go without a heartbeat before another worker may take it.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__PROFILE__LEASE, TABULA_ENGINE__PROFILE__LEASE_FILE=/path/to/file,
+#   engine__profile__lease in the secrets directory
+# Required: nothing loads until this key is supplied.
+lease = "30s"
+
+[engine.runtime]
+# Class given to partitions costing at most `heavy_cost`.
+# Type: task class
+# Matches: ^[a-z0-9_]+(\.[a-z0-9_]+)*$
+# Also from: TABULA_ENGINE__RUNTIME__LIGHT_CLASS,
+#   TABULA_ENGINE__RUNTIME__LIGHT_CLASS_FILE=/path/to/file, engine__runtime__light_class in the
+#   secrets directory
+# Required: nothing loads until this key is supplied.
+light_class = "control"
+
+# Class given to partitions costing more than `heavy_cost`.
+# Type: task class
+# Matches: ^[a-z0-9_]+(\.[a-z0-9_]+)*$
+# Also from: TABULA_ENGINE__RUNTIME__HEAVY_CLASS,
+#   TABULA_ENGINE__RUNTIME__HEAVY_CLASS_FILE=/path/to/file, engine__runtime__heavy_class in the
+#   secrets directory
+# Required: nothing loads until this key is supplied.
+heavy_class = "control"
+
+# The light/heavy threshold, in estimated rows.
+# Type: u64
+# Also from: TABULA_ENGINE__RUNTIME__HEAVY_COST,
+#   TABULA_ENGINE__RUNTIME__HEAVY_COST_FILE=/path/to/file, engine__runtime__heavy_cost in the
+#   secrets directory
+# Required: nothing loads until this key is supplied.
+heavy_cost = 0
+
+# First idle wait between empty claims; doubles up to `poll_max`.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__POLL_MIN,
+#   TABULA_ENGINE__RUNTIME__POLL_MIN_FILE=/path/to/file, engine__runtime__poll_min in the secrets
+#   directory
+# Unset by default: the value below is only the shape.
+# poll_min = "30s"
+
+# Longest idle wait between empty claims.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__POLL_MAX,
+#   TABULA_ENGINE__RUNTIME__POLL_MAX_FILE=/path/to/file, engine__runtime__poll_max in the secrets
+#   directory
+# Unset by default: the value below is only the shape.
+# poll_max = "30s"
+
+# How long in-flight tasks may run on after shutdown before their leases are released.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__SHUTDOWN_GRACE,
+#   TABULA_ENGINE__RUNTIME__SHUTDOWN_GRACE_FILE=/path/to/file, engine__runtime__shutdown_grace in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# shutdown_grace = "30s"
+
+# Longest wait for one store call that settles a task, so a hung store cannot hang
+# shutdown.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__SETTLE_TIMEOUT,
+#   TABULA_ENGINE__RUNTIME__SETTLE_TIMEOUT_FILE=/path/to/file, engine__runtime__settle_timeout in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# settle_timeout = "30s"
+
+# How often this worker repairs expired leases (see [`JobStore::reap`]) and sweeps the
+# blobs of ended jobs.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__REAP_INTERVAL,
+#   TABULA_ENGINE__RUNTIME__REAP_INTERVAL_FILE=/path/to/file, engine__runtime__reap_interval in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# reap_interval = "30s"
+
+# Wait after a job ends before each of its blob sweeps (see [`JobStore::blob_sweeps_due`]).
+# Must be at least twice the lease plus `settle_timeout`, so a writer that lost its lease
+# has stopped.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__BLOB_SWEEP_DELAY,
+#   TABULA_ENGINE__RUNTIME__BLOB_SWEEP_DELAY_FILE=/path/to/file, engine__runtime__blob_sweep_delay
+#   in the secrets directory
+# Unset by default: the value below is only the shape.
+# blob_sweep_delay = "30s"
+
+# Longest one job's blob sweep may delete for; a slower one is abandoned and deferred. The
+# job is held twice as long (see [`JobStore::begin_blob_sweep`]), so a retry never starts
+# while a delete may still run.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_ENGINE__RUNTIME__BLOB_SWEEP_TIMEOUT,
+#   TABULA_ENGINE__RUNTIME__BLOB_SWEEP_TIMEOUT_FILE=/path/to/file,
+#   engine__runtime__blob_sweep_timeout in the secrets directory
+# Unset by default: the value below is only the shape.
+# blob_sweep_timeout = "30s"
+
+[sweeper]
+# Wait between passes.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_SWEEPER__INTERVAL, TABULA_SWEEPER__INTERVAL_FILE=/path/to/file,
+#   sweeper__interval in the secrets directory
+# Required: nothing loads until this key is supplied.
+interval = "30s"
+
+# Age at which a blob nothing refers to is deleted. At least an hour: a blob is written
+# before the row that refers to it.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_SWEEPER__ORPHAN_GRACE, TABULA_SWEEPER__ORPHAN_GRACE_FILE=/path/to/file,
+#   sweeper__orphan_grace in the secrets directory
+# Required: nothing loads until this key is supplied.
+orphan_grace = "30s"
+
+# Wait after the last download of an exhausted or expired artifact, so its reader has opened
+# the blob. With presigned redirects, at least their lifetime
+# (`tabula_archive::Delivery::check_drain`).
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_SWEEPER__DRAIN, TABULA_SWEEPER__DRAIN_FILE=/path/to/file, sweeper__drain in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# drain = "30s"
+
+# How long a claimed purge may take before another sweeper retries it.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_SWEEPER__CLAIM_LEASE, TABULA_SWEEPER__CLAIM_LEASE_FILE=/path/to/file,
+#   sweeper__claim_lease in the secrets directory
+# Unset by default: the value below is only the shape.
+# claim_lease = "30s"
+
+# Artifacts claimed at once.
+# Type: u32
+# Also from: TABULA_SWEEPER__BATCH, TABULA_SWEEPER__BATCH_FILE=/path/to/file, sweeper__batch in
+#   the secrets directory
+# Unset by default: the value below is only the shape.
+# batch = 0
+
+# Age at which a temporary file from a write that never finished is deleted. Writes still
+# streaming stay younger than this.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_SWEEPER__TEMP_GRACE, TABULA_SWEEPER__TEMP_GRACE_FILE=/path/to/file,
+#   sweeper__temp_grace in the secrets directory
+# Unset by default: the value below is only the shape.
+# temp_grace = "30s"
+
+[telemetry]
+# Which records are written, as `tracing` filter directives: a level (`info`), or a level
+# per target (`warn,tabula_server=debug`).
+# Type: String
+# Also from: TABULA_TELEMETRY__LOG_LEVEL, TABULA_TELEMETRY__LOG_LEVEL_FILE=/path/to/file,
+#   telemetry__log_level in the secrets directory
+# log_level = "info"
+
+# How each record is written: `json`, one object per line, or `plain` text.
+# Type: LogFormat — one of: json, plain
+# Also from: TABULA_TELEMETRY__LOG_FORMAT, TABULA_TELEMETRY__LOG_FORMAT_FILE=/path/to/file,
+#   telemetry__log_format in the secrets directory
+# log_format = "json"
