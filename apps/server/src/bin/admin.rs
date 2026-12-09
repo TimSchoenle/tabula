@@ -316,12 +316,21 @@ impl Command {
 
 fn new_hold(args: &Args) -> Result<NewHold, Failure> {
     let basis = args.required("basis")?;
-    Ok({ let mut v = NewHold::new(subject(args)?, HoldBasis::parse(basis).ok_or_else(|| {
+    Ok({
+        let mut v = NewHold::new(subject(args)?, HoldBasis::parse(basis).ok_or_else(|| {
             usage("--basis is freedom_of_expression, legal_obligation, public_health, archiving or legal_claims")
-        })?, args.required("reason")?.to_owned()); v.sections = match args.all("section") {
+        })?, args.required("reason")?.to_owned());
+        v.sections = match args.all("section") {
             [] => None,
             names => Some(names.iter().cloned().collect()),
-        }; v.until = args.one("until")?.map(|t| timestamp(t, "until")).transpose()?; v.external_ref = args.one("ref")?.map(str::to_owned); v })
+        };
+        v.until = args
+            .one("until")?
+            .map(|t| timestamp(t, "until"))
+            .transpose()?;
+        v.external_ref = args.one("ref")?.map(str::to_owned);
+        v
+    })
 }
 
 async fn run(config: &Config, command: Command) -> Result<Vec<Value>, Failure> {
