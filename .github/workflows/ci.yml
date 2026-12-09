@@ -715,7 +715,7 @@ jobs:
   # Reporting only: it gates nothing and is not in `ci`.
   image-size-report:
     name: image size report
-    needs: [changes, image]
+    needs: image
     if: always() && github.event_name == 'pull_request' && needs.image.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 5

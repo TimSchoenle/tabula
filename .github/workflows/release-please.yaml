@@ -210,8 +210,6 @@ jobs:
     name: Docker Release
     needs: [ release-please, docker-build ]
     if: ${{ needs.release-please.outputs.release_created }}
-    outputs:
-      image_digest: ${{ steps.manifest.outputs.digest }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
