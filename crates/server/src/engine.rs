@@ -68,6 +68,12 @@ impl Finisher for ArchiveFinisher {
         );
         let (parts, task) = (parts.to_vec(), task.clone());
         let runtime = tokio::runtime::Handle::current();
+        // When this future is dropped (the worker gave up on the task, and will release its
+        // lease), the guard cancels the assembly at its next await, so it stops writing rather
+        // than run on beside the next claim's. What it already wrote is under its own lease's
+        // prefix, and its completion, fenced by that lease, is never recorded.
+        let stop = CancellationToken::new();
+        let _stop_on_drop = stop.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
             let job = ArchiveJob {
                 job: task.job_id,
@@ -78,17 +84,23 @@ impl Finisher for ArchiveFinisher {
                 part_key: task.part_key.as_ref(),
                 region: task.region.as_ref(),
             };
-            runtime.block_on(tabula_archive::assemble(
-                &archive,
-                job,
-                terms,
-                &blobs,
-                keys.as_ref(),
-                clock.as_ref(),
-            ))
+            runtime.block_on(async {
+                tokio::select! {
+                    assembled = tabula_archive::assemble(
+                        &archive,
+                        job,
+                        terms,
+                        &blobs,
+                        keys.as_ref(),
+                        clock.as_ref(),
+                    ) => Some(assembled),
+                    () = stop.cancelled() => None,
+                }
+            })
         })
         .await
         .map_err(|_| SectionError::transient("the assembly stopped"))?
+        .ok_or_else(|| SectionError::transient("the assembly was cancelled"))?
         .map_err(SectionError::from)
     }
 
@@ -142,7 +154,8 @@ pub struct EngineConfig {
     pub terms: Terms,
     /// How often the catalog is read again.
     pub refresh: Duration,
-    /// How long a section may go without claiming before it is marked gone.
+    /// How long a section's service may go without claiming or registering before the section
+    /// is marked gone.
     pub gone_after: Duration,
     /// What happens to a gone section's tasks.
     pub gone: GonePolicy,
@@ -150,7 +163,7 @@ pub struct EngineConfig {
 
 impl EngineConfig {
     /// The engine's settings; the catalog is read every 30 s, and a section is gone after a day
-    /// without a claim, its tasks then failing.
+    /// without a claim or registration from its service, its tasks then failing.
     pub fn new(
         profile: WorkerProfile,
         runtime: RuntimeConfig,
@@ -240,7 +253,12 @@ impl Engine {
             if let (Some(entries), Some(shape)) = (entries, shape)
                 && running.as_ref().is_none_or(|r| r.shape != shape)
             {
-                match catalog_registries(&entries, self.config.gone) {
+                match catalog_registries(
+                    &entries,
+                    self.config.gone,
+                    Arc::clone(&self.parts.catalog),
+                    self.config.refresh,
+                ) {
                     Ok(registries) => {
                         if let Some(old) = running.take() {
                             old.stop().await;

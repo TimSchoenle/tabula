@@ -236,7 +236,8 @@ pub struct EngineSettings {
     #[serde(with = "terrace_scalars::duration", default = "defaults::refresh")]
     #[config(scalar_from = "terrace_scalars::DurationText")]
     pub refresh: Duration,
-    /// How long a section may go without a claim before it is marked gone.
+    /// How long a section's service may go without claiming or registering before the section
+    /// is marked gone.
     #[serde(with = "terrace_scalars::duration", default = "defaults::gone_after")]
     #[config(scalar_from = "terrace_scalars::DurationText")]
     pub gone_after: Duration,

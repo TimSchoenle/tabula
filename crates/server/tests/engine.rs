@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use tabula_archive::{ArchiveConfig, Terms};
 use tabula_core::{
-    BlobStores, GonePolicy, JobId, JobKind, JobStatus, JobStore, NewJob, SubjectIdentifiers,
-    SubjectRef, TaskClass, WorkerProfile,
+    BlobStores, GonePolicy, JobId, JobKind, JobStatus, JobStore, NewJob, PlanContext,
+    SectionCatalog, SectionErrorKind, SubjectIdentifiers, SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_proto::task::v1 as pb;
 use tabula_proto::task::v1::task_service_server::TaskService as _;
 use tabula_runtime::RuntimeConfig;
-use tabula_server::{Engine, EngineConfig, EngineParts};
+use tabula_server::{Engine, EngineConfig, EngineParts, catalog_registries};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -198,4 +198,42 @@ async fn a_gone_section_fails_its_jobs_or_is_skipped() {
         shutdown.cancel();
         running.await.expect("the engine stops");
     }
+}
+
+/// A section that comes back after its registry was built must not have its tasks settled as
+/// gone: the settler only notices the change at the next refresh.
+#[tokio::test]
+async fn a_section_that_came_back_keeps_its_tasks() {
+    let f = fixture();
+    f.api
+        .register_section(call(BILLING, registration("orders", 1)))
+        .await
+        .expect("registered");
+    let now = OffsetDateTime::now_utc();
+    let gone = f.store.mark_gone(now, now).await.expect("marked");
+    assert_eq!(gone, vec!["orders".to_owned()]);
+    let entries = f.store.sections().await.expect("sections");
+    let registries = catalog_registries(
+        &entries,
+        GonePolicy::Fail,
+        f.store.clone(),
+        Duration::from_secs(7),
+    )
+    .expect("registries");
+    let section = registries
+        .gone
+        .get("orders")
+        .expect("a gone section")
+        .clone();
+    let subject = SubjectRef::new("subject-7").expect("subject");
+    let cx = PlanContext::new(&subject, now, JobId::new(), CancellationToken::new());
+
+    let still_gone = section.plan(&cx).await.expect_err("gone");
+    assert_eq!(still_gone.kind, SectionErrorKind::Permanent);
+
+    // Its service claims again: the catalog has it live, the stale registry does not.
+    assert!(f.store.seen("orders", BILLING, now).await.expect("seen"));
+    let back = section.plan(&cx).await.expect_err("deferred");
+    assert_eq!(back.kind, SectionErrorKind::NotReady, "{}", back.message);
+    assert_eq!(back.retry_after, Some(Duration::from_secs(7)));
 }

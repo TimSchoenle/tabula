@@ -77,7 +77,7 @@ plan smaller partitions.
 ## Engine
 
 `Engine` runs the server's own workers over the catalog. Every `refresh` (30 s) it marks sections
-that have not claimed for `gone_after` (a day) gone, reads the catalog, and when it changed,
+whose service has neither claimed nor registered for `gone_after` (a day) gone, reads the catalog, and when it changed,
 drains its workers and starts them again on the new registry: each remote section is a
 `RemoteSection` proxy in `svc.<name>`, whose work only its service runs, while the engine plans
 jobs, assembles volumes (`ArchiveFinisher`) and finalizes erasures. A gone section's tasks

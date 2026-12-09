@@ -6,6 +6,11 @@ section catalog, the sweeper, and optionally the HTTP request API (`tabula-axum`
 backends call for their subjects. Every replica runs the same process; replicas share only
 Postgres and the blob stores, so they scale out behind any gRPC-aware load balancer.
 
+Both servers speak plaintext (h2c gRPC and HTTP/1.1) and listen on all interfaces by default,
+and both carry bearer tokens. Terminate TLS in front of them (the load balancer or ingress) and
+keep the hop from there to the pods on a network only the cluster reaches, or encrypt it with
+a service mesh's mTLS; never expose either port directly.
+
 This is a workspace of its own, like `examples/terrace/`: it pulls in terrace-config, a gRPC and
 an HTTP server and a log formatter, which the libraries have no use for. The libraries it wires
 together are documented in their crates; this README covers running it.
@@ -18,7 +23,8 @@ TABULA_CONFIG=/etc/tabula/server.toml TABULA_SECRETS_DIR=/run/secrets tabula-ser
 
 Configuration is read through terrace-config with the prefix `TABULA_`: a TOML file, then the
 environment (`TABULA_TASKS__LEASE=45s`), `_FILE` variables and a secrets directory whose file
-names spell keys with `__` (`tasks__lease_token_key`). Render the full reference with
+names spell keys with `__` (`tasks__lease_token_key`). Render the full reference, from this
+directory (`apps/server` is a workspace of its own), with
 
 ```text
 cargo run --bin schema -- --format markdown   # or toml, json-schema
@@ -26,7 +32,9 @@ cargo run --bin schema -- --format markdown   # or toml, json-schema
 
 Secrets, never in the TOML file: `database_url`, `tasks.lease_token_key` (32 bytes of base64,
 the same on every replica), the key ring (`keys.keys.<id>`, or a mounted directory with
-`keys.dir`), and optionally `ledger_key` and `requests.ticket_key`.
+`keys.dir`), and optionally `ledger_key` and `requests.ticket_key`. Every replica needs the same
+`requests.ticket_key`, or every replica none: a ticket is looked up by its digest, so one
+minted by a replica with another key (or scheme) is unknown to the rest and answers 404.
 
 Logs are JSON on stdout; `RUST_LOG` filters them (default `info`). SIGTERM stops claims, drains
 the engine's tasks and closes both servers.

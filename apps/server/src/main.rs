@@ -8,8 +8,9 @@
 //! Every replica runs the same process: they share only Postgres and the blob stores. SIGTERM
 //! (or Ctrl-C) stops claims, drains the engine's tasks and ends the servers gracefully.
 
+use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -79,6 +80,8 @@ async fn serve(built: Built) -> Result<(), String> {
     let store = connect(&built).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let shutdown = CancellationToken::new();
+    // The first server that stops on its own, which makes the process exit with a failure.
+    let failure: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
     let mut tasks = JoinSet::new();
 
     let keys = key_ring(&built.keys, &shutdown, &mut tasks)?;
@@ -98,11 +101,29 @@ async fn serve(built: Built) -> Result<(), String> {
         },
         built.tasks,
     )
-    .map_err(|e| format!("task API: {e}"))?;
+    .map_err(|e| format!("task API: {e}"))?
+    // Ends open restriction streams on shutdown: the transport waits for every stream.
+    .with_shutdown(shutdown.clone());
+    // Built, and bound, before anything serves: a request API that cannot start stops the
+    // process before the task API takes work.
+    let requests = match built.requests {
+        Some(requests) => {
+            let parts = RequestParts {
+                store: store.clone(),
+                blobs: built.blobs.clone(),
+                keys: Arc::clone(&keys),
+                auth: Arc::clone(&auth),
+                clock: Arc::clone(&clock),
+            };
+            Some(bind_requests(requests, &built.engine.archive, built.sweeper.drain, parts).await?)
+        }
+        None => None,
+    };
     let service = TaskServiceServer::new(api)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES);
     let stop = shutdown.clone();
+    let failed = Arc::clone(&failure);
     let addr = built.tasks_listen;
     tasks.spawn(async move {
         tracing::info!(%addr, "tabula serves the task API");
@@ -111,25 +132,13 @@ async fn serve(built: Built) -> Result<(), String> {
             .serve_with_shutdown(addr, stop.cancelled())
             .await
         {
-            tracing::error!(%error, "the task API stopped");
-            stop.cancel();
+            stopped("task API", &error, &failed, &stop);
         }
     });
 
-    if let Some(requests) = built.requests {
-        let parts = RequestParts {
-            store: store.clone(),
-            blobs: built.blobs.clone(),
-            keys: Arc::clone(&keys),
-            auth: Arc::clone(&auth),
-            clock: Arc::clone(&clock),
-        };
-        let addr = requests.listen;
-        let router = request_api(requests, &built.engine.archive, parts)?;
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("requests.listen: {e}"))?;
+    if let Some((addr, router, listener)) = requests {
         let stop = shutdown.clone();
+        let failed = Arc::clone(&failure);
         tasks.spawn(async move {
             tracing::info!(%addr, "tabula serves the request API");
             let graceful = stop.clone();
@@ -137,8 +146,7 @@ async fn serve(built: Built) -> Result<(), String> {
                 .with_graceful_shutdown(async move { graceful.cancelled().await })
                 .await
             {
-                tracing::error!(%error, "the request API stopped");
-                stop.cancel();
+                stopped("request API", &error, &failed, &stop);
             }
         });
     }
@@ -173,7 +181,19 @@ async fn serve(built: Built) -> Result<(), String> {
     }
     shutdown.cancel();
     while tasks.join_next().await.is_some() {}
-    Ok(())
+    failure.get().map_or(Ok(()), |error| Err(error.clone()))
+}
+
+/// A server stopped on its own: logs it, records it as the process's failure and stops the rest.
+fn stopped(
+    server: &str,
+    error: &dyn std::fmt::Display,
+    failure: &OnceLock<String>,
+    stop: &CancellationToken,
+) {
+    tracing::error!(server, %error, "a server stopped");
+    let _ = failure.set(format!("the {server} stopped: {error}"));
+    stop.cancel();
 }
 
 /// The job store, migrated first when asked to.
@@ -218,14 +238,34 @@ struct RequestParts {
     clock: Arc<dyn Clock>,
 }
 
+/// The request API's address, router and bound listener.
+async fn bind_requests(
+    requests: BuiltRequests,
+    archive: &ArchiveConfig,
+    drain: Duration,
+    parts: RequestParts,
+) -> Result<(SocketAddr, axum::Router, tokio::net::TcpListener), String> {
+    let addr = requests.listen;
+    let router = request_api(requests, archive, drain, parts)?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("requests.listen: {e}"))?;
+    Ok((addr, router, listener))
+}
+
 /// The request API's router, for the hosts `requests` lists.
 fn request_api(
     requests: BuiltRequests,
     archive: &ArchiveConfig,
+    drain: Duration,
     parts: RequestParts,
 ) -> Result<axum::Router, String> {
     let delivery = Delivery::new(requests.delivery.channel(), archive, &parts.blobs)
         .map_err(|e| format!("requests.delivery: {e}"))?;
+    // A redirect must expire before the sweeper may delete the volume it points at.
+    delivery
+        .check_drain(drain)
+        .map_err(|e| format!("requests.delivery: {e} (raise sweeper.drain)"))?;
     let mut policy = RequestPolicy::new(requests.singleton_class);
     policy.ticket_ttl = requests.ticket_ttl;
     policy.max_attempts = requests.max_attempts;

@@ -183,6 +183,8 @@ struct Tally {
     hasher: Sha256,
     rows: u64,
     bytes: u64,
+    /// The batches add up to more than the part limit; joining stopped there.
+    over: bool,
 }
 
 /// Joins `grant`'s batches into a part and returns the record to complete the task with, and
@@ -208,6 +210,7 @@ pub(crate) async fn finish_part(
     let store = target.store.clone();
     let opener = target.sealing.clone();
     let counted = Arc::clone(&tally);
+    let max_part_bytes = limits.max_part_bytes;
     let plain: ByteStream = Box::pin(
         stream::iter(chunks.clone())
             .then(move |chunk| {
@@ -224,11 +227,22 @@ pub(crate) async fn finish_part(
                 }
             })
             .try_flatten()
-            .inspect_ok(move |bytes| {
-                if let Ok(mut tally) = counted.lock() {
-                    tally.hasher.update(bytes);
+            .and_then(move |bytes| {
+                // Stops the join as soon as the part is too big, rather than seal and upload all
+                // of it first.
+                let counted = Arc::clone(&counted);
+                async move {
+                    let mut tally = counted
+                        .lock()
+                        .map_err(|_| std::io::Error::other("the row tally is poisoned"))?;
+                    tally.hasher.update(&bytes);
                     tally.bytes += bytes.len() as u64;
-                    tally.rows += newlines(bytes);
+                    tally.rows += newlines(&bytes);
+                    if tally.bytes > max_part_bytes {
+                        tally.over = true;
+                        return Err(std::io::Error::other("the part is over the limit"));
+                    }
+                    Ok(bytes)
                 }
             }),
     );
@@ -237,23 +251,24 @@ pub(crate) async fn finish_part(
         .sealing
         .seal(part.as_str(), plain)
         .map_err(|e| UploadError::Unavailable(format!("part key: {e}")))?;
-    let meta = blobs.put_stream(&part, body).await.map_err(unavailable)?;
+    let written = blobs.put_stream(&part, body).await;
     let tally = std::mem::take(
         &mut *tally
             .lock()
             .map_err(|_| UploadError::Unavailable("the row tally is poisoned".to_owned()))?,
     );
+    if tally.over {
+        // Whatever the store kept of the part stays for the sweep, as below.
+        return Err(UploadError::Refused(format!(
+            "the part is more than {} bytes: split the section's work into more partitions",
+            limits.max_part_bytes
+        )));
+    }
+    let meta = written.map_err(unavailable)?;
     if meta.bytes != sealed_part_len(tally.bytes) {
         return Err(UploadError::Unavailable(
             "the part's size does not match its rows".to_owned(),
         ));
-    }
-    if tally.bytes > limits.max_part_bytes {
-        // As below, the part stays for the sweep.
-        return Err(UploadError::Refused(format!(
-            "the part is {} bytes, more than {}: split the section's work into more partitions",
-            tally.bytes, limits.max_part_bytes
-        )));
     }
     if tally.rows != expected {
         // The part stays for the sweep: each attempt writes its own.

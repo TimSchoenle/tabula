@@ -564,3 +564,25 @@ async fn a_snapshot_leaves_out_lifted_restrictions_and_its_cursor_resumes() {
     );
     assert_ne!(first.cursor, "", "the cursor moved past the lift");
 }
+
+/// A graceful shutdown waits for open streams, so a restriction stream must end on its own.
+#[tokio::test]
+async fn shutdown_ends_an_open_restriction_stream() {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let api = fixture().api.with_shutdown(shutdown.clone());
+    let mut stream = api
+        .watch_restrictions(call(BILLING, pb::WatchRestrictionsRequest { after: None }))
+        .await
+        .expect("watch")
+        .into_inner();
+    let synced = stream.next().await.expect("a message").expect("ok");
+    assert!(synced.synced);
+    shutdown.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the stream does not wait for the next poll")
+        .expect("a status")
+        .expect_err("unavailable");
+    assert_eq!(ended.code(), Code::Unavailable);
+    assert!(stream.next().await.is_none());
+}

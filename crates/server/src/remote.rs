@@ -8,8 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tabula_core::{
     CatalogEntry, EraseContext, ErasePolicy, ExportPolicy, ExtractContext, GonePolicy, Namespace,
-    Partition, PlanContext, RegistryError, RowSink, Section, SectionEraser, SectionError,
-    SectionInfo, SectionRegistry, TaskClass,
+    Partition, PlanContext, RegistryError, RowSink, Section, SectionCatalog, SectionEraser,
+    SectionError, SectionInfo, SectionRegistry, TaskClass,
 };
 
 /// A registered section, as the engine's planner sees it. Its tasks are in its class
@@ -24,17 +24,24 @@ struct RemoteSection {
     timeout: Option<Duration>,
     class: TaskClass,
     after: Vec<&'static str>,
-    gone: Option<GonePolicy>,
+    gone: Option<Gone>,
+}
+
+/// How a gone section's tasks are settled.
+#[derive(Clone)]
+struct Gone {
+    policy: GonePolicy,
+    /// Read again before each task is settled: the section may have come back since the
+    /// registry was built.
+    catalog: Arc<dyn SectionCatalog>,
+    /// How long a task of a section that came back is deferred, for its service to claim it.
+    recheck: Duration,
 }
 
 const NOT_HERE: &str = "a remote section's work runs in its service";
 
 impl RemoteSection {
-    fn new(
-        entry: &CatalogEntry,
-        after: Vec<&'static str>,
-        gone: Option<GonePolicy>,
-    ) -> Option<Self> {
+    fn new(entry: &CatalogEntry, after: Vec<&'static str>, gone: Option<Gone>) -> Option<Self> {
         Some(Self {
             name: entry.spec.name.clone(),
             info: entry.spec.info.clone(),
@@ -53,6 +60,34 @@ impl RemoteSection {
             "section {} is gone: its service stopped claiming work",
             self.name
         ))
+    }
+
+    /// The gone policy to settle a task under, after reading the catalog again: a section
+    /// whose service claimed work since the registry was built is live, and its task is
+    /// deferred (not failed, and no attempt spent) for the service to claim. `None` for a live
+    /// section's entry, which the engine never runs.
+    ///
+    /// The task is leased to the settler while this runs, so the service cannot run it at the
+    /// same time; a service that comes back after this read finds the task settled under the
+    /// policy that held when it was gone.
+    async fn settle_under(&self) -> Result<Option<GonePolicy>, SectionError> {
+        let Some(gone) = &self.gone else {
+            return Ok(None);
+        };
+        let entries =
+            gone.catalog.sections().await.map_err(|err| {
+                SectionError::transient(format!("the catalog cannot be read: {err}"))
+            })?;
+        let live = entries
+            .iter()
+            .any(|e| e.spec.name == self.name && e.is_live());
+        if live {
+            return Err(SectionError::not_ready(
+                format!("section {} is back: its service runs the task", self.name),
+                gone.recheck,
+            ));
+        }
+        Ok(Some(gone.policy))
     }
 }
 
@@ -87,7 +122,7 @@ impl Section for RemoteSection {
     }
 
     async fn plan(&self, _cx: &PlanContext<'_>) -> Result<Vec<Partition>, SectionError> {
-        match self.gone {
+        match self.settle_under().await? {
             Some(GonePolicy::SkipExports) => Ok(Vec::new()),
             Some(_) => Err(self.gone_error()),
             None => Err(SectionError::permanent(NOT_HERE)),
@@ -99,7 +134,7 @@ impl Section for RemoteSection {
         _cx: &ExtractContext<'_>,
         _sink: &mut dyn RowSink,
     ) -> Result<(), SectionError> {
-        match self.gone {
+        match self.settle_under().await? {
             // Planned before the section went: its partitions become empty parts.
             Some(GonePolicy::SkipExports) => Ok(()),
             Some(_) => Err(self.gone_error()),
@@ -121,14 +156,14 @@ impl SectionEraser for RemoteSection {
     async fn erase(&self, _cx: &EraseContext<'_>, _batch: &Partition) -> Result<u64, SectionError> {
         // Never skipped: an erasure reported done while the data may still exist is worse than
         // a failed one.
-        Err(match self.gone {
+        Err(match self.settle_under().await? {
             Some(_) => self.gone_error(),
             None => SectionError::permanent(NOT_HERE),
         })
     }
 
     async fn verify_erased(&self, _cx: &EraseContext<'_>) -> Result<bool, SectionError> {
-        Err(match self.gone {
+        Err(match self.settle_under().await? {
             Some(_) => self.gone_error(),
             None => SectionError::permanent(NOT_HERE),
         })
@@ -168,12 +203,22 @@ fn intern(name: &str) -> &'static str {
 /// registered or not erased by its service is dropped with a warning, so one service's stale
 /// order cannot stop every job.
 ///
+/// A gone section's tasks are settled under `gone`, but only after `catalog` confirms, per
+/// task, that it is still gone; a task of a section that came back is deferred by `recheck`.
+///
 /// # Errors
 /// [`RegistryError`] when the erase order has a cycle.
 pub fn catalog_registries(
     entries: &[CatalogEntry],
     gone: GonePolicy,
+    catalog: Arc<dyn SectionCatalog>,
+    recheck: Duration,
 ) -> Result<CatalogRegistries, RegistryError> {
+    let gone = Gone {
+        policy: gone,
+        catalog,
+        recheck,
+    };
     let erasable = |gone_only: bool| -> BTreeSet<&str> {
         entries
             .iter()
@@ -219,7 +264,9 @@ pub fn catalog_registries(
             continue;
         }
         // A gone eraser may only wait for gone erasers: live ones are not in its registry.
-        if let Some(gone) = RemoteSection::new(entry, after_in(entry, &gone_erasable), Some(gone)) {
+        if let Some(gone) =
+            RemoteSection::new(entry, after_in(entry, &gone_erasable), Some(gone.clone()))
+        {
             gone_classes.push(gone.class.clone());
             let gone = Arc::new(gone);
             dead.0.push(gone.clone());
