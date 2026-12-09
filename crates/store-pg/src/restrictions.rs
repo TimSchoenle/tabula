@@ -150,17 +150,23 @@ impl RestrictionStore for PgJobStore {
         // Takes effect at the time announced, not at the time this pass happened to run.
         let rows = sqlx::query_as!(
             Row,
-            "UPDATE tabula.processing_restrictions \
-             SET lifted_at = lift_due_at, changed_at = lift_due_at \
-             WHERE id IN ( \
-                 SELECT id FROM tabula.processing_restrictions \
-                 WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 \
-                 ORDER BY lift_due_at, id \
-                 LIMIT $2 \
-                 FOR UPDATE SKIP LOCKED \
-             ) \
-             RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, \
-                       external_ref",
+            r#"WITH lifted AS (
+                 UPDATE tabula.processing_restrictions
+                 SET lifted_at = lift_due_at, changed_at = lift_due_at
+                 WHERE id IN (
+                     SELECT id FROM tabula.processing_restrictions
+                     WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1
+                     ORDER BY lift_due_at, id
+                     LIMIT $2
+                     FOR UPDATE SKIP LOCKED
+                 )
+                 RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at,
+                           lift_due_at, lift_note, external_ref
+             )
+             SELECT id AS "id!", tenant_id AS "tenant_id!", subject_ref AS "subject_ref!",
+                    purpose AS "purpose!", basis AS "basis!", since AS "since!", lifted_at,
+                    lift_due_at, lift_note, external_ref
+             FROM lifted ORDER BY lift_due_at, id"#,
             now,
             i64::from(limit),
         )
