@@ -35,6 +35,8 @@ the same on every replica), the key ring (`keys.keys.<id>`, or a mounted directo
 `keys.dir`), and optionally `ledger_key` and `requests.ticket_key`. Every replica needs the same
 `requests.ticket_key`, or every replica none: a ticket is looked up by its digest, so one
 minted by a replica with another key (or scheme) is unknown to the rest and answers 404.
+The same goes for `ledger_key`: erasure-ledger digests made with another key match nothing
+when the ledger is replayed after a backup restore, so those erasures are not reapplied.
 
 Logs are JSON on stdout; `RUST_LOG` filters them (default `info`). SIGTERM stops claims, drains
 the engine's tasks and closes both servers.
