@@ -1,0 +1,11 @@
+# The task API contract. `buf lint` and `buf breaking` run in CI (the `proto` job); the Rust code
+# generated from it is committed in `crates/proto` by `cargo xtask proto`.
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - WIRE_JSON

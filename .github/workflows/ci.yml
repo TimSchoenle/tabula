@@ -38,6 +38,7 @@ jobs:
       fuzz: ${{ steps.paths.outputs.fuzz }}
       bench: ${{ steps.paths.outputs.bench }}
       config: ${{ steps.paths.outputs.config }}
+      proto: ${{ steps.paths.outputs.proto }}
       release: ${{ steps.release.outputs.release }}
     steps:
       - name: Harden Runner
@@ -82,7 +83,7 @@ jobs:
           RELEASE: ${{ steps.release.outputs.release }}
         run: |
           set -euo pipefail
-          areas=(rust deny sqlx fmt fuzz bench config)
+          areas=(rust deny sqlx fmt fuzz bench config proto)
           declare -A hit
           if [ "$RELEASE" = "true" ]; then
             : # every area stays false
@@ -103,6 +104,13 @@ jobs:
                   hit[bench]=true; hit[fmt]=true ;;
                 examples/terrace/*)
                   hit[config]=true; hit[fmt]=true ;;
+                proto/*)
+                  hit[proto]=true ;;
+                xtask/*)
+                  hit[rust]=true; hit[fmt]=true; hit[proto]=true
+                  case "$path" in
+                    xtask/Cargo.toml) hit[deny]=true ;;
+                  esac ;;
                 crates/*)
                   hit[rust]=true; hit[fmt]=true; hit[fuzz]=true; hit[bench]=true; hit[config]=true
                   case "$path" in
@@ -110,6 +118,7 @@ jobs:
                   esac
                   case "$path" in
                     crates/store-pg/*) hit[sqlx]=true ;;
+                    crates/proto/*) hit[proto]=true ;;
                   esac ;;
               esac
             done <<< "$changed"
@@ -340,6 +349,7 @@ jobs:
           - -p tabula-http --features testing
           - -p tabula-http --features reqwest
           - -p tabula-axum
+          - -p tabula-proto
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -498,10 +508,10 @@ jobs:
           # Outside this checkout, so it would build on the runner's default toolchain.
           cp rust-toolchain.toml "${RUNNER_TEMP}/consumer/"
           cd "${RUNNER_TEMP}/consumer"
-          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive tabula-testkit tabula-http tabula-axum; do
+          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive tabula-testkit tabula-http tabula-axum tabula-proto; do
             cargo add "$crate" --git "file://${GITHUB_WORKSPACE}"
           done
-          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\nuse tabula_http as _;\nuse tabula_axum as _;\n\nfn main() {}\n' > src/main.rs
+          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\nuse tabula_http as _;\nuse tabula_axum as _;\nuse tabula_proto as _;\n\nfn main() {}\n' > src/main.rs
           cargo build
 
   # The settings types behind the `serde` and `describe` features, and `examples/terrace/`, a
@@ -692,6 +702,55 @@ jobs:
             cargo bench --locked --bench instructions
           fi
 
+  # The task API contract: lint, breaking-change check against the base branch, and the
+  # committed generated code regenerated and compared, so it never drifts from the proto.
+  proto:
+    name: proto
+    needs: changes
+    if: needs.changes.outputs.proto == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # `buf breaking` needs a contract to compare with: none before the base branch has one.
+      - name: base branch has a contract
+        id: base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          has=false
+          if [ -n "$BASE_REF" ] && git cat-file -e "origin/$BASE_REF:proto/buf.yaml" 2>/dev/null; then
+            has=true
+          fi
+          echo "has_proto=$has" >> "$GITHUB_OUTPUT"
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          # renovate: datasource=github-releases depName=bufbuild/buf
+          version: 1.76.0
+          input: proto
+          lint: true
+          format: false
+          breaking: ${{ steps.base.outputs.has_proto == 'true' }}
+          breaking_against: ${{ format('.git#ref=refs/remotes/origin/{0},subdir=proto', github.base_ref) }}
+          push: false
+          archive: false
+          pr_comment: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - name: generated code is up to date
+        run: |
+          set -euo pipefail
+          cargo xtask proto
+          git diff --exit-code -- crates/proto/src/gen
+
   ci:
     name: ci
     if: always()
@@ -709,6 +768,7 @@ jobs:
         msrv,
         consumer-smoke-test,
         config,
+        proto,
         fuzz,
         bench,
       ]

@@ -42,6 +42,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-testkit` | test helpers for hosts: in-memory stores and the section conformance kit | memory |
 | `tabula-http` | helpers for sections backed by processor APIs: status mapping, pagination, rate limits, erasure | via the host's client |
 | `tabula-axum` | an axum router for a subject's requests (export, status, cancel, tickets, download) with its OpenAPI 3.1 document | HTTP |
+| `tabula-proto` | the task API contract (`tabula.task.v1`): protobuf types and the tonic client and server, generated and committed | gRPC |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.

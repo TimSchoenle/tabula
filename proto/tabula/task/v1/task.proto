@@ -1,0 +1,336 @@
+// The task API: how a remote worker registers its sections, claims their tasks, streams rows and
+// settles. It maps onto the engine's job store: a claim here is a claim there, under the same
+// leases, retries and deferrals.
+//
+// Every call is unary or server-streaming, so each one also works over HTTP/1.1 bindings added
+// later. Every call carries the worker's credential (a JWT in the `authorization` metadata) and
+// is refused outside the credential's scope.
+syntax = "proto3";
+
+package tabula.task.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+// The worker-facing service of tabula-server.
+service TaskService {
+  // Registers or refreshes one section the caller serves. Called at startup and again whenever
+  // the section's description or policies change; an incompatible policy change needs a new
+  // section version. Refused with FAILED_PRECONDITION when the caller's protocol version is not
+  // supported.
+  rpc RegisterSection(RegisterSectionRequest) returns (RegisterSectionResponse);
+  // Claims up to `max` tasks of the given classes, waiting up to `wait` for one to appear.
+  rpc Claim(ClaimRequest) returns (ClaimResponse);
+  // Extends a claimed task's lease. Call it at a third of the lease.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  // Appends one batch of rows to an extract task's part. A batch whose `seq` was already
+  // accepted is ignored, and a gap is refused, so a batch whose answer was lost is sent again.
+  rpc AppendRows(AppendRowsRequest) returns (AppendRowsResponse);
+  // Records one erase batch for the audit trail. Replays of the same key are ignored.
+  rpc ReportErase(ReportEraseRequest) returns (ReportEraseResponse);
+  // Settles a task as done.
+  rpc Complete(CompleteRequest) returns (CompleteResponse);
+  // Settles a task as failed.
+  rpc Fail(FailRequest) returns (FailResponse);
+  // Hands a claimed task back without spending its attempt, on shutdown.
+  rpc Release(ReleaseRequest) returns (ReleaseResponse);
+  // Streams the tenant's processing restrictions: every active one first, then each change.
+  rpc WatchRestrictions(WatchRestrictionsRequest) returns (stream WatchRestrictionsResponse);
+}
+
+// The protocol version a worker speaks. The server accepts its own major version, at its own
+// minor version or the one before.
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// What a section holds and why, for the data-subject report.
+message SectionInfo {
+  string purpose = 1;
+  string legal_basis = 2;
+  string retention = 3;
+  string recipients = 4;
+}
+
+// Whether a section's rows go into an export.
+message ExportPolicy {
+  oneof policy {
+    // Exported as is.
+    Exported exported = 1;
+    // Left out, with the reason given to the subject.
+    Reason excluded = 2;
+    // Derived from other sections, with the reason given to the subject.
+    Reason derived = 3;
+  }
+}
+
+// Whether and how a section's rows are erased.
+message ErasePolicy {
+  oneof policy {
+    // Removed by a foreign key cascade from another section.
+    Cascade cascade = 1;
+    // Removed by the section's own eraser.
+    Explicit explicit = 2;
+    // Kept, pseudonymised, for the stated reason.
+    Reason retained_pseudonymised = 3;
+    // Removed by a system outside tabula.
+    Reason external = 4;
+    // Removed by a processor, named here.
+    string processor = 5;
+  }
+}
+
+// Marker for ExportPolicy.exported.
+message Exported {}
+
+// Marker for ErasePolicy.cascade.
+message Cascade {}
+
+// Marker for ErasePolicy.explicit.
+message Explicit {}
+
+// A reason given to the data subject.
+message Reason {
+  string reason = 1;
+}
+
+// One section, as its service describes it.
+message SectionRegistration {
+  // Unique across the deployment. Lowercase letters, digits and `_`.
+  string name = 1;
+  // Raised when a policy changes incompatibly. A lower version than the registered one is
+  // refused.
+  uint32 version = 2;
+  SectionInfo info = 3;
+  ExportPolicy export_policy = 4;
+  ErasePolicy erase_policy = 5;
+  // Whether the service erases the section's rows (ERASE and VERIFY tasks).
+  bool erasable = 6;
+  // Sections whose erasure must finish before this one's starts.
+  repeated string erase_after = 7;
+  // The namespace of the identifier the section keys its data by, such as `email`. Unset keys
+  // the section by the subject id alone.
+  optional string namespace = 8;
+  // A JSON Schema every row must match. Unset accepts any JSON object.
+  optional string row_schema = 9;
+  // The longest one plan, one extract, one erase batch or one verify may take.
+  google.protobuf.Duration timeout = 10;
+}
+
+message RegisterSectionRequest {
+  ProtocolVersion protocol = 1;
+  // The SDK and its version, such as `tabula-remote/0.3.0`. Recorded, not interpreted.
+  string sdk = 2;
+  SectionRegistration section = 3;
+}
+
+message RegisterSectionResponse {
+  // The class the section's tasks are claimed under, `svc.<name>`.
+  string task_class = 1;
+  // The protocol version the server speaks.
+  ProtocolVersion protocol = 2;
+}
+
+message ClaimRequest {
+  // Classes to claim from; each must belong to the caller.
+  repeated string classes = 1;
+  // At most this many tasks, from 1.
+  uint32 max = 2;
+  // The longest the call waits for a task. Capped by the server below common idle timeouts;
+  // an empty answer is not an error.
+  google.protobuf.Duration wait = 3;
+}
+
+message ClaimResponse {
+  repeated Task tasks = 1;
+}
+
+// What a task asks of the section.
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  // Split the subject's data into partitions; settle with Complete and the partitions.
+  PHASE_PLAN = 1;
+  // Stream one partition's rows with AppendRows, then Complete.
+  PHASE_EXTRACT = 2;
+  // Erase the subject's rows in batches, ReportErase for each, then Complete.
+  PHASE_ERASE = 3;
+  // Check that no row of the subject remains; Complete if none does, else Fail.
+  PHASE_VERIFY = 4;
+}
+
+// The kind of request a task belongs to.
+enum JobKind {
+  JOB_KIND_UNSPECIFIED = 0;
+  JOB_KIND_EXPORT = 1;
+  JOB_KIND_ERASE = 2;
+}
+
+// A unit of work over one partition.
+message Partition {
+  // The section's own bounds, one JSON value as text.
+  string bounds = 1;
+  // Estimated cost, from 1.
+  uint64 cost = 2;
+}
+
+// A claimed task.
+message Task {
+  string task_id = 1;
+  // Presented with every call about the task. A new claim of the same task gets a new token.
+  string lease_token = 2;
+  google.protobuf.Timestamp lease_expires_at = 3;
+  Phase phase = 4;
+  string job_id = 5;
+  JobKind job_kind = 6;
+  string section = 7;
+  // Set for EXTRACT and ERASE.
+  Partition partition = 8;
+  // Position of the partition within the section.
+  uint32 seq = 9;
+  // Attempts so far, including this one.
+  uint32 attempt = 10;
+  // When the request was made; not a snapshot time.
+  google.protobuf.Timestamp as_of = 11;
+  string tenant = 12;
+  string subject_id = 13;
+  // The subject's identifier in the section's namespace, when the section names one.
+  optional string identifier = 14;
+}
+
+message HeartbeatRequest {
+  string task_id = 1;
+  string lease_token = 2;
+}
+
+// What a heartbeat found.
+enum HeartbeatOutcome {
+  HEARTBEAT_OUTCOME_UNSPECIFIED = 0;
+  // The lease was extended.
+  HEARTBEAT_OUTCOME_EXTENDED = 1;
+  // Another claim holds the task now; stop.
+  HEARTBEAT_OUTCOME_LOST = 2;
+  // The request ended; stop.
+  HEARTBEAT_OUTCOME_CANCELLED = 3;
+}
+
+message HeartbeatResponse {
+  HeartbeatOutcome outcome = 1;
+  google.protobuf.Timestamp lease_expires_at = 2;
+}
+
+message AppendRowsRequest {
+  string task_id = 1;
+  string lease_token = 2;
+  // Batch number within this claim, from 0.
+  uint64 seq = 3;
+  // Each one JSON object as text. Not `google.protobuf.Struct`: its numbers are doubles, which
+  // would lose 64-bit ids above 2^53.
+  repeated string rows = 4;
+}
+
+message AppendRowsResponse {
+  // Rows of this batch accepted: all of them, or 0 when the batch was a replay.
+  uint64 rows = 1;
+}
+
+message ReportEraseRequest {
+  string task_id = 1;
+  string lease_token = 2;
+  // Unique per batch within the task, such as its number.
+  string idempotency_key = 3;
+  // Rows the batch erased.
+  uint64 erased = 4;
+}
+
+message ReportEraseResponse {}
+
+message CompleteRequest {
+  string task_id = 1;
+  string lease_token = 2;
+  // For PLAN: the partitions, one extract task each.
+  repeated Partition partitions = 3;
+  // For EXTRACT: rows the worker sent, checked against the rows the server accepted.
+  uint64 rows = 4;
+}
+
+// What a settle found.
+enum SettleOutcome {
+  SETTLE_OUTCOME_UNSPECIFIED = 0;
+  // Written.
+  SETTLE_OUTCOME_APPLIED = 1;
+  // Another claim holds the task now; nothing was written.
+  SETTLE_OUTCOME_LEASE_LOST = 2;
+}
+
+message CompleteResponse {
+  SettleOutcome outcome = 1;
+}
+
+// Whether a failure may be retried.
+enum FailureKind {
+  FAILURE_KIND_UNSPECIFIED = 0;
+  // Retried with backoff until the attempts run out.
+  FAILURE_KIND_TRANSIENT = 1;
+  // Fails the task and its request at once.
+  FAILURE_KIND_PERMANENT = 2;
+  // The source is not ready; retried without spending an attempt.
+  FAILURE_KIND_NOT_READY = 3;
+}
+
+message FailRequest {
+  string task_id = 1;
+  string lease_token = 2;
+  FailureKind kind = 3;
+  // The earliest the task should run again.
+  google.protobuf.Duration retry_after = 4;
+  // Capped and scrubbed of the task's identifiers before it is stored.
+  string message = 5;
+}
+
+message FailResponse {
+  SettleOutcome outcome = 1;
+}
+
+message ReleaseRequest {
+  string task_id = 1;
+  string lease_token = 2;
+}
+
+message ReleaseResponse {
+  SettleOutcome outcome = 1;
+}
+
+message WatchRestrictionsRequest {
+  // Resume after this cursor; unset starts with a snapshot of the active restrictions.
+  optional string after = 1;
+}
+
+// The right a restriction rests on.
+enum RestrictionBasis {
+  RESTRICTION_BASIS_UNSPECIFIED = 0;
+  // Art. 18 GDPR: kept but not used.
+  RESTRICTION_BASIS_RESTRICTION = 1;
+  // Art. 21 GDPR: the subject objected.
+  RESTRICTION_BASIS_OBJECTION = 2;
+}
+
+// One restriction as it stands after a change.
+message Restriction {
+  string id = 1;
+  string tenant = 2;
+  string subject_id = 3;
+  string purpose = 4;
+  RestrictionBasis basis = 5;
+  google.protobuf.Timestamp since = 6;
+  // Set once the restriction is lifted.
+  google.protobuf.Timestamp lifted_at = 7;
+}
+
+message WatchRestrictionsResponse {
+  // Position after this message; resume from it.
+  string cursor = 1;
+  Restriction restriction = 2;
+  // True on the message that ends the snapshot, which carries no restriction.
+  bool synced = 3;
+}

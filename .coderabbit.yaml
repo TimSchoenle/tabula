@@ -22,6 +22,7 @@ reviews:
     - "!.release-please-manifest.json"
     - "!README.md" # rendered from .github/templates/README.md.hbs
     - "!crates/*/.sqlx/**" # written by `cargo sqlx prepare`
+    - "!crates/proto/src/gen/**" # written by `cargo xtask proto`
     - "!version.txt"
 
   path_instructions:
