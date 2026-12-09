@@ -20,6 +20,10 @@ use tokio_util::sync::CancellationToken;
 use support::*;
 
 fn engine(f: &Fixture, gone_after: Duration, gone: GonePolicy) -> Engine {
+    engine_with(f, gone_after, gone, Duration::from_millis(50))
+}
+
+fn engine_with(f: &Fixture, gone_after: Duration, gone: GonePolicy, refresh: Duration) -> Engine {
     let class = |c: &str| TaskClass::new(c).expect("class");
     let profile = WorkerProfile {
         classes: vec![control(), class("light"), class("heavy")],
@@ -40,7 +44,7 @@ fn engine(f: &Fixture, gone_after: Duration, gone: GonePolicy) -> Engine {
             max_downloads: 3,
         },
     );
-    config.refresh = Duration::from_millis(50);
+    config.refresh = refresh;
     config.gone_after = gone_after;
     config.gone = gone;
     Engine::new(
@@ -236,4 +240,63 @@ async fn a_section_that_came_back_keeps_its_tasks() {
     let back = section.plan(&cx).await.expect_err("deferred");
     assert_eq!(back.kind, SectionErrorKind::NotReady, "{}", back.message);
     assert_eq!(back.retry_after, Some(Duration::from_secs(7)));
+}
+
+/// A section that finished registering after the workers were built is in the next job's plan,
+/// though the engine would not read the catalog again for an hour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_is_planned_with_a_section_that_registered_since() {
+    const CRM: &str = "system:serviceaccount:crm:worker";
+    let f = fixture();
+    f.api
+        .register_section(call(BILLING, registration("orders", 1)))
+        .await
+        .expect("registered");
+    let shutdown = CancellationToken::new();
+    let running = tokio::spawn(
+        engine_with(
+            &f,
+            Duration::from_hours(1),
+            GonePolicy::Fail,
+            Duration::from_hours(1),
+        )
+        .run(shutdown.clone()),
+    );
+    // Let the engine build its workers on a catalog of `orders` alone.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.api
+        .register_section(call(CRM, registration("contacts", 1)))
+        .await
+        .expect("registered");
+    let job = export(&f).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let plan = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "contacts was never asked to plan"
+        );
+        let claimed = f
+            .api
+            .claim(call(
+                CRM,
+                pb::ClaimRequest {
+                    classes: vec!["svc.contacts".to_owned()],
+                    max: 1,
+                    wait: Some(prost_types::Duration {
+                        seconds: 0,
+                        nanos: 200_000_000,
+                    }),
+                },
+            ))
+            .await
+            .expect("claim")
+            .into_inner();
+        if let Some(task) = claimed.tasks.into_iter().next() {
+            break task;
+        }
+    };
+    assert_eq!(plan.phase(), pb::Phase::Plan);
+    assert_eq!(plan.job_id, job.to_string());
+    shutdown.cancel();
+    running.await.expect("the engine stops");
 }

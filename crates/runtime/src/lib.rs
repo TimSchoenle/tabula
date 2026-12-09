@@ -23,6 +23,6 @@ pub use sweeper::{
     SweeperConfig,
 };
 pub use worker::{
-    ExternalFinalizer, Finalizer, Finisher, InvalidRuntimeConfig, RuntimeConfig, SystemClock,
-    Worker, WorkerError,
+    ExternalFinalizer, Finalizer, Finisher, InvalidRuntimeConfig, PlanGate, RuntimeConfig,
+    SystemClock, Worker, WorkerError,
 };

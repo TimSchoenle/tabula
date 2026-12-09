@@ -12,7 +12,8 @@ use tabula_core::{
     LedgerKey, NewArtifact, SectionCatalog, SectionError, SectionRegistry, SectionSpec,
     SubjectResolver, WorkerProfile,
 };
-use tabula_runtime::{ExternalFinalizer, Finisher, RuntimeConfig, Worker};
+use tabula_runtime::{ExternalFinalizer, Finisher, PlanGate, RuntimeConfig, Worker};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -192,7 +193,7 @@ pub enum EngineError {
 }
 
 /// What the running workers were built from: they are rebuilt when it changes.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Shape(Vec<(SectionSpec, bool)>);
 
 impl Shape {
@@ -203,6 +204,34 @@ impl Shape {
                 .map(|e| (e.spec.clone(), e.is_live()))
                 .collect(),
         )
+    }
+}
+
+/// Holds a job's plan back while the catalog differs from what the workers were built from:
+/// a section that registered since would otherwise be left out of the job for good, and an
+/// erasure would succeed without it. Wakes the engine to rebuild at once.
+struct CatalogGate {
+    catalog: Arc<dyn SectionCatalog>,
+    shape: Shape,
+    retry: Duration,
+    rebuild: Arc<Notify>,
+}
+
+#[async_trait]
+impl PlanGate for CatalogGate {
+    async fn ready(&self, _task: &ClaimedTask) -> Result<(), SectionError> {
+        let entries = self.catalog.sections().await.map_err(|err| {
+            tracing::error!(error = %err, "tabula could not read the catalog before a plan");
+            SectionError::transient("the catalog cannot be read")
+        })?;
+        if Shape::of(&entries) == self.shape {
+            return Ok(());
+        }
+        self.rebuild.notify_one();
+        Err(SectionError::not_ready(
+            "the catalog changed: the plan waits for the workers built from it",
+            self.retry,
+        ))
     }
 }
 
@@ -223,6 +252,8 @@ impl Running {
 pub struct Engine {
     parts: EngineParts,
     config: EngineConfig,
+    /// Set by a plan that found the catalog changed: rebuild without waiting for the refresh.
+    rebuild: Arc<Notify>,
 }
 
 impl Engine {
@@ -239,12 +270,20 @@ impl Engine {
         {
             return Err(EngineError::RemoteClass(class.as_str().to_owned()));
         }
-        Ok(Self { parts, config })
+        Ok(Self {
+            parts,
+            config,
+            rebuild: Arc::new(Notify::new()),
+        })
     }
 
     /// Runs until `shutdown`: every [`EngineConfig::refresh`] it marks unseen sections gone,
     /// reads the catalog, and when it changed, drains the workers and starts them again on the
     /// new registry.
+    ///
+    /// Every job's plan reads the catalog first, and waits (unattempted) while it differs from
+    /// what the workers were built from, so no job is planned without a section that finished
+    /// registering. While the catalog's erase order is invalid, plans wait too.
     pub async fn run(self, shutdown: CancellationToken) {
         let mut running: Option<Running> = None;
         loop {
@@ -277,6 +316,7 @@ impl Engine {
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 () = tokio::time::sleep(self.config.refresh) => {}
+                () = self.rebuild.notified() => {}
             }
         }
         if let Some(old) = running {
@@ -318,6 +358,13 @@ impl Engine {
         let stop = shutdown.child_token();
         let mut workers = JoinSet::new();
         let p = &self.parts;
+        let gate = CatalogGate {
+            catalog: Arc::clone(&p.catalog),
+            shape: shape.clone(),
+            // The rebuild starts at once; the plan is asked again soon after, not a refresh later.
+            retry: self.config.refresh.min(Duration::from_secs(1)),
+            rebuild: Arc::clone(&self.rebuild),
+        };
         let finisher = ArchiveFinisher::new(
             registries.all.clone(),
             self.config.archive.clone(),
@@ -335,7 +382,8 @@ impl Engine {
         )
         .with_finisher(Arc::new(finisher))
         .with_part_keys(Arc::clone(&p.keys))
-        .with_external_finalizer(Arc::new(NothingToWrite));
+        .with_external_finalizer(Arc::new(NothingToWrite))
+        .with_plan_gate(Arc::new(gate));
         if let Some(ledger) = &p.ledger {
             engine = engine.with_erasure_ledger(Arc::clone(ledger));
         }
