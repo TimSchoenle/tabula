@@ -1,0 +1,26 @@
+# Keeps the build context small and cache mounts free of host-only artefacts. The image only needs
+# the root workspace manifests, `crates/`, `xtask/` (a root workspace member cargo must find) and
+# `apps/server/`; everything it reads comes from `COPY . .` inside the build stages.
+**/target
+.git
+.github
+.idea
+.vscode
+.cargo
+bench
+fuzz
+examples
+docs
+deploy
+*.md
+.dockerignore
+**/Dockerfile
+
+# Never in a build context: anything holding a secret or a local database.
+.env
+.env.*
+*.pem
+*.key
+*.db
+*.db-shm
+*.db-wal
