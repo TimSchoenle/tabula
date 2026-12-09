@@ -2032,7 +2032,7 @@
         "env": "TABULA_ENGINE__GONE_AFTER",
         "env_file": "TABULA_ENGINE__GONE_AFTER_FILE",
         "secrets_file": "engine__gone_after",
-        "docs": "How long a section may go without a claim before it is marked gone.",
+        "docs": "How long a section's service may go without claiming or registering before the section\nis marked gone.",
         "ty": "duration",
         "values": [],
         "constraint": {
@@ -2608,7 +2608,7 @@
           },
           "gone_after": {
             "default": "1d",
-            "description": "How long a section may go without a claim before it is marked gone.",
+            "description": "How long a section's service may go without claiming or registering before the section\nis marked gone.",
             "examples": [
               "30s",
               "15m",

@@ -262,7 +262,7 @@
         },
         "gone_after": {
           "default": "1d",
-          "description": "How long a section may go without a claim before it is marked gone.",
+          "description": "How long a section's service may go without claiming or registering before the section\nis marked gone.",
           "examples": [
             "30s",
             "15m",

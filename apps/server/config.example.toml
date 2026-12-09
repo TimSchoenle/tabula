@@ -406,7 +406,8 @@ max_downloads = 0
 #   the secrets directory
 # refresh = "30s"
 
-# How long a section may go without a claim before it is marked gone.
+# How long a section's service may go without claiming or registering before the section
+# is marked gone.
 # Type: duration
 # Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
 # Also from: TABULA_ENGINE__GONE_AFTER, TABULA_ENGINE__GONE_AFTER_FILE=/path/to/file,
