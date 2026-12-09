@@ -149,6 +149,7 @@ async fn serve(built: Built) -> Result<(), String> {
             clock: Arc::clone(&clock),
             ledger: built.ledger,
             resolver: None,
+            holds: Some(store.clone()),
         },
         built.engine,
     )

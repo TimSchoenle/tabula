@@ -252,6 +252,7 @@ async fn server() -> Server {
             clock: Arc::new(Wall),
             ledger: None,
             resolver: None,
+            holds: None,
         },
         engine,
     )

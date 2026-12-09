@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO tabula.erasure_exemptions (job_id, tenant_id, section, hold_id, basis, recorded_at) SELECT $1, $2, section, hold_id, basis, $6 FROM UNNEST($3::text[], $4::uuid[], $5::text[]) AS e(section, hold_id, basis)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "TextArray",
+        "UuidArray",
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "41c2dffa855d06e8c15b0845ff97bdf178f132f7a52df42ce9f14eb977dada10"
+}

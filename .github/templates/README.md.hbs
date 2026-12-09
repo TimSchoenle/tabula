@@ -202,6 +202,30 @@ A service whose data lives elsewhere cannot join. It has three ways in, from che
   given, and for a tenant it does not copy, so a service that lost the store fails visibly
   instead of answering from an old copy; treating a refusal as restricted is the safe reading.
 
+### Legal holds
+
+Art. 17(3) lets a controller keep data an erasure would remove: a statutory retention period,
+a pending legal claim, and the other grounds `HoldBasis` names. `LegalHoldStore` records the
+controller's decision as a `LegalHold` on a subject, for every section or for named ones, until
+it is released or its `until` passes. Placing and releasing take a `StoreTx` from
+`begin_holds()`, like restrictions, and both land in the audit trail without the reason or the
+host's reference.
+
+A worker given the store (`Worker::with_legal_holds`; `tabula-server` always is) checks it when
+it plans an erasure:
+
+- A hold on every section fails the erasure permanently, before anything is erased, with an
+  error naming the hold.
+- A hold on some sections leaves them in place, along with every section whose eraser runs
+  `after` one of them (it would remove or orphan what the hold keeps), and erases the rest.
+  The sections left are the job's `Exemption`s (`exemptions(job)`), each naming its hold and
+  ground, and each is a `section.exempted` event in the job's trail; they are not verified.
+- A held section with `ErasePolicy::Cascade` fails the erasure: the cascade would remove it
+  with its parent. Hold the parent, or every section.
+
+A hold placed after an erasure was planned does not change it. Holds keep their subject after
+the erasure, since they are the record of why data was kept; the engine never deletes them.
+
 ### Subject identifiers and the erasure ledger
 
 A job carries the identifiers the host already knows (`NewJob::identifiers`). For the rest,

@@ -42,6 +42,7 @@ use tabula_core::{
     TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
 use tabula_core::{EndpointCursor, EndpointId, EventOutbox, FailureKind, OutboxEvent, PurgeReason};
+use tabula_core::{Exemption, HoldBasis, HoldId, LeaseId, LegalHoldStore, NewHold};
 use time::OffsetDateTime;
 
 /// The fixed time the checks start at.
@@ -1907,6 +1908,253 @@ where
     );
 }
 
+fn new_hold(subject_id: &str, sections: Option<&[&str]>) -> NewHold {
+    NewHold {
+        subject: subject(subject_id),
+        sections: sections.map(|names| names.iter().map(|&n| n.to_owned()).collect()),
+        basis: HoldBasis::LegalObligation,
+        reason: "  invoices are kept for ten years  ".to_owned(),
+        until: None,
+        external_ref: Some("case-1".to_owned()),
+    }
+}
+
+async fn place<S: LegalHoldStore + ?Sized>(store: &S, new: &NewHold, at: OffsetDateTime) -> HoldId {
+    let mut tx = store.begin_holds().await.expect("begin");
+    let id = store.place_hold(tx.as_mut(), new, at).await.expect("place");
+    store.commit_holds(tx).await.expect("commit");
+    id
+}
+
+/// A hold keeps data from when it is committed until its end passes, and only for its own
+/// subject and tenant.
+pub async fn a_hold_keeps_data_until_its_end<S: LegalHoldStore + ?Sized>(store: &S) {
+    let ends = t0() + time::Duration::days(10);
+    let open = place(store, &new_hold("s1", None), t0()).await;
+    let fixed = place(
+        store,
+        &NewHold {
+            until: Some(ends),
+            ..new_hold("s1", Some(&["invoices"]))
+        },
+        t0(),
+    )
+    .await;
+    let ids = |holds: Vec<tabula_core::LegalHold>| holds.iter().map(|h| h.id).collect::<Vec<_>>();
+    let active = store
+        .active_holds(&subject("s1"), t0())
+        .await
+        .expect("active");
+    assert_eq!(ids(active.clone()), vec![open, fixed], "oldest first");
+    assert_eq!(
+        active[0].reason, "invoices are kept for ten years",
+        "the reason is trimmed"
+    );
+    assert_eq!(active[0].placed_at, t0());
+    assert_eq!(active[1].sections, Some(["invoices".to_owned()].into()));
+    assert_eq!(
+        ids(store
+            .active_holds(&subject("s1"), ends)
+            .await
+            .expect("active")),
+        vec![open],
+        "a hold past its end keeps nothing"
+    );
+    assert!(
+        store
+            .active_holds(&subject("s2"), t0())
+            .await
+            .expect("active")
+            .is_empty(),
+        "another subject's holds"
+    );
+    let other_tenant =
+        SubjectRef::in_tenant(TenantId::new("other").expect("tenant"), "s1").expect("subject");
+    assert!(
+        store
+            .active_holds(&other_tenant, t0())
+            .await
+            .expect("active")
+            .is_empty(),
+        "another tenant's holds"
+    );
+
+    let mut tx = store.begin_holds().await.expect("begin");
+    store
+        .place_hold(tx.as_mut(), &new_hold("s3", None), t0())
+        .await
+        .expect("place");
+    drop(tx);
+    assert!(
+        store
+            .active_holds(&subject("s3"), t0())
+            .await
+            .expect("active")
+            .is_empty(),
+        "an uncommitted hold keeps nothing"
+    );
+}
+
+/// A hold is released once, with its note, and stays on record; a bad note or end is refused.
+pub async fn a_hold_is_released_once<S: LegalHoldStore + ?Sized>(store: &S) {
+    let ends = t0() + time::Duration::days(10);
+    let open = place(store, &new_hold("s1", None), t0()).await;
+    let fixed = place(
+        store,
+        &NewHold {
+            until: Some(ends),
+            ..new_hold("s1", Some(&["invoices"]))
+        },
+        t0(),
+    )
+    .await;
+    let ids = |holds: Vec<tabula_core::LegalHold>| holds.iter().map(|h| h.id).collect::<Vec<_>>();
+    let later = t0() + time::Duration::days(1);
+    let mut tx = store.begin_holds().await.expect("begin");
+    let released = store
+        .release_hold(tx.as_mut(), open, " case closed ", later)
+        .await
+        .expect("release")
+        .expect("an active hold is released");
+    assert_eq!(released.released_at, Some(later));
+    assert_eq!(released.release_note.as_deref(), Some("case closed"));
+    assert_eq!(
+        store
+            .release_hold(tx.as_mut(), open, "again", later)
+            .await
+            .expect("release"),
+        None,
+        "a hold is released once"
+    );
+    store.commit_holds(tx).await.expect("commit");
+    assert_eq!(
+        ids(store
+            .active_holds(&subject("s1"), later)
+            .await
+            .expect("active")),
+        vec![fixed]
+    );
+    let kept = store
+        .hold(open)
+        .await
+        .expect("hold")
+        .expect("a released hold is kept");
+    assert_eq!(kept.released_at, Some(later));
+    assert_eq!(store.hold(HoldId::new()).await.expect("hold"), None);
+
+    let mut tx = store.begin_holds().await.expect("begin");
+    assert!(matches!(
+        store
+            .place_hold(
+                tx.as_mut(),
+                &NewHold {
+                    until: Some(t0()),
+                    ..new_hold("s1", None)
+                },
+                t0()
+            )
+            .await,
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        store.release_hold(tx.as_mut(), fixed, " ", later).await,
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+/// The exemptions an erasure records replace an earlier attempt's, each is in the job's trail,
+/// and an attempt that lost its lease records nothing.
+pub async fn exemptions_replace_and_leave_a_trail<S>(store: &S)
+where
+    S: JobStore + AuditStore + LegalHoldStore + ?Sized,
+{
+    let created = new_job(JobKind::Erase, "s1", None);
+    let job = created.id;
+    store.create_job(created, t0()).await.expect("create");
+    let hold = place(store, &new_hold("s1", Some(&["invoices", "orders"])), t0()).await;
+    let exemption = |section: &str| Exemption {
+        section: section.to_owned(),
+        hold,
+        basis: HoldBasis::LegalObligation,
+    };
+    let first = claim(store, t0()).await;
+    assert!(
+        store
+            .record_exemptions(
+                first.id,
+                first.lease,
+                &[exemption("orders"), exemption("invoices")],
+                t0()
+            )
+            .await
+            .expect("record")
+    );
+    // The lease expires and another attempt takes the plan over.
+    let later = t0() + time::Duration::minutes(1);
+    store.reap(later).await.expect("reap");
+    let second = claim(store, later).await;
+    assert_eq!(second.id, first.id);
+    assert!(
+        store
+            .record_exemptions(second.id, second.lease, &[exemption("invoices")], later)
+            .await
+            .expect("record again")
+    );
+    assert!(
+        !store
+            .record_exemptions(first.id, first.lease, &[exemption("orders")], later)
+            .await
+            .expect("stale record"),
+        "the lost lease records nothing"
+    );
+    assert_eq!(
+        store.exemptions(job).await.expect("exemptions"),
+        vec![exemption("invoices")],
+        "the current attempt's exemptions"
+    );
+    assert_eq!(
+        store.exemptions(JobId::new()).await.expect("exemptions"),
+        Vec::new(),
+        "no exemptions for an unknown job"
+    );
+    assert!(
+        !store
+            .record_exemptions(TaskId::new(), LeaseId::new(), &[], t0())
+            .await
+            .expect("unknown task"),
+        "an unknown task records nothing"
+    );
+
+    let exempted = |section: &str| AuditAction::SectionExempted {
+        section: section.to_owned(),
+        hold,
+        basis: HoldBasis::LegalObligation,
+    };
+    let events = vec![
+        (
+            t0(),
+            AuditAction::JobCreated {
+                kind: JobKind::Erase,
+                deadline: None,
+                region: None,
+            },
+        ),
+        (
+            t0(),
+            AuditAction::JobStatus {
+                kind: Some(JobKind::Erase),
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+                error: None,
+            },
+        ),
+        (t0(), exempted("invoices")),
+        (t0(), exempted("orders")),
+        (later, exempted("invoices")),
+    ];
+    assert_eq!(trail(store, job).await, expected(events));
+}
+
 /// Generates a `#[tokio::test]` per [`JobStore`](tabula_core::JobStore) check in
 /// [`stores`](crate::stores). The argument is an expression, evaluated once per test, that
 /// yields a fresh, empty store; it may `.await`.
@@ -2025,6 +2273,22 @@ macro_rules! section_catalog_conformance {
             a_section_registers_and_refreshes,
             a_registration_is_refused_by_owner_and_version,
             an_unseen_section_goes_and_comes_back
+        );
+    };
+}
+
+/// Generates a `#[tokio::test]` per [`LegalHoldStore`](tabula_core::LegalHoldStore) check in
+/// [`stores`](crate::stores).
+///
+/// The store must also implement [`JobStore`] and [`AuditStore`]. The argument is an expression,
+/// evaluated once per test, that yields a fresh, empty store; it may `.await`.
+#[macro_export]
+macro_rules! legal_hold_conformance {
+    ($fresh:expr) => {
+        $crate::job_store_conformance!(@each $fresh;
+            a_hold_keeps_data_until_its_end,
+            a_hold_is_released_once,
+            exemptions_replace_and_leave_a_trail
         );
     };
 }

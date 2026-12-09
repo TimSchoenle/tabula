@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 
 use crate::artifact::PurgeReason;
 use crate::id::{ArtifactId, JobId, TenantId};
+use crate::legal_hold::{HoldBasis, HoldId};
 use crate::model::{JobKind, JobStatus, TaskPhase};
 use crate::placement::Region;
 use crate::restriction::{Purpose, RestrictionBasis, RestrictionId};
@@ -27,10 +28,10 @@ pub struct AuditEvent {
     /// Position in the store's trail, from 1, rising with every event. Within one job, events
     /// recorded by one change share their time, and `seq` orders them.
     pub seq: u64,
-    /// The job the event belongs to; `None` for a restriction's event, which names the
-    /// restriction in its detail.
+    /// The job the event belongs to; `None` for a restriction's or a legal hold's event, which
+    /// names the restriction or the hold in its detail.
     pub job: Option<JobId>,
-    /// The job's or the restriction's tenant.
+    /// The tenant of the job, the restriction or the hold.
     pub tenant: TenantId,
     /// When the change happened, by the clock the store was given.
     #[serde(with = "time::serde::rfc3339")]
@@ -192,6 +193,35 @@ pub enum AuditAction {
         /// Its purpose.
         purpose: Purpose,
     },
+    /// An erasure left a section in place for a legal hold.
+    #[serde(rename = "section.exempted")]
+    SectionExempted {
+        /// The section.
+        section: String,
+        /// The hold that keeps it.
+        hold: HoldId,
+        /// The hold's ground.
+        basis: HoldBasis,
+    },
+    /// A legal hold was placed.
+    #[serde(rename = "hold.placed")]
+    HoldPlaced {
+        /// The hold.
+        hold: HoldId,
+        /// Its ground.
+        basis: HoldBasis,
+        /// The sections it keeps; `None` for all.
+        sections: Option<Vec<String>>,
+        /// When it ends by itself, if it has a fixed end.
+        #[serde(with = "time::serde::rfc3339::option")]
+        until: Option<OffsetDateTime>,
+    },
+    /// A legal hold was released.
+    #[serde(rename = "hold.released")]
+    HoldReleased {
+        /// The hold.
+        hold: HoldId,
+    },
 }
 
 impl AuditAction {
@@ -213,6 +243,9 @@ impl AuditAction {
             Self::RestrictionUpgraded { .. } => "restriction.upgraded",
             Self::RestrictionLiftScheduled { .. } => "restriction.lift_scheduled",
             Self::RestrictionLifted { .. } => "restriction.lifted",
+            Self::SectionExempted { .. } => "section.exempted",
+            Self::HoldPlaced { .. } => "hold.placed",
+            Self::HoldReleased { .. } => "hold.released",
         }
     }
 
@@ -224,6 +257,15 @@ impl AuditAction {
             | Self::RestrictionUpgraded { restriction, .. }
             | Self::RestrictionLiftScheduled { restriction, .. }
             | Self::RestrictionLifted { restriction, .. } => Some(*restriction),
+            _ => None,
+        }
+    }
+
+    /// The legal hold the event is about, for a hold's event.
+    #[must_use]
+    pub const fn hold(&self) -> Option<HoldId> {
+        match self {
+            Self::HoldPlaced { hold, .. } | Self::HoldReleased { hold } => Some(*hold),
             _ => None,
         }
     }

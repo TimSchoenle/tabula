@@ -16,6 +16,7 @@ pub mod fanout;
 pub mod id;
 pub mod keys;
 pub mod ledger;
+pub mod legal_hold;
 pub mod model;
 pub mod namespace;
 pub mod placement;
@@ -61,6 +62,10 @@ pub use keys::{KeyError, KeyProvider, WrappedKey};
 pub use ledger::{
     InvalidSubjectDigest, LedgerEntry, LedgerKey, MIN_LEDGER_KEY_BYTES, ShortLedgerKey,
     SubjectDigest,
+};
+pub use legal_hold::{
+    Exemption, HoldBasis, HoldId, LegalHold, LegalHoldStore, MAX_HOLD_TEXT, NewHold,
+    checked_hold_text,
 };
 pub use model::{JobKind, JobStatus, Partition, TaskClass, TaskPhase, TaskStatus};
 pub use namespace::{

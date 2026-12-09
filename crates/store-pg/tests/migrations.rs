@@ -130,6 +130,14 @@ const APPLIED: &[(i64, &str)] = &[
         31,
         "afe204775210ffa9d09e8e624479f24fe2f63049563b5b9e38806bd287df30a14cc7b829e7271bac83bb882d0837ebbe",
     ),
+    (
+        32,
+        "221e4af4f7e816bd288fe90d484c16698941ad04326a0c2757632a99af520b068acb65c18713a5c493f46286a48503ba",
+    ),
+    (
+        33,
+        "c2e101e25cb7ed939ace734eb8beccd756b437bde22da20e6b26d75c34c6a8fbc08200ade6b776add30ec56a604b4a59",
+    ),
 ];
 
 fn hex(bytes: &[u8]) -> String {

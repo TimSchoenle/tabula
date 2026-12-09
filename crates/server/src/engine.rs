@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use tabula_archive::{ArchiveConfig, ArchiveJob, Terms};
 use tabula_core::{
     BlobStores, CatalogEntry, ClaimedTask, Clock, GonePolicy, JobPart, JobStore, KeyProvider,
-    LedgerKey, NewArtifact, SectionCatalog, SectionError, SectionRegistry, SectionSpec,
-    SubjectResolver, WorkerProfile,
+    LedgerKey, LegalHoldStore, NewArtifact, SectionCatalog, SectionError, SectionRegistry,
+    SectionSpec, SubjectResolver, WorkerProfile,
 };
 use tabula_runtime::{ExternalFinalizer, Finisher, PlanGate, RuntimeConfig, Worker};
 use tokio::sync::Notify;
@@ -138,6 +138,9 @@ pub struct EngineParts {
     pub ledger: Option<Arc<LedgerKey>>,
     /// Finds identifiers the job did not bring, when set.
     pub resolver: Option<Arc<dyn SubjectResolver>>,
+    /// The legal holds erasures honour, when set; see
+    /// [`Worker::with_legal_holds`](tabula_runtime::Worker::with_legal_holds).
+    pub holds: Option<Arc<dyn LegalHoldStore>>,
 }
 
 /// Tuning for [`Engine`].
@@ -389,6 +392,9 @@ impl Engine {
         }
         if let Some(resolver) = &p.resolver {
             engine = engine.with_resolver(Arc::clone(resolver));
+        }
+        if let Some(holds) = &p.holds {
+            engine = engine.with_legal_holds(Arc::clone(holds));
         }
         spawn(&mut workers, engine, stop.clone(), "engine");
         if !registries.gone_classes.is_empty() {

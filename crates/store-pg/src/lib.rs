@@ -21,6 +21,7 @@ mod audit;
 mod catalog;
 mod export;
 mod ledger;
+mod legal_holds;
 mod outbox;
 mod restrictions;
 
@@ -71,6 +72,7 @@ pub struct PgStoreTx {
 enum TxRole {
     Finalize,
     Restriction,
+    Hold,
 }
 
 impl StoreTx for PgStoreTx {
@@ -139,8 +141,13 @@ impl PgJobStore {
         }
         if store_tx.role != role {
             return Err(corrupt(match role {
-                TxRole::Finalize => "a restriction transaction cannot commit a finalize",
-                TxRole::Restriction => "a finalize transaction commits through JobStore::commit",
+                TxRole::Finalize => "only a finalize transaction commits through JobStore::commit",
+                TxRole::Restriction => {
+                    "only a restriction transaction commits through RestrictionStore::commit"
+                }
+                TxRole::Hold => {
+                    "only a hold transaction commits through LegalHoldStore::commit_holds"
+                }
             }));
         }
         Ok(*store_tx)

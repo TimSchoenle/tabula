@@ -110,6 +110,10 @@ and the database. Either reads everything the process can, by design.
   make.
 - A database restore rolls back the erasure ledger; the blob copy outlives it, and
   `reapply_erasures` queues erasures again for every subject it matches.
+- The restore rolls back legal holds too, and the blob ledger does not record them. The
+  re-queued erasures plan from the restored holds, so a hold placed after the backup keeps
+  nothing unless it is placed again before `reapply_erasures` runs. The host has each one as a
+  `hold.placed` event (webhook or audit export).
 
 ### Key compromise and rotation
 

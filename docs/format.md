@@ -174,8 +174,8 @@ so no pair of tenant and id digests like another. The subject id itself is store
 ## Audit events
 
 `tabula.job_events` holds one row per audited change: `seq` (rising), `tenant_id`, `job_id`
-(null for a restriction's event), `at`, `action` and `detail` (JSONB). Triggers on `jobs`,
-`tasks`, `artifacts` and `processing_restrictions` write it in the transaction of the change; no
+(null for a restriction's or a legal hold's event), `at`, `action` and `detail` (JSONB). Triggers on `jobs`,
+`tasks`, `artifacts`, `processing_restrictions`, `legal_holds` and `erasure_exemptions` write it in the transaction of the change; no
 foreign key ties it to the rows it describes. Actions and their detail keys:
 
 | `action` | `detail` |
@@ -194,6 +194,9 @@ foreign key ties it to the rows it describes. Actions and their detail keys:
 | `restriction.upgraded` | `restriction`, `purpose`, `basis` (now `objection`) |
 | `restriction.lift_scheduled` | `restriction`, `purpose`, `due` |
 | `restriction.lifted` | `restriction`, `purpose` |
+| `section.exempted` | `section`, `hold`, `basis` |
+| `hold.placed` | `hold`, `basis`, `sections` (`null` for all), `until` |
+| `hold.released` | `hold` |
 
 Times are RFC 3339 strings. `AuditEvent` serializes as `{"seq", "job", "tenant", "at",
 "action", "detail"}`.
