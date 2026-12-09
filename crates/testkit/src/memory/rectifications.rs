@@ -241,9 +241,16 @@ impl RectificationStore for MemoryStore {
         if names.windows(2).any(|w| w[0] == w[1]) {
             return Err(corrupt("a recipient is named twice"));
         }
+        // Only the ids of the notices this cause already owes, by recipient.
         let (tenant, committed) = {
             let state = self.lock()?;
-            (state.tenant_of(cause), state.notices.clone())
+            let owed: BTreeMap<RecipientId, NoticeId> = state
+                .notices
+                .values()
+                .filter(|n| n.cause == cause)
+                .map(|n| (n.recipient.clone(), n.id))
+                .collect();
+            (state.tenant_of(cause), owed)
         };
         let tx = self.own_notice_tx(tx)?;
         let tenant = match tenant {
@@ -271,9 +278,9 @@ impl RectificationStore for MemoryStore {
                 .notices
                 .values()
                 .map(|(_, row)| row)
-                .chain(committed.values())
                 .find(|n| owed(n))
-                .map(|n| n.id);
+                .map(|n| n.id)
+                .or_else(|| committed.get(recipient).copied());
             let id = if let Some(id) = existing {
                 id
             } else {
