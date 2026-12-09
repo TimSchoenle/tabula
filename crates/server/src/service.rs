@@ -429,6 +429,7 @@ impl TaskApi {
             only,
             cursor: after,
             synced: after.is_some(),
+            caught_up: false,
             pending: std::collections::VecDeque::new(),
             poll: self.config.restriction_poll,
             shutdown: self.shutdown.clone(),
@@ -444,7 +445,10 @@ struct WatchState {
     scope: Scope,
     only: Option<TenantId>,
     cursor: Option<RestrictionCursor>,
+    /// Past the snapshot: lifts are news. A resumed stream starts here.
     synced: bool,
+    /// The `synced` marker was sent: the reader holds every change up to the feed's head.
+    caught_up: bool,
     pending: std::collections::VecDeque<pb::WatchRestrictionsResponse>,
     poll: Duration,
     shutdown: CancellationToken,
@@ -494,9 +498,12 @@ impl WatchState {
                     synced: false,
                 });
             }
+            // Sent once per stream, a resumed one too: it tells the reader the replay of what
+            // it missed is over, so its copy is current again.
             let caught_up = !full && !page.held_back;
-            if caught_up && !self.synced {
+            if caught_up && !self.caught_up {
                 self.synced = true;
+                self.caught_up = true;
                 self.pending.push_back(pb::WatchRestrictionsResponse {
                     cursor: self.cursor.map_or_else(String::new, |c| c.to_string()),
                     restriction: None,

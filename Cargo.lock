@@ -3461,6 +3461,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabula-remote"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "futures",
+ "jsonwebtoken",
+ "prost-types",
+ "secrecy",
+ "serde_json",
+ "tabula-archive",
+ "tabula-core",
+ "tabula-proto",
+ "tabula-runtime",
+ "tabula-server",
+ "tabula-testkit",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tabula-runtime"
 version = "0.1.0"
 dependencies = [

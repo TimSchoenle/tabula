@@ -331,6 +331,7 @@ message WatchRestrictionsResponse {
   // Position after this message; resume from it.
   string cursor = 1;
   Restriction restriction = 2;
-  // True on the message that ends the snapshot, which carries no restriction.
+  // True on the one message that says the stream has caught up: it ends the snapshot, or
+  // the replay of the changes a resumed stream missed. It carries no restriction.
   bool synced = 3;
 }

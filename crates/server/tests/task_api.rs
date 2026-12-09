@@ -563,6 +563,15 @@ async fn a_snapshot_leaves_out_lifted_restrictions_and_its_cursor_resumes() {
         "a lifted restriction is not in the snapshot"
     );
     assert_ne!(first.cursor, "", "the cursor moved past the lift");
+
+    // A resumed stream says when its replay is over too, here at once: nothing was missed.
+    let mut resumed = watch(Some(first.cursor.clone()))
+        .await
+        .expect("watch")
+        .into_inner();
+    let caught_up = resumed.next().await.expect("a message").expect("ok");
+    assert!(caught_up.synced && caught_up.restriction.is_none());
+    assert_eq!(caught_up.cursor, first.cursor);
 }
 
 /// A graceful shutdown waits for open streams, so a restriction stream must end on its own.

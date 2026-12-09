@@ -44,6 +44,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-axum` | an axum router for a subject's requests (export, status, cancel, tickets, download) with its OpenAPI 3.1 document | HTTP |
 | `tabula-proto` | the task API contract (`tabula.task.v1`): protobuf types and the tonic client and server, generated and committed | gRPC |
 | `tabula-server` | the task API for remote workers (`tabula.task.v1`), with ServiceAccount and OIDC token checks and per-principal scopes | gRPC |
+| `tabula-remote` | serving sections from another service: the worker that claims their tasks from `tabula-server`, and a local copy of restrictions | gRPC |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -415,6 +416,12 @@ configuration: the task API, an engine that rebuilds its workers from the sectio
 (remote sections become proxies in `svc.<name>`, a section whose service neither claims nor
 registers for `engine.gone_after` is marked gone and its jobs fail or skip it), the sweeper, and
 optionally the request API for host backends. Replicas share only Postgres and the blob stores.
+
+A Rust service serves its sections with `tabula-remote`: the same `Section` and
+`SectionEraser` it would compile into an embedded host, wrapped in a `RemoteSection` with a
+version and run by `RemoteWorker`, which registers them, claims their tasks, streams rows in
+batches and settles. `Restrictions` keeps a local copy of the restrictions the service may
+watch. See [crates/remote/README.md](crates/remote/README.md).
 
 ### Configuration
 

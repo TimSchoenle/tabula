@@ -1,0 +1,44 @@
+[package]
+name = "tabula-remote"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Serve tabula sections from another service: a worker that claims their tasks from tabula-server, and a local view of processing restrictions."
+# Not on crates.io until 1.0; consumers depend on a git tag.
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+prost-types = "0.14"
+secrecy = { workspace = true }
+serde_json = { workspace = true }
+tabula-core = { path = "../core" }
+tabula-proto = { path = "../proto" }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "fs"] }
+tokio-util = { workspace = true }
+# A client over `Channel`: the host builds the channel (TLS, keepalive) and hands it over.
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+serde_json = { workspace = true }
+tabula-archive = { path = "../archive" }
+tabula-runtime = { path = "../runtime" }
+tabula-server = { path = "../server" }
+tabula-testkit = { path = "../testkit" }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "server", "router"] }
+
+[lints]
+workspace = true
