@@ -18,6 +18,7 @@
 
 mod artifacts;
 mod audit;
+mod catalog;
 mod export;
 mod ledger;
 mod outbox;

@@ -5,7 +5,8 @@
 //! [`RestrictionStore`](tabula_core::RestrictionStore) with the semantics `tabula-store-pg` has:
 //! the same phase transitions, leases, retries, deferrals, erase levels, blob sweeps, purges,
 //! tickets, erasure ledger, deadlines, restrictions and audit trail
-//! ([`tabula_core::AuditStore`]). [`MemoryBlobStore`] implements [`tabula_core::BlobStore`].
+//! ([`tabula_core::AuditStore`]), and the section catalog ([`tabula_core::SectionCatalog`]).
+//! [`MemoryBlobStore`] implements [`tabula_core::BlobStore`].
 //!
 //! Every call holds one lock for its whole effect, so calls are serialisable, as the Postgres
 //! store's transactions are. Nothing survives the process, and nothing is shared between two
@@ -14,6 +15,7 @@
 mod artifacts;
 mod audit;
 mod blob;
+mod catalog;
 mod outbox;
 mod restrictions;
 
@@ -226,6 +228,8 @@ struct State {
     cursors: HashMap<String, u64>,
     held_endpoints: std::collections::HashSet<String>,
     retries: BTreeMap<(String, u64), outbox::Deferred>,
+    /// The section catalog, by name.
+    sections: BTreeMap<String, tabula_core::CatalogEntry>,
 }
 
 #[derive(Debug)]
