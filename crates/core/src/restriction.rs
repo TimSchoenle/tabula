@@ -275,8 +275,14 @@ pub trait RestrictionStore: Send + Sync {
         at: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError>;
 
-    /// Lifts every restriction whose scheduled lift is due at `now`, and returns them.
-    async fn lift_due(&self, now: OffsetDateTime) -> Result<Vec<Restriction>, StoreError>;
+    /// Lifts up to `limit` restrictions whose scheduled lift is due at `now`, soonest due
+    /// first, and returns them. Fewer than `limit` means none is left due; call it again
+    /// otherwise. A restriction another process is lifting is skipped.
+    async fn lift_due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<Restriction>, StoreError>;
 
     /// Lifts a restriction in force at once, recording why. `None` when it does not exist or was
     /// already lifted. A host that must inform the subject first uses [`Self::schedule_lift`].

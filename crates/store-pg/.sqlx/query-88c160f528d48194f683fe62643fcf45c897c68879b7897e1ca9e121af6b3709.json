@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE tabula.processing_restrictions SET lifted_at = lift_due_at, changed_at = lift_due_at WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
+  "query": "UPDATE tabula.processing_restrictions SET lifted_at = lift_due_at, changed_at = lift_due_at WHERE id IN ( SELECT id FROM tabula.processing_restrictions WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 ORDER BY lift_due_at, id LIMIT $2 FOR UPDATE SKIP LOCKED ) RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
   "describe": {
     "columns": [
       {
@@ -116,7 +116,8 @@
     ],
     "parameters": {
       "Left": [
-        "Timestamptz"
+        "Timestamptz",
+        "Int8"
       ]
     },
     "nullable": [
@@ -132,5 +133,5 @@
       true
     ]
   },
-  "hash": "5a2fb44879f01bb20ba42a9ac2a6157e47622ae8a7d99eb474c56de0d981c3ce"
+  "hash": "88c160f528d48194f683fe62643fcf45c897c68879b7897e1ca9e121af6b3709"
 }

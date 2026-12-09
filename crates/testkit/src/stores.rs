@@ -638,13 +638,13 @@ pub async fn a_scheduled_lift_waits_until_due<S: RestrictionStore + ?Sized>(stor
     drop(tx);
 
     let early = store
-        .lift_due(due - time::Duration::SECOND)
+        .lift_due(due - time::Duration::SECOND, 10)
         .await
         .expect("lift due");
     assert_eq!(early, Vec::<Restriction>::new());
     assert_eq!(store.active_for(&s5).await.expect("active").len(), 1);
     let lifted = store
-        .lift_due(due + time::Duration::DAY)
+        .lift_due(due + time::Duration::DAY, 10)
         .await
         .expect("lift due");
     assert_eq!(lifted.len(), 1);
@@ -653,6 +653,36 @@ pub async fn a_scheduled_lift_waits_until_due<S: RestrictionStore + ?Sized>(stor
         store.active_for(&s5).await.expect("active"),
         Vec::<Restriction>::new()
     );
+}
+
+/// Due lifts come a batch at a time, soonest due first.
+pub async fn due_lifts_come_in_batches<S: RestrictionStore + ?Sized>(store: &S) {
+    let mut scheduled = Vec::new();
+    for (n, days) in [(1, 3), (2, 1), (3, 2)] {
+        let id = restrict(
+            store,
+            &new_restriction(&format!("b{n}"), "notify.push", RestrictionBasis::Restriction),
+        )
+        .await;
+        let due = t0() + time::Duration::days(days);
+        let mut tx = store.begin().await.expect("begin");
+        store
+            .schedule_lift(tx.as_mut(), id, "resolved", due, t0())
+            .await
+            .expect("schedule")
+            .expect("in force");
+        store.commit(tx).await.expect("commit");
+        scheduled.push((due, id));
+    }
+    scheduled.sort();
+    let later = t0() + time::Duration::days(7);
+    let first = store.lift_due(later, 2).await.expect("lift due");
+    let ids = |lifted: &[Restriction]| lifted.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(&first), [scheduled[0].1, scheduled[1].1]);
+    let rest = store.lift_due(later, 2).await.expect("lift due");
+    assert_eq!(ids(&rest), [scheduled[2].1]);
+    let none = store.lift_due(later, 2).await.expect("lift due");
+    assert_eq!(none, Vec::<Restriction>::new());
 }
 
 /// An objection over a restriction with a scheduled lift withdraws the lift.
@@ -686,7 +716,7 @@ pub async fn an_objection_withdraws_a_scheduled_lift<S: RestrictionStore + ?Size
     assert_eq!(restriction.lift_due_at, None);
     assert_eq!(restriction.lift_note, None);
     let lifted = store
-        .lift_due(t0() + time::Duration::DAY * 2)
+        .lift_due(t0() + time::Duration::DAY * 2, 10)
         .await
         .expect("lift due");
     assert!(lifted.is_empty(), "the withdrawn lift still ran");
@@ -2608,6 +2638,7 @@ macro_rules! restriction_store_conformance {
             a_lift_ends_a_restriction_once,
             an_uncommitted_restriction_is_not_in_force,
             a_scheduled_lift_waits_until_due,
+            due_lifts_come_in_batches,
             an_objection_withdraws_a_scheduled_lift,
             a_lift_and_a_new_restriction_commit_together,
             restrictions_are_kept_per_tenant,
