@@ -12,4 +12,4 @@ disallowed-methods = [
 ]
 
 # Product names written as such in docs; `..` keeps clippy's defaults.
-doc-valid-idents = ["OpenAPI", ".."]
+doc-valid-idents = ["OpenAPI", "ServiceAccount", "TokenReview", "ClusterRole", ".."]

@@ -26,6 +26,8 @@ how to report a failure of anything below.
 - **Two engine processes racing**: a worker that lost its lease, a sweeper and a worker, two
   replicas after a partition.
 - **An operator** rotating keys, restoring a backup, or moving to a new release.
+- **A remote worker** (server mode): a service that serves some sections through the task API,
+  possibly compromised, possibly holding another service's stolen token.
 
 Out of scope: an attacker with code execution in a worker or API process, or with both the KEKs
 and the database. Either reads everything the process can, by design.
@@ -130,6 +132,26 @@ and the database. Either reads everything the process can, by design.
 - Job rows keep the subject reference and identifiers for the life of the job record; the host
   decides how long finished jobs are kept.
 
+### A remote worker overreaching (server mode)
+
+- Every call to `tabula-server`'s task API carries a JWT, checked against the issuer's keys or
+  by a Kubernetes `TokenReview`. A token alone grants nothing: the principal it proves needs a
+  scope naming its sections, and a section has one owner.
+- A worker registers and claims only its own sections (`svc.<name>`), so it is never handed
+  another section's identifiers. Workers serve every tenant of their sections; the tenant
+  scope limits only which restrictions a worker may watch.
+- Lease tokens are sealed with AES-256-GCM under a key the replicas share, with the principal
+  as associated data: a worker cannot read or change one, and another principal cannot use a
+  stolen one. The store's lease still fences every settle.
+- Workers never hold keys: the server seals the rows they send with the job's part key, so a
+  compromised worker cannot read other sections' parts or volumes. Through the API it still
+  reads the subject ids and identifiers of its own sections' tasks, and from
+  `WatchRestrictions` the subject ids and purposes of every restriction in its tenant scope,
+  which is every tenant unless the scope names some: narrow the tenant scope to narrow that. Rows must be JSON objects
+  within size limits; a planned row-schema check is not enforced yet.
+- Failure messages are capped and scrubbed of the task's subject id and identifier before they
+  reach `last_error`.
+
 ## What the host must do
 
 - Keep KEKs out of the database and its backups, and give the API process the ring only if it
@@ -145,6 +167,9 @@ and the database. Either reads everything the process can, by design.
   `tabula-axum` carries the ticket in the download path: keep that path out of access logs, or
   accept that a logged ticket is already spent or expires within `RequestPolicy::ticket_ttl`.
 - Review sections for logging of row data, and run the conformance kit against them.
+- In server mode, keep the lease token key secret and the same on every replica, give each
+  service its own ServiceAccount (shared tokens are not supported), and expose the task API
+  only to the services that need it.
 
 ## Known gaps
 

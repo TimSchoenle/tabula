@@ -350,6 +350,7 @@ jobs:
           - -p tabula-http --features reqwest
           - -p tabula-axum
           - -p tabula-proto
+          - -p tabula-server
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -508,10 +509,10 @@ jobs:
           # Outside this checkout, so it would build on the runner's default toolchain.
           cp rust-toolchain.toml "${RUNNER_TEMP}/consumer/"
           cd "${RUNNER_TEMP}/consumer"
-          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive tabula-testkit tabula-http tabula-axum tabula-proto; do
+          for crate in tabula-core tabula-store-pg tabula-blob tabula-runtime tabula-archive tabula-testkit tabula-http tabula-axum tabula-proto tabula-server; do
             cargo add "$crate" --git "file://${GITHUB_WORKSPACE}"
           done
-          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\nuse tabula_http as _;\nuse tabula_axum as _;\nuse tabula_proto as _;\n\nfn main() {}\n' > src/main.rs
+          printf 'use tabula_core as _;\nuse tabula_store_pg as _;\nuse tabula_blob as _;\nuse tabula_runtime as _;\nuse tabula_archive as _;\nuse tabula_testkit as _;\nuse tabula_http as _;\nuse tabula_axum as _;\nuse tabula_proto as _;\nuse tabula_server as _;\n\nfn main() {}\n' > src/main.rs
           cargo build
 
   # The settings types behind the `serde` and `describe` features, and `examples/terrace/`, a

@@ -39,7 +39,8 @@ deny = [
 # stopped matching. `base64` 0.22 comes with sqlx and testcontainers, the 0.10 `digest` /
 # `crypto-common` line with `crc-fast` under object_store's S3 client; `getrandom`, `hashbrown`,
 # `syn` and `windows-sys` are the usual splits. `foldhash` and `prettyplease` split under the
-# protobuf code generator, which only the `xtask` runs.
+# protobuf code generator, which only the `xtask` runs. `untrusted` 0.7 comes with aws-lc-rs's
+# ring-compatible signature API, which jsonwebtoken uses, next to ring's 0.9.
 skip = [
     { crate = "base64" },
     { crate = "crypto-common" },
@@ -49,6 +50,7 @@ skip = [
     { crate = "hashbrown" },
     { crate = "prettyplease" },
     { crate = "syn" },
+    { crate = "untrusted" },
     { crate = "windows-sys" },
 ]
 
