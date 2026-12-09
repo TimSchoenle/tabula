@@ -701,7 +701,8 @@ jobs:
           output="$(docker run --rm tabula-server:test 2>&1 || true)"
           printf '%s\n' "${output}"
           printf '%s' "${output}" | grep -q 'cannot load the configuration'
-          output="$(docker run --rm --entrypoint tabula-admin tabula-server:test 2>&1 || true)"
+          # A valid command: tabula-admin rejects bad arguments before it loads the configuration.
+          output="$(docker run --rm --entrypoint tabula-admin tabula-server:test sections list 2>&1 || true)"
           printf '%s\n' "${output}"
           printf '%s' "${output}" | grep -q '^cannot load the configuration: '
       - name: Check the image
