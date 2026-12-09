@@ -244,9 +244,11 @@ returns the notice already owed. The host then settles each notice with `settle_
 `pending_notices(tenant, after, limit)` pages through the notices still open.
 
 Writes take a `StoreTx` from `begin_notices()`, so a correction and its record commit together.
-`rectification.recorded` and `notice.required` are published as events: a webhook endpoint per
-recipient, filtered to `notice.required`, can deliver the notices. Notices and events name the
-recipient and the cause, never the subject; an erasure's notices are in its job's trail too.
+`rectification.recorded` and `notice.required` are published as events. An endpoint filter
+selects event kinds and tenants, not recipients: every endpoint filtered to `notice.required`
+receives every recipient's notices, so deliver them to a receiver of the host's that routes each
+by its `recipient`, not to the recipients directly. Notices and events name the recipient and
+the cause, never the subject; an erasure's notices are in its job's trail too.
 
 ### Subject identifiers and the erasure ledger
 

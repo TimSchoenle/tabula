@@ -124,7 +124,9 @@ Releases whose migrations need more than that:
   data. The migrations themselves write no events.
 - Migrations 0034 and 0035 (rectifications and notices): the same for `rectification.recorded`,
   `notice.required` and `notice.settled`. Stop the previous release's dispatchers before the
-  host records a rectification or asks for a notice through the new release.
+  host records a rectification or asks for a notice through the new release. Older workers'
+  erasures do not delete a subject's rectifications when they finish, so drain them (below)
+  before the first rectification is recorded.
 
 To drain: stop the old workers' claims (scale them to zero or stop their claim loop), wait for
 their leases to expire or their tasks to settle, then start the new release. Running tasks of a

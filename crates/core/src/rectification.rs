@@ -84,10 +84,11 @@ uuid_id!(
 #[serde(try_from = "String", into = "String")]
 pub struct RecipientId(String);
 
-/// Error returned for a recipient id outside `[a-z0-9_-]{1,64}`.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("recipient id {0:?} must be 1 to 64 of [a-z0-9_-]")]
-pub struct InvalidRecipientId(String);
+/// Error returned for a recipient id outside `[a-z0-9_-]{1,64}`. It does not carry the
+/// rejected text, which may be personal data (an email address given by mistake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a recipient id must be 1 to 64 of [a-z0-9_-]")]
+pub struct InvalidRecipientId;
 
 impl RecipientId {
     /// Checks and wraps a recipient id.
@@ -103,7 +104,7 @@ impl RecipientId {
         if valid {
             Ok(Self(id))
         } else {
-            Err(InvalidRecipientId(id))
+            Err(InvalidRecipientId)
         }
     }
 
@@ -478,6 +479,11 @@ mod tests {
         for bad in ["", "Upper", "a.b", &"x".repeat(65)] {
             assert!(RecipientId::new(bad).is_err(), "{bad:?}");
         }
+        let err = RecipientId::new("alice@example.com").expect_err("refused");
+        assert!(
+            !format!("{err} {err:?}").contains("alice"),
+            "the rejected text stays out of the error"
+        );
     }
 
     #[test]
