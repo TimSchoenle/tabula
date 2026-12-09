@@ -273,13 +273,20 @@ pub enum RegisterRefusal {
         /// The registered version.
         version: u32,
     },
+    /// The name cannot be a task class segment.
+    #[error(transparent)]
+    InvalidName(#[from] InvalidSectionName),
+    /// The timeout is not a whole number of milliseconds, the precision the catalog stores.
+    #[error("a section timeout must be a whole number of milliseconds")]
+    TimeoutPrecision,
 }
 
 /// The registration rule every [`SectionCatalog`] applies: what `registration` makes of
 /// `current`.
 ///
 /// A new section, a higher version, or the same version with a compatible change is accepted;
-/// a gone section comes back live.
+/// a gone section comes back live. The name must be a valid section name and the timeout a
+/// whole number of milliseconds, whoever built the spec. A newer sighting is kept.
 ///
 /// # Errors
 /// The [`RegisterRefusal`] that refuses it.
@@ -288,6 +295,14 @@ pub fn apply_registration(
     registration: Registration,
     now: OffsetDateTime,
 ) -> Result<CatalogEntry, RegisterRefusal> {
+    check_name(&registration.spec.name)?;
+    if registration
+        .spec
+        .timeout
+        .is_some_and(|t| t.subsec_nanos() % 1_000_000 != 0 || u64::try_from(t.as_millis()).is_err())
+    {
+        return Err(RegisterRefusal::TimeoutPrecision);
+    }
     let Some(current) = current else {
         return Ok(CatalogEntry::new(registration, now));
     };
@@ -303,6 +318,7 @@ pub fn apply_registration(
     }
     Ok(CatalogEntry {
         registered_at: current.registered_at,
+        last_seen: current.last_seen.max(now),
         ..CatalogEntry::new(registration, now)
     })
 }
@@ -447,5 +463,38 @@ mod tests {
         assert_eq!(json["timeout"], 1500);
         let back: SectionSpec = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, spec);
+    }
+
+    #[test]
+    fn registration_refuses_a_bad_name_and_a_sub_millisecond_timeout() {
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        let mut bad_name = registration(1, "a");
+        bad_name.spec.name = "Orders".to_owned();
+        assert_eq!(
+            apply_registration(None, bad_name, t0),
+            Err(RegisterRefusal::InvalidName(InvalidSectionName))
+        );
+        let mut fine = registration(1, "a");
+        fine.spec.timeout = Some(Duration::from_millis(1500));
+        assert!(apply_registration(None, fine, t0).is_ok());
+        let mut micros = registration(1, "a");
+        micros.spec.timeout = Some(Duration::from_micros(1500));
+        assert_eq!(
+            apply_registration(None, micros, t0),
+            Err(RegisterRefusal::TimeoutPrecision)
+        );
+    }
+
+    #[test]
+    fn a_late_registration_keeps_the_newer_sighting() {
+        let t0 = OffsetDateTime::UNIX_EPOCH;
+        let t2 = t0 + Duration::from_secs(120);
+        let mut current = apply_registration(None, registration(1, "a"), t0).expect("new");
+        current.last_seen = t2;
+        let again = apply_registration(Some(&current), registration(1, "a"), t0).expect("same");
+        assert_eq!(again.last_seen, t2);
+        let later = t2 + Duration::from_secs(1);
+        let newer = apply_registration(Some(&current), registration(2, "a"), later).expect("v2");
+        assert_eq!(newer.last_seen, later);
     }
 }
