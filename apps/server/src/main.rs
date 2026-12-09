@@ -24,7 +24,10 @@ use tabula_server::{
     JwtAuthenticator, JwtPolicy, TaskApi, TaskApiParts, TokenReviewAuthenticator,
     TraceContextLayer,
 };
-use tabula_server_app::{AuthSettings, Built, BuiltRequests, Config, loader};
+use tabula_server_app::{
+    AuthSettings, Built, BuiltRequests, Config, LOG_FORMAT_VAR, LOG_LEVEL_VAR, LogFormat,
+    TelemetrySettings, loader,
+};
 use tabula_store_pg::PgJobStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -38,19 +41,21 @@ const MAX_MESSAGE_BYTES: usize = 16 << 20;
 const KEY_WATCH: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // Loading reads files and the environment and logs nothing, so the subscriber goes up right
+    // after it, built from `telemetry`.
     let config: Config = match loader().load() {
         Ok(config) => config,
         Err(error) => {
+            install_bootstrap_logs();
             tracing::error!(%error, "cannot load the configuration");
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = install_logs(&config.telemetry) {
+        install_bootstrap_logs();
+        tracing::error!(%error, "invalid configuration");
+        return ExitCode::FAILURE;
+    }
     let built = match config.build() {
         Ok(built) => built,
         Err(error) => {
@@ -74,6 +79,47 @@ fn main() -> ExitCode {
             tracing::error!(%error, "tabula-server stopped");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Installs the subscriber described by `telemetry`.
+///
+/// # Errors
+/// A `log_level` that is not a filter directive; nothing is installed then.
+fn install_logs(telemetry: &TelemetrySettings) -> Result<(), String> {
+    let filter = EnvFilter::try_new(&telemetry.log_level).map_err(|e| {
+        format!(
+            "telemetry.log_level is not a filter directive: `{}`: {e}",
+            telemetry.log_level
+        )
+    })?;
+    init_logs(filter, telemetry.log_format);
+    Ok(())
+}
+
+/// Installs the subscriber that reports a configuration that could not be read or used: the
+/// defaults, overridden by the variables the loader derives for `telemetry.log_level` and
+/// `telemetry.log_format`. An override that does not parse is ignored rather than reported, so
+/// the report it would replace is not buried.
+fn install_bootstrap_logs() {
+    let defaults = TelemetrySettings::default();
+    let filter = std::env::var(LOG_LEVEL_VAR)
+        .ok()
+        .and_then(|level| EnvFilter::try_new(level).ok())
+        .unwrap_or_else(|| EnvFilter::new(&defaults.log_level));
+    let format = match std::env::var(LOG_FORMAT_VAR) {
+        Ok(format) if format.eq_ignore_ascii_case("plain") => LogFormat::Plain,
+        Ok(format) if format.eq_ignore_ascii_case("json") => LogFormat::Json,
+        _ => defaults.log_format,
+    };
+    init_logs(filter, format);
+}
+
+fn init_logs(filter: EnvFilter, format: LogFormat) {
+    let logs = tracing_subscriber::fmt().with_env_filter(filter);
+    match format {
+        LogFormat::Json => logs.json().init(),
+        LogFormat::Plain => logs.init(),
     }
 }
 
@@ -384,8 +430,8 @@ fn authenticator(settings: &AuthSettings) -> Result<Arc<dyn Authenticator>, Stri
     let source = HttpJwks::new(
         settings.issuer.clone(),
         settings.jwks_uri.clone(),
-        settings.ca_file.as_deref(),
-        settings.bearer_file.clone(),
+        settings.ca_path.as_deref(),
+        settings.bearer_token_path.clone(),
         settings.timeout,
     )
     .map_err(|e| format!("auth: {e}"))?;

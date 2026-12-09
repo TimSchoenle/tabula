@@ -39,6 +39,7 @@ jobs:
       bench: ${{ steps.paths.outputs.bench }}
       config: ${{ steps.paths.outputs.config }}
       proto: ${{ steps.paths.outputs.proto }}
+      image: ${{ steps.paths.outputs.image }}
       release: ${{ steps.release.outputs.release }}
     steps:
       - name: Harden Runner
@@ -83,7 +84,7 @@ jobs:
           RELEASE: ${{ steps.release.outputs.release }}
         run: |
           set -euo pipefail
-          areas=(rust deny sqlx fmt fuzz bench config proto)
+          areas=(rust deny sqlx fmt fuzz bench config proto image)
           declare -A hit
           if [ "$RELEASE" = "true" ]; then
             : # every area stays false
@@ -102,17 +103,22 @@ jobs:
                   hit[fuzz]=true; hit[fmt]=true ;;
                 bench/*)
                   hit[bench]=true; hit[fmt]=true ;;
-                examples/terrace/* | apps/server/*)
+                examples/terrace/*)
                   hit[config]=true; hit[fmt]=true ;;
+                apps/server/*)
+                  hit[config]=true; hit[fmt]=true; hit[image]=true ;;
+                .dockerignore)
+                  hit[image]=true ;;
                 proto/*)
                   hit[proto]=true ;;
                 xtask/*)
-                  hit[rust]=true; hit[fmt]=true; hit[proto]=true
+                  hit[rust]=true; hit[fmt]=true; hit[proto]=true; hit[config]=true; hit[image]=true
                   case "$path" in
                     xtask/Cargo.toml) hit[deny]=true ;;
                   esac ;;
                 crates/*)
                   hit[rust]=true; hit[fmt]=true; hit[fuzz]=true; hit[bench]=true; hit[config]=true
+                  hit[image]=true
                   case "$path" in
                     crates/*/Cargo.toml) hit[deny]=true ;;
                   esac
@@ -572,13 +578,156 @@ jobs:
       - name: Lint the server
         working-directory: apps/server
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Render the server's schema
-        working-directory: apps/server
+      # The server's generated configuration surface: `docs/config.md`, `docs/config.json`,
+      # `docs/config.contract.json` and `config.example.toml` under `apps/server/` all come out
+      # of its types, and a key added without them is a key an operator cannot find.
+      - name: Regenerate the server's configuration reference
+        run: cargo xtask config-docs
+      - name: Fail if a generated file moved
         run: |
           set -euo pipefail
-          for format in markdown toml json-schema; do
-            cargo run --locked --quiet --bin schema -- --format "$format" > /dev/null
-          done
+          if ! git diff --exit-code --stat -- apps/server; then
+            echo "::error::A generated file is stale. Run 'cargo xtask config-docs' and commit the result."
+            git --no-pager diff -- apps/server
+            exit 1
+          fi
+      # The committed contract and the Dockerfile's `LABEL` region against the generator. A
+      # renamed key or prefix shows up here, as a diff in the pull request that renamed it, before
+      # any image is built. `image` is empty: the `image` job checks the built image.
+      - name: Check the committed contract and the Dockerfile LABEL region
+        uses: TimSchoenle/actions/actions/rust/config-contract@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-rust-config-contract-v2.0.9
+        with:
+          source_directory: apps/server
+          bin: schema
+          dockerfile: Dockerfile
+          contract: docs/config.contract.json
+          image: ''
+
+  # The tabula-server image, built per architecture on a runner of that architecture, and checked
+  # as a registry would serve it: the contract labels on the image, the in-image contract against
+  # the one exported from the same build, both binaries starting, size and a Trivy scan.
+  image:
+    name: image (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true' && needs.changes.outputs.image == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      security-events: write # Trivy SARIF upload
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Every build reads its architecture's layer cache; only a push to `main` writes it, so pull
+      # requests do not evict the one cache they all start from.
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: tabula-server:test
+          build-args: |
+            version=test
+            release=test
+            VERSION=test
+          cache-from: type=gha,scope=tabula-server-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope=tabula-server-{0}', matrix.arch) || '' }}
+      # From the same build graph and cache, so the generator does not run a second time and the
+      # labels cannot describe another document than the one in the image. `VERSION` matches the
+      # image build's: it reaches the document's `app.version`.
+      - name: Export the config contract
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: ${{ matrix.platform }}
+          target: contract-export
+          outputs: type=local,dest=./contract-out
+          build-args: |
+            VERSION=test
+          cache-from: type=gha,scope=tabula-server-${{ matrix.arch }}
+      # Only the generator compiles here. No cache: this job builds a runtime artefact, and a
+      # restored cache is writable by any branch.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache: false
+      - name: Verify the image carries the contract labels
+        id: contract
+        uses: TimSchoenle/actions/actions/rust/config-contract@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-rust-config-contract-v2.0.9
+        with:
+          source_directory: apps/server
+          bin: schema
+          dockerfile: ''
+          contract: ''
+          image: tabula-server:test
+      # The path comes from the label, so a `COPY` that lands the document elsewhere fails here.
+      # A `FROM scratch` image has no shell; `docker cp` needs none.
+      - name: Verify the in-image contract is the exported one
+        env:
+          LABELS: ${{ steps.contract.outputs.labels }}
+        run: |
+          set -euo pipefail
+          contract_path="$(printf '%s' "${LABELS}" | jq -r '.["dev.terrace.config.contract.path"]')"
+          probe="$(docker create tabula-server:test)"
+          docker cp "${probe}:${contract_path}" ./from-image.json
+          docker rm "${probe}" > /dev/null
+          cmp ./from-image.json ./contract-out/contract.json
+      # Without a configuration both binaries fail, and reaching that failure is the assertion:
+      # the musl binaries loaded and reported it (the server as a JSON log line, the admin tool
+      # as plain text). A UPX stub that cannot start prints nothing.
+      - name: Test that both binaries start
+        run: |
+          set -euo pipefail
+          output="$(docker run --rm tabula-server:test 2>&1 || true)"
+          printf '%s\n' "${output}"
+          printf '%s' "${output}" | grep -q 'cannot load the configuration'
+          output="$(docker run --rm --entrypoint tabula-admin tabula-server:test 2>&1 || true)"
+          printf '%s\n' "${output}"
+          printf '%s' "${output}" | grep -q '^cannot load the configuration: '
+      - name: Check the image
+        uses: TimSchoenle/actions/actions/docker/image-check@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-docker-image-check-v1.1.20
+        with:
+          image: tabula-server:test
+          platform: ${{ matrix.platform }}
+          comment: summary
+
+  # One size comment for both architectures, from the fragments the `image` legs upload.
+  # Reporting only: it gates nothing and is not in `ci`.
+  image-size-report:
+    name: image size report
+    needs: [changes, image]
+    if: always() && github.event_name == 'pull_request' && needs.image.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write # the size comment
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: TimSchoenle/actions/actions/docker/image-check-summary@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-docker-image-check-summary-v2.0.10
 
   # `fuzz/` is a workspace of its own on a nightly toolchain, so none of the jobs above touch it.
   #
@@ -786,6 +935,7 @@ jobs:
         msrv,
         consumer-smoke-test,
         config,
+        image,
         proto,
         fuzz,
         bench,

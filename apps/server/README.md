@@ -23,12 +23,16 @@ TABULA_CONFIG=/etc/tabula/server.toml TABULA_SECRETS_DIR=/run/secrets tabula-ser
 
 Configuration is read through terrace-config with the prefix `TABULA_`: a TOML file, then the
 environment (`TABULA_TASKS__LEASE=45s`), `_FILE` variables and a secrets directory whose file
-names spell keys with `__` (`tasks__lease_token_key`). Render the full reference, from this
-directory (`apps/server` is a workspace of its own), with
+names spell keys with `__` (`tasks__lease_token_key`). Every key is listed in
+[`docs/config.md`](docs/config.md), with a commented example in
+[`config.example.toml`](config.example.toml) and a JSON Schema in
+[`docs/config.json`](docs/config.json). All three, and the configuration contract
+[`docs/config.contract.json`](docs/config.contract.json), are generated from the types in
+`src/lib.rs` by `cargo xtask config-docs`; CI fails when they are stale.
 
-```text
-cargo run --bin schema -- --format markdown   # or toml, json-schema
-```
+The image carries the contract at `/config/contract.json` and announces it with the
+`dev.terrace.config.*` labels, so tooling such as the Helm chart can read the keys, variables
+and secrets the image expects from the image itself.
 
 Secrets, never in the TOML file: `database_url`, `tasks.lease_token_key` (32 bytes of base64,
 the same on every replica), the key ring (`keys.keys.<id>`, or a mounted directory with
@@ -38,7 +42,8 @@ minted by a replica with another key (or scheme) is unknown to the rest and answ
 The same goes for `ledger_key`: erasure-ledger digests made with another key match nothing
 when the ledger is replayed after a backup restore, so those erasures are not reapplied.
 
-Logs are JSON on stdout; `RUST_LOG` filters them (default `info`). SIGTERM stops claims, drains
+Logs go to stdout, as JSON lines unless `telemetry.log_format = "plain"`; `telemetry.log_level`
+takes `tracing` filter directives (default `info`). SIGTERM stops claims, drains
 the engine's tasks and closes both servers.
 
 ## Who may call
@@ -73,4 +78,7 @@ kubectl exec deploy/tabula-server -- tabula-admin jobs list --kind erase --statu
 ## Not included
 
 No health endpoint yet: probe the ports with a TCP check. The image is built by
-[`Dockerfile`](Dockerfile); the Helm chart lives in the separate Helm chart repository.
+[`Dockerfile`](Dockerfile) and published with every release as `timschoenle/tabula-server` on
+Docker Hub and `ghcr.io/timschoenle/tabula-server`, signed with cosign, with the configuration
+contract attached to its digest as a signed OCI referrer. The Helm chart lives in the separate
+Helm chart repository.

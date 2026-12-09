@@ -87,6 +87,8 @@ jobs:
       #   README.md   `render`
       #   Cargo.lock  `lockfiles`
       #   deny.toml   `cargo-deny-skips`
+      #   apps/server/docs/config.{md,json,contract.json}, apps/server/config.example.toml
+      #               `config-docs`
       #
       # It gets the patch only when the check succeeded, so a skipped check leaves nothing to commit.
       - name: Commit The Generated Files
@@ -99,4 +101,8 @@ jobs:
             README.md
             Cargo.lock
             deny.toml
+            apps/server/docs/config.md
+            apps/server/docs/config.json
+            apps/server/docs/config.contract.json
+            apps/server/config.example.toml
           commit_message: 'chore: update generated files'

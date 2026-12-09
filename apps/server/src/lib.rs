@@ -36,6 +36,13 @@ use terrace_config::schema::Describe;
 /// `TABULA_SECRETS_DIR`.
 pub const PREFIX: &str = "TABULA_";
 
+/// Environment spelling of `telemetry.log_level`, read directly on the one path where there is
+/// no configuration to read it from: a configuration that would not load.
+pub const LOG_LEVEL_VAR: &str = "TABULA_TELEMETRY__LOG_LEVEL";
+
+/// Environment spelling of `telemetry.log_format`, read directly on the same path.
+pub const LOG_FORMAT_VAR: &str = "TABULA_TELEMETRY__LOG_FORMAT";
+
 /// The loader, shared by the server and its schema generator so both spell keys the same way.
 #[must_use]
 pub fn loader() -> Terrace {
@@ -110,6 +117,42 @@ pub struct Config {
     #[serde(default)]
     #[config(secret)]
     pub ledger_key: Option<SecretString>,
+    /// The log stream on stdout.
+    #[serde(default)]
+    #[config(nested)]
+    pub telemetry: TelemetrySettings,
+}
+
+/// The log stream.
+#[derive(Debug, Clone, Deserialize, Describe)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetrySettings {
+    /// Which records are written, as `tracing` filter directives: a level (`info`), or a level
+    /// per target (`warn,tabula_server=debug`).
+    pub log_level: String,
+    /// How each record is written: `json`, one object per line, or `plain` text.
+    #[config(values)]
+    pub log_format: LogFormat,
+}
+
+impl Default for TelemetrySettings {
+    fn default() -> Self {
+        Self {
+            log_level: "info".to_owned(),
+            log_format: LogFormat::Json,
+        }
+    }
+}
+
+/// How log records are written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, Describe)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One JSON object per line, for a log collector.
+    #[default]
+    Json,
+    /// Human-readable text.
+    Plain,
 }
 
 /// The task API.
@@ -158,11 +201,11 @@ pub struct AuthSettings {
     pub jwks_uri: Option<String>,
     /// CA bundle for the issuer, such as the cluster CA.
     #[serde(default)]
-    pub ca_file: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
     /// A token file sent when fetching keys, for an issuer that serves them only to
     /// authenticated callers (the Kubernetes API server).
     #[serde(default)]
-    pub bearer_file: Option<PathBuf>,
+    pub bearer_token_path: Option<PathBuf>,
     /// Fall back to the cluster's TokenReview API when the key set cannot be fetched. Needs
     /// the `system:auth-delegator` ClusterRole.
     #[serde(default)]
@@ -678,6 +721,10 @@ pub fn documented_defaults() -> serde_json::Value {
             "refresh": terrace_scalars::duration::format(defaults::refresh()),
             "gone_after": terrace_scalars::duration::format(defaults::gone_after()),
             "gone": GonePolicy::default(),
+        },
+        "telemetry": {
+            "log_level": TelemetrySettings::default().log_level,
+            "log_format": TelemetrySettings::default().log_format,
         },
     })
 }

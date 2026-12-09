@@ -1,0 +1,3272 @@
+{
+  "terrace_contract": 1,
+  "producer": {
+    "name": "terrace-config",
+    "version": "0.20.0",
+    "loader": "figment"
+  },
+  "app": {
+    "name": "tabula-server",
+    "source": "https://github.com/TimSchoenle/tabula"
+  },
+  "schema": {
+    "schema_version": 2,
+    "dialect": {
+      "prefix": "TABULA_",
+      "nesting_separator": "__",
+      "indirection_suffix": "_FILE"
+    },
+    "loader": [
+      {
+        "env": "TABULA_CONFIG",
+        "role": "config",
+        "docs": "Names the TOML layer: a file, or a directory whose `*.toml` files are all merged in name order.",
+        "default": "config.toml"
+      },
+      {
+        "env": "TABULA_SECRETS_DIR",
+        "role": "secrets_dir",
+        "docs": "Names a directory of key-named files — a mounted Kubernetes `Secret` volume. Each file supplies the key its name spells.",
+        "default": null
+      }
+    ],
+    "keys": [
+      {
+        "path": "database_url",
+        "env": "TABULA_DATABASE_URL",
+        "env_file": "TABULA_DATABASE_URL_FILE",
+        "secrets_file": "database_url",
+        "docs": "The Postgres URL of the job store. Supply it from the secrets directory or a `_FILE`\nvariable, never from the TOML file.",
+        "ty": "SecretString",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": true,
+        "reserved": false
+      },
+      {
+        "path": "max_connections",
+        "env": "TABULA_MAX_CONNECTIONS",
+        "env_file": "TABULA_MAX_CONNECTIONS_FILE",
+        "secrets_file": "max_connections",
+        "docs": "Connections the server keeps to Postgres.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "16",
+        "default_value": 16,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "migrate",
+        "env": "TABULA_MIGRATE",
+        "env_file": "TABULA_MIGRATE_FILE",
+        "secrets_file": "migrate",
+        "docs": "Apply tabula's migrations at startup. Turn off when the schema is migrated by another\ntool (`export_migrations`).",
+        "ty": "bool",
+        "values": [],
+        "constraint": {
+          "type": "boolean"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(true|false)\\s*$",
+          "type": "string"
+        },
+        "text_form": "boolean",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "true",
+        "default_value": true,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "store.max_in_flight_per_job",
+        "env": "TABULA_STORE__MAX_IN_FLIGHT_PER_JOB",
+        "env_file": "TABULA_STORE__MAX_IN_FLIGHT_PER_JOB_FILE",
+        "secrets_file": "store__max_in_flight_per_job",
+        "docs": "Most tasks of one job leased at once, so one job cannot take every worker.",
+        "ty": "NonZeroU32",
+        "values": [],
+        "constraint": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "8",
+        "default_value": 8,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "store.retry_base",
+        "env": "TABULA_STORE__RETRY_BASE",
+        "env_file": "TABULA_STORE__RETRY_BASE_FILE",
+        "secrets_file": "store__retry_base",
+        "docs": "Delay before the first retry; doubles per attempt.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "1s",
+        "default_value": "1s",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "store.retry_max",
+        "env": "TABULA_STORE__RETRY_MAX",
+        "env_file": "TABULA_STORE__RETRY_MAX_FILE",
+        "secrets_file": "store__retry_max",
+        "docs": "Longest retry delay.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "5m",
+        "default_value": "5m",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "store.retry_after_max",
+        "env": "TABULA_STORE__RETRY_AFTER_MAX",
+        "env_file": "TABULA_STORE__RETRY_AFTER_MAX_FILE",
+        "secrets_file": "store__retry_after_max",
+        "docs": "Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a\nhostile `Retry-After` cannot park a task for years.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "1h",
+        "default_value": "1h",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "store.max_defer",
+        "env": "TABULA_STORE__MAX_DEFER",
+        "env_file": "TABULA_STORE__MAX_DEFER_FILE",
+        "secrets_file": "store__max_defer",
+        "docs": "How long after its creation a job without a deadline may keep deferring tasks whose\nsource is not ready; a job with a deadline defers until the deadline instead.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "7d",
+        "default_value": "7d",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "tasks.listen",
+        "env": "TABULA_TASKS__LISTEN",
+        "env_file": "TABULA_TASKS__LISTEN_FILE",
+        "secrets_file": "tasks__listen",
+        "docs": "Address the gRPC server listens on.",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "0.0.0.0:50051",
+        "default_value": "0.0.0.0:50051",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "tasks.lease_token_key",
+        "env": "TABULA_TASKS__LEASE_TOKEN_KEY",
+        "env_file": "TABULA_TASKS__LEASE_TOKEN_KEY_FILE",
+        "secrets_file": "tasks__lease_token_key",
+        "docs": "The key lease tokens are sealed with: 32 bytes of standard base64, the same on every\nreplica. Changing it invalidates every lease in flight; their tasks are retried.",
+        "ty": "SecretString",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": true,
+        "reserved": false
+      },
+      {
+        "path": "tasks.lease",
+        "env": "TABULA_TASKS__LEASE",
+        "env_file": "TABULA_TASKS__LEASE_FILE",
+        "secrets_file": "tasks__lease",
+        "docs": "How long a claimed task stays leased without a heartbeat.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "1m",
+        "default_value": "1m",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "tasks.max_wait",
+        "env": "TABULA_TASKS__MAX_WAIT",
+        "env_file": "TABULA_TASKS__MAX_WAIT_FILE",
+        "secrets_file": "tasks__max_wait",
+        "docs": "Longest a claim waits for work before answering with none.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "20s",
+        "default_value": "20s",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "tasks.max_claim",
+        "env": "TABULA_TASKS__MAX_CLAIM",
+        "env_file": "TABULA_TASKS__MAX_CLAIM_FILE",
+        "secrets_file": "tasks__max_claim",
+        "docs": "Most tasks one claim returns.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "16",
+        "default_value": 16,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "tasks.max_part_bytes",
+        "env": "TABULA_TASKS__MAX_PART_BYTES",
+        "env_file": "TABULA_TASKS__MAX_PART_BYTES_FILE",
+        "secrets_file": "tasks__max_part_bytes",
+        "docs": "Largest part a remote extract may produce, in bytes; the archive's volume cap is checked\nagainst it.",
+        "ty": "u64",
+        "values": [],
+        "constraint": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "67108864",
+        "default_value": 67108864,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.issuer",
+        "env": "TABULA_AUTH__ISSUER",
+        "env_file": "TABULA_AUTH__ISSUER_FILE",
+        "secrets_file": "auth__issuer",
+        "docs": "The token issuer (`iss`): in Kubernetes, the API server's service-account issuer.",
+        "ty": "url",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "https://app.example.com"
+          ],
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.audience",
+        "env": "TABULA_AUTH__AUDIENCE",
+        "env_file": "TABULA_AUTH__AUDIENCE_FILE",
+        "secrets_file": "auth__audience",
+        "docs": "The audience tokens must be minted for (`aud`).",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "tabula",
+        "default_value": "tabula",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.jwks_uri",
+        "env": "TABULA_AUTH__JWKS_URI",
+        "env_file": "TABULA_AUTH__JWKS_URI_FILE",
+        "secrets_file": "auth__jwks_uri",
+        "docs": "The issuer's key set; discovered from the issuer when unset.",
+        "ty": "url",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "https://app.example.com"
+          ],
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.ca_path",
+        "env": "TABULA_AUTH__CA_PATH",
+        "env_file": "TABULA_AUTH__CA_PATH_FILE",
+        "secrets_file": "auth__ca_path",
+        "docs": "CA bundle for the issuer, such as the cluster CA.",
+        "ty": "PathBuf",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.bearer_token_path",
+        "env": "TABULA_AUTH__BEARER_TOKEN_PATH",
+        "env_file": "TABULA_AUTH__BEARER_TOKEN_PATH_FILE",
+        "secrets_file": "auth__bearer_token_path",
+        "docs": "A token file sent when fetching keys, for an issuer that serves them only to\nauthenticated callers (the Kubernetes API server).",
+        "ty": "PathBuf",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.token_review",
+        "env": "TABULA_AUTH__TOKEN_REVIEW",
+        "env_file": "TABULA_AUTH__TOKEN_REVIEW_FILE",
+        "secrets_file": "auth__token_review",
+        "docs": "Fall back to the cluster's TokenReview API when the key set cannot be fetched. Needs\nthe `system:auth-delegator` ClusterRole.",
+        "ty": "bool",
+        "values": [],
+        "constraint": {
+          "type": "boolean"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(true|false)\\s*$",
+          "type": "string"
+        },
+        "text_form": "boolean",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "false",
+        "default_value": false,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "auth.timeout",
+        "env": "TABULA_AUTH__TIMEOUT",
+        "env_file": "TABULA_AUTH__TIMEOUT_FILE",
+        "secrets_file": "auth__timeout",
+        "docs": "Longest a key fetch or token review may take.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "10s",
+        "default_value": "10s",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "workers",
+        "env": "TABULA_WORKERS",
+        "env_file": "TABULA_WORKERS_FILE",
+        "secrets_file": "workers",
+        "docs": "Each remote worker's credential (the token's `sub`, for a ServiceAccount\n`system:serviceaccount:<namespace>:<name>`) and what it may serve.",
+        "ty": "BTreeMap<String, WorkerSettings>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "sections": {
+                "description": "The sections it may register and serve; each has one owner.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "tenants": {
+                "description": "The tenants whose restrictions it may watch; every tenant when unset.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "sections"
+            ],
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.listen",
+        "env": "TABULA_REQUESTS__LISTEN",
+        "env_file": "TABULA_REQUESTS__LISTEN_FILE",
+        "secrets_file": "requests__listen",
+        "docs": "Address the HTTP server listens on.",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.hosts",
+        "env": "TABULA_REQUESTS__HOSTS",
+        "env_file": "TABULA_REQUESTS__HOSTS_FILE",
+        "secrets_file": "requests__hosts",
+        "docs": "The host backends allowed to act for their subjects, by credential, each with the\ntenants it may act in.",
+        "ty": "BTreeMap<String, HostSettings>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "tenants": {
+                "description": "The tenants it may act in; every tenant when unset.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.delivery.channel",
+        "env": "TABULA_REQUESTS__DELIVERY__CHANNEL",
+        "env_file": "TABULA_REQUESTS__DELIVERY__CHANNEL_FILE",
+        "secrets_file": "requests__delivery__channel",
+        "docs": "`host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.",
+        "ty": "ChannelKind",
+        "values": [
+          "host_stream",
+          "presigned_redirect"
+        ],
+        "constraint": {
+          "enum": [
+            "host_stream",
+            "presigned_redirect"
+          ],
+          "type": "string"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(host_stream|presigned_redirect)\\s*$",
+          "type": "string"
+        },
+        "text_form": "choice",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.delivery.redirect_ttl",
+        "env": "TABULA_REQUESTS__DELIVERY__REDIRECT_TTL",
+        "env_file": "TABULA_REQUESTS__DELIVERY__REDIRECT_TTL_FILE",
+        "secrets_file": "requests__delivery__redirect_ttl",
+        "docs": "How long a redirect URL stays valid, minted anew per download; 1s to 1h.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.ticket_ttl",
+        "env": "TABULA_REQUESTS__TICKET_TTL",
+        "env_file": "TABULA_REQUESTS__TICKET_TTL_FILE",
+        "secrets_file": "requests__ticket_ttl",
+        "docs": "How long a minted ticket can be redeemed; at most an hour.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.max_attempts",
+        "env": "TABULA_REQUESTS__MAX_ATTEMPTS",
+        "env_file": "TABULA_REQUESTS__MAX_ATTEMPTS_FILE",
+        "secrets_file": "requests__max_attempts",
+        "docs": "Attempts per task of a requested job.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.singleton_class",
+        "env": "TABULA_REQUESTS__SINGLETON_CLASS",
+        "env_file": "TABULA_REQUESTS__SINGLETON_CLASS_FILE",
+        "secrets_file": "requests__singleton_class",
+        "docs": "The class the requested jobs' singleton tasks run in; one of the engine's classes.",
+        "ty": "task class",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "control",
+            "extract.light",
+            "extract.heavy"
+          ],
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "requests.ticket_key",
+        "env": "TABULA_REQUESTS__TICKET_KEY",
+        "env_file": "TABULA_REQUESTS__TICKET_KEY_FILE",
+        "secrets_file": "requests__ticket_key",
+        "docs": "Key tickets are digested with (HMAC-SHA-256): at least 32 bytes of standard base64.\nPlain SHA-256 when unset.",
+        "ty": "SecretString",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": true,
+        "reserved": false
+      },
+      {
+        "path": "metrics.listen",
+        "env": "TABULA_METRICS__LISTEN",
+        "env_file": "TABULA_METRICS__LISTEN_FILE",
+        "secrets_file": "metrics__listen",
+        "docs": "Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep\nit on the cluster network.",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "blobs",
+        "env": "TABULA_BLOBS",
+        "env_file": "TABULA_BLOBS_FILE",
+        "secrets_file": "blobs",
+        "docs": "The blob stores, by id: 1 to 64 of `[a-z0-9_-]`. With one store, `placement` may be left\nout.",
+        "ty": "BTreeMap<String, BlobStoreSettings>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "azure": {
+                "additionalProperties": false,
+                "properties": {
+                  "access_key": {
+                    "description": "The account's access key, which also signs presigned (SAS) URLs.",
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "account": {
+                    "description": "Storage account name.",
+                    "type": "string"
+                  },
+                  "container": {
+                    "description": "Container every object goes into. It must exist.",
+                    "type": "string"
+                  },
+                  "endpoint": {
+                    "description": "Base URL of an account-addressed service, such as a sovereign cloud or a custom domain;\ncontainers are addressed directly under it. `None` uses\n`https://<account>.blob.core.windows.net`. Emulators that put the account in the path\n(Azurite) are not supported. Plain `http://` is accepted only when spelled out here.",
+                    "examples": [
+                      "https://app.example.com"
+                    ],
+                    "type": "string"
+                  },
+                  "prefix": {
+                    "description": "Key prefix every object is stored under, so one container can hold several stores.",
+                    "examples": [
+                      "tabula",
+                      "tenants/acme"
+                    ],
+                    "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "backend": {
+                "description": "The kind of store.",
+                "enum": [
+                  "filesystem",
+                  "s3",
+                  "gcs",
+                  "azure"
+                ],
+                "type": "string"
+              },
+              "fanout": {
+                "description": "Spread keys over 256 two-hex-digit prefixes ([`tabula_core::KeyFanout`]), for object\nstores that limit the request rate per prefix. Set it only on an empty store: blobs\nwritten without it are not found with it, and the other way round.",
+                "type": "boolean"
+              },
+              "gcs": {
+                "additionalProperties": false,
+                "properties": {
+                  "bucket": {
+                    "description": "Bucket every object goes into. It must exist.",
+                    "type": "string"
+                  },
+                  "prefix": {
+                    "description": "Key prefix every object is stored under, so one bucket can hold several stores.",
+                    "examples": [
+                      "tabula",
+                      "tenants/acme"
+                    ],
+                    "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                    "type": "string"
+                  },
+                  "service_account_key": {
+                    "description": "A service account key, the JSON document itself, which also signs presigned URLs. `None`\nuses application default credentials: the file `GOOGLE_APPLICATION_CREDENTIALS` names,\nthen gcloud's well-known file, then the metadata server. Those cannot be checked to sign\nURLs at startup, so a store without a key offers no presigning.",
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "type": "object"
+              },
+              "root": {
+                "description": "Directory of a `filesystem` store, owned by the engine alone.",
+                "type": "string"
+              },
+              "s3": {
+                "additionalProperties": false,
+                "properties": {
+                  "access_key_id": {
+                    "description": "Access key id.",
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "bucket": {
+                    "description": "Bucket every object goes into. It must exist.",
+                    "type": "string"
+                  },
+                  "endpoint": {
+                    "description": "Base URL of the service, such as `https://s3.eu-central-1.amazonaws.com` or\n`http://rustfs:9000`; such a service root needs `path_style`, and without it the endpoint\nmust be the bucket's own URL. `None` uses AWS's endpoint for the region. Plain `http://`\nis accepted only when spelled out here.",
+                    "examples": [
+                      "https://app.example.com"
+                    ],
+                    "type": "string"
+                  },
+                  "path_style": {
+                    "description": "Addresses the bucket in the path (`endpoint/bucket/key`) instead of the host name.\nRequired when `endpoint` is a service root, as with most self-hosted servers.",
+                    "type": "boolean"
+                  },
+                  "prefix": {
+                    "description": "Key prefix every object is stored under, so one bucket can hold several stores.",
+                    "examples": [
+                      "tabula",
+                      "tenants/acme"
+                    ],
+                    "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                    "type": "string"
+                  },
+                  "region": {
+                    "description": "Signing region.",
+                    "type": "string"
+                  },
+                  "secret_access_key": {
+                    "description": "Secret access key.",
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "backend"
+            ],
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "placement.stores",
+        "env": "TABULA_PLACEMENT__STORES",
+        "env_file": "TABULA_PLACEMENT__STORES_FILE",
+        "secrets_file": "placement__stores",
+        "docs": "Stores for every class of blob of a job without a region, by id, each with its weight.",
+        "ty": "BTreeMap<StoreId, u32>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "placement.part.stores",
+        "env": "TABULA_PLACEMENT__PART__STORES",
+        "env_file": "TABULA_PLACEMENT__PART__STORES_FILE",
+        "secrets_file": "placement__part__stores",
+        "docs": "The stores, by id, each with its weight.",
+        "ty": "BTreeMap<StoreId, u32>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "placement.deliverable.stores",
+        "env": "TABULA_PLACEMENT__DELIVERABLE__STORES",
+        "env_file": "TABULA_PLACEMENT__DELIVERABLE__STORES_FILE",
+        "secrets_file": "placement__deliverable__stores",
+        "docs": "The stores, by id, each with its weight.",
+        "ty": "BTreeMap<StoreId, u32>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "placement.regions",
+        "env": "TABULA_PLACEMENT__REGIONS",
+        "env_file": "TABULA_PLACEMENT__REGIONS_FILE",
+        "secrets_file": "placement__regions",
+        "docs": "Placement of the jobs tagged with each region.",
+        "ty": "BTreeMap<Region, RegionSettings>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "deliverable": {
+                "additionalProperties": false,
+                "properties": {
+                  "stores": {
+                    "additionalProperties": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": "The stores, by id, each with its weight.",
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "part": {
+                "additionalProperties": false,
+                "properties": {
+                  "stores": {
+                    "additionalProperties": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": "The stores, by id, each with its weight.",
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "stores": {
+                "additionalProperties": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Stores for every class of blob, by id, each with its weight.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "keys.dir",
+        "env": "TABULA_KEYS__DIR",
+        "env_file": "TABULA_KEYS__DIR_FILE",
+        "secrets_file": "keys__dir",
+        "docs": "Directory holding one file per key and a `current` file, as a mounted Secret lays it out.",
+        "ty": "PathBuf",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "keys.current",
+        "env": "TABULA_KEYS__CURRENT",
+        "env_file": "TABULA_KEYS__CURRENT_FILE",
+        "secrets_file": "keys__current",
+        "docs": "Id of the key that wraps new data keys, when `keys` holds the ring.",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "keys.keys",
+        "env": "TABULA_KEYS__KEYS",
+        "env_file": "TABULA_KEYS__KEYS_FILE",
+        "secrets_file": "keys__keys",
+        "docs": "The keys, by id, each 32 bytes of standard base64. Previous keys stay listed until no\ndata key wrapped with them remains.",
+        "ty": "BTreeMap<String, SecretString>",
+        "values": [],
+        "constraint": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": true,
+        "reserved": false
+      },
+      {
+        "path": "archive.prefix",
+        "env": "TABULA_ARCHIVE__PREFIX",
+        "env_file": "TABULA_ARCHIVE__PREFIX_FILE",
+        "secrets_file": "archive__prefix",
+        "docs": "Start of every volume's file name: 1 to 32 of `[a-z0-9-]`.",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "archive.volume_max_bytes",
+        "env": "TABULA_ARCHIVE__VOLUME_MAX_BYTES",
+        "env_file": "TABULA_ARCHIVE__VOLUME_MAX_BYTES_FILE",
+        "secrets_file": "archive__volume_max_bytes",
+        "docs": "Largest volume, in bytes; at least four parts of the largest size.",
+        "ty": "u64",
+        "values": [],
+        "constraint": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "archive.compression_level",
+        "env": "TABULA_ARCHIVE__COMPRESSION_LEVEL",
+        "env_file": "TABULA_ARCHIVE__COMPRESSION_LEVEL_FILE",
+        "secrets_file": "archive__compression_level",
+        "docs": "DEFLATE level of every entry: 0 stores, 9 compresses hardest.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 9,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "archive.format",
+        "env": "TABULA_ARCHIVE__FORMAT",
+        "env_file": "TABULA_ARCHIVE__FORMAT_FILE",
+        "secrets_file": "archive__format",
+        "docs": "How volumes are packaged: `sealed` for the host to open and stream, or `aes_zip` for a\npassword-protected ZIP the blob store can serve.",
+        "ty": "DeliveryFormat",
+        "values": [
+          "sealed",
+          "aes_zip"
+        ],
+        "constraint": {
+          "enum": [
+            "sealed",
+            "aes_zip"
+          ],
+          "type": "string"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(sealed|aes_zip)\\s*$",
+          "type": "string"
+        },
+        "text_form": "choice",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "archive.parallel_entries",
+        "env": "TABULA_ARCHIVE__PARALLEL_ENTRIES",
+        "env_file": "TABULA_ARCHIVE__PARALLEL_ENTRIES_FILE",
+        "secrets_file": "archive__parallel_entries",
+        "docs": "Parts of a volume compressed at once, each on its own blocking thread.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "archive.compression_memory",
+        "env": "TABULA_ARCHIVE__COMPRESSION_MEMORY",
+        "env_file": "TABULA_ARCHIVE__COMPRESSION_MEMORY_FILE",
+        "secrets_file": "archive__compression_memory",
+        "docs": "About how many bytes compression may hold: 3 MiB per parallel entry at least.",
+        "ty": "u64",
+        "values": [],
+        "constraint": {
+          "minimum": 3145728,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "archive.encoding",
+        "env": "TABULA_ARCHIVE__ENCODING",
+        "env_file": "TABULA_ARCHIVE__ENCODING_FILE",
+        "secrets_file": "archive__encoding",
+        "docs": "How rows are written into part entries: `ndjson` as stored, `json` as one array per\npart, or `csv` with a header row.",
+        "ty": "ExportEncoding",
+        "values": [
+          "ndjson",
+          "json",
+          "csv"
+        ],
+        "constraint": {
+          "enum": [
+            "ndjson",
+            "json",
+            "csv"
+          ],
+          "type": "string"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(ndjson|json|csv)\\s*$",
+          "type": "string"
+        },
+        "text_form": "choice",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "terms.ttl",
+        "env": "TABULA_TERMS__TTL",
+        "env_file": "TABULA_TERMS__TTL_FILE",
+        "secrets_file": "terms__ttl",
+        "docs": "Time from the end of the assembly until the volumes expire: 1 second to 365 days.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "terms.max_downloads",
+        "env": "TABULA_TERMS__MAX_DOWNLOADS",
+        "env_file": "TABULA_TERMS__MAX_DOWNLOADS_FILE",
+        "secrets_file": "terms__max_downloads",
+        "docs": "Downloads each volume allows: 1 to 2147483647, the artifact store's 32-bit count.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.profile.classes",
+        "env": "TABULA_ENGINE__PROFILE__CLASSES",
+        "env_file": "TABULA_ENGINE__PROFILE__CLASSES_FILE",
+        "secrets_file": "engine__profile__classes",
+        "docs": "Task classes this worker claims.",
+        "ty": "Vec<TaskClass>",
+        "values": [],
+        "constraint": {
+          "items": {
+            "examples": [
+              "control",
+              "extract.light",
+              "extract.heavy"
+            ],
+            "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*[\\[\\{][\\s\\S]*[\\]\\}]\\s*$",
+          "type": "string"
+        },
+        "text_form": "structured",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.profile.concurrency",
+        "env": "TABULA_ENGINE__PROFILE__CONCURRENCY",
+        "env_file": "TABULA_ENGINE__PROFILE__CONCURRENCY_FILE",
+        "secrets_file": "engine__profile__concurrency",
+        "docs": "Tasks run at once.",
+        "ty": "NonZeroU32",
+        "values": [],
+        "constraint": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.profile.max_task_cost",
+        "env": "TABULA_ENGINE__PROFILE__MAX_TASK_COST",
+        "env_file": "TABULA_ENGINE__PROFILE__MAX_TASK_COST_FILE",
+        "secrets_file": "engine__profile__max_task_cost",
+        "docs": "Largest task cost this worker will claim.",
+        "ty": "u64",
+        "values": [],
+        "constraint": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.profile.lease",
+        "env": "TABULA_ENGINE__PROFILE__LEASE",
+        "env_file": "TABULA_ENGINE__PROFILE__LEASE_FILE",
+        "secrets_file": "engine__profile__lease",
+        "docs": "How long a claimed task may go without a heartbeat before another worker may take it.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.light_class",
+        "env": "TABULA_ENGINE__RUNTIME__LIGHT_CLASS",
+        "env_file": "TABULA_ENGINE__RUNTIME__LIGHT_CLASS_FILE",
+        "secrets_file": "engine__runtime__light_class",
+        "docs": "Class given to partitions costing at most `heavy_cost`.",
+        "ty": "task class",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "control",
+            "extract.light",
+            "extract.heavy"
+          ],
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.heavy_class",
+        "env": "TABULA_ENGINE__RUNTIME__HEAVY_CLASS",
+        "env_file": "TABULA_ENGINE__RUNTIME__HEAVY_CLASS_FILE",
+        "secrets_file": "engine__runtime__heavy_class",
+        "docs": "Class given to partitions costing more than `heavy_cost`.",
+        "ty": "task class",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "control",
+            "extract.light",
+            "extract.heavy"
+          ],
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.heavy_cost",
+        "env": "TABULA_ENGINE__RUNTIME__HEAVY_COST",
+        "env_file": "TABULA_ENGINE__RUNTIME__HEAVY_COST_FILE",
+        "secrets_file": "engine__runtime__heavy_cost",
+        "docs": "The light/heavy threshold, in estimated rows.",
+        "ty": "u64",
+        "values": [],
+        "constraint": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.poll_min",
+        "env": "TABULA_ENGINE__RUNTIME__POLL_MIN",
+        "env_file": "TABULA_ENGINE__RUNTIME__POLL_MIN_FILE",
+        "secrets_file": "engine__runtime__poll_min",
+        "docs": "First idle wait between empty claims; doubles up to `poll_max`.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.poll_max",
+        "env": "TABULA_ENGINE__RUNTIME__POLL_MAX",
+        "env_file": "TABULA_ENGINE__RUNTIME__POLL_MAX_FILE",
+        "secrets_file": "engine__runtime__poll_max",
+        "docs": "Longest idle wait between empty claims.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.shutdown_grace",
+        "env": "TABULA_ENGINE__RUNTIME__SHUTDOWN_GRACE",
+        "env_file": "TABULA_ENGINE__RUNTIME__SHUTDOWN_GRACE_FILE",
+        "secrets_file": "engine__runtime__shutdown_grace",
+        "docs": "How long in-flight tasks may run on after shutdown before their leases are released.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.settle_timeout",
+        "env": "TABULA_ENGINE__RUNTIME__SETTLE_TIMEOUT",
+        "env_file": "TABULA_ENGINE__RUNTIME__SETTLE_TIMEOUT_FILE",
+        "secrets_file": "engine__runtime__settle_timeout",
+        "docs": "Longest wait for one store call that settles a task, so a hung store cannot hang\nshutdown.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.reap_interval",
+        "env": "TABULA_ENGINE__RUNTIME__REAP_INTERVAL",
+        "env_file": "TABULA_ENGINE__RUNTIME__REAP_INTERVAL_FILE",
+        "secrets_file": "engine__runtime__reap_interval",
+        "docs": "How often this worker repairs expired leases (see [`JobStore::reap`]) and sweeps the\nblobs of ended jobs.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.blob_sweep_delay",
+        "env": "TABULA_ENGINE__RUNTIME__BLOB_SWEEP_DELAY",
+        "env_file": "TABULA_ENGINE__RUNTIME__BLOB_SWEEP_DELAY_FILE",
+        "secrets_file": "engine__runtime__blob_sweep_delay",
+        "docs": "Wait after a job ends before each of its blob sweeps (see [`JobStore::blob_sweeps_due`]).\nMust be at least twice the lease plus `settle_timeout`, so a writer that lost its lease\nhas stopped.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.runtime.blob_sweep_timeout",
+        "env": "TABULA_ENGINE__RUNTIME__BLOB_SWEEP_TIMEOUT",
+        "env_file": "TABULA_ENGINE__RUNTIME__BLOB_SWEEP_TIMEOUT_FILE",
+        "secrets_file": "engine__runtime__blob_sweep_timeout",
+        "docs": "Longest one job's blob sweep may delete for; a slower one is abandoned and deferred. The\njob is held twice as long (see [`JobStore::begin_blob_sweep`]), so a retry never starts\nwhile a delete may still run.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.refresh",
+        "env": "TABULA_ENGINE__REFRESH",
+        "env_file": "TABULA_ENGINE__REFRESH_FILE",
+        "secrets_file": "engine__refresh",
+        "docs": "How often the section catalog is read.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "30s",
+        "default_value": "30s",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.gone_after",
+        "env": "TABULA_ENGINE__GONE_AFTER",
+        "env_file": "TABULA_ENGINE__GONE_AFTER_FILE",
+        "secrets_file": "engine__gone_after",
+        "docs": "How long a section may go without a claim before it is marked gone.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "1d",
+        "default_value": "1d",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "engine.gone",
+        "env": "TABULA_ENGINE__GONE",
+        "env_file": "TABULA_ENGINE__GONE_FILE",
+        "secrets_file": "engine__gone",
+        "docs": "What happens to a gone section's tasks: `fail` the job, or `skip_exports`.",
+        "ty": "GonePolicy",
+        "values": [
+          "fail",
+          "skip_exports"
+        ],
+        "constraint": {
+          "enum": [
+            "fail",
+            "skip_exports"
+          ],
+          "type": "string"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(fail|skip_exports)\\s*$",
+          "type": "string"
+        },
+        "text_form": "choice",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "fail",
+        "default_value": "fail",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "sweeper.interval",
+        "env": "TABULA_SWEEPER__INTERVAL",
+        "env_file": "TABULA_SWEEPER__INTERVAL_FILE",
+        "secrets_file": "sweeper__interval",
+        "docs": "Wait between passes.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "sweeper.orphan_grace",
+        "env": "TABULA_SWEEPER__ORPHAN_GRACE",
+        "env_file": "TABULA_SWEEPER__ORPHAN_GRACE_FILE",
+        "secrets_file": "sweeper__orphan_grace",
+        "docs": "Age at which a blob nothing refers to is deleted. At least an hour: a blob is written\nbefore the row that refers to it.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": true,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "sweeper.drain",
+        "env": "TABULA_SWEEPER__DRAIN",
+        "env_file": "TABULA_SWEEPER__DRAIN_FILE",
+        "secrets_file": "sweeper__drain",
+        "docs": "Wait after the last download of an exhausted or expired artifact, so its reader has opened\nthe blob. With presigned redirects, at least their lifetime\n(`tabula_archive::Delivery::check_drain`).",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "sweeper.claim_lease",
+        "env": "TABULA_SWEEPER__CLAIM_LEASE",
+        "env_file": "TABULA_SWEEPER__CLAIM_LEASE_FILE",
+        "secrets_file": "sweeper__claim_lease",
+        "docs": "How long a claimed purge may take before another sweeper retries it.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "sweeper.batch",
+        "env": "TABULA_SWEEPER__BATCH",
+        "env_file": "TABULA_SWEEPER__BATCH_FILE",
+        "secrets_file": "sweeper__batch",
+        "docs": "Artifacts claimed at once.",
+        "ty": "u32",
+        "values": [],
+        "constraint": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*\\+?[0-9]+\\s*$",
+          "type": "string"
+        },
+        "text_form": "integer",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "sweeper.temp_grace",
+        "env": "TABULA_SWEEPER__TEMP_GRACE",
+        "env_file": "TABULA_SWEEPER__TEMP_GRACE_FILE",
+        "secrets_file": "sweeper__temp_grace",
+        "docs": "Age at which a temporary file from a write that never finished is deleted. Writes still\nstreaming stay younger than this.",
+        "ty": "duration",
+        "values": [],
+        "constraint": {
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
+        "text_form": "unknown",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "ledger_key",
+        "env": "TABULA_LEDGER_KEY",
+        "env_file": "TABULA_LEDGER_KEY_FILE",
+        "secrets_file": "ledger_key",
+        "docs": "The key erasure-ledger digests are made with: at least 32 bytes of standard base64.\nWithout it, erasures are not recorded for replay after a backup restore.",
+        "ty": "SecretString",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": null,
+        "default_value": null,
+        "note": null,
+        "required": false,
+        "secret": true,
+        "reserved": false
+      },
+      {
+        "path": "telemetry.log_level",
+        "env": "TABULA_TELEMETRY__LOG_LEVEL",
+        "env_file": "TABULA_TELEMETRY__LOG_LEVEL_FILE",
+        "secrets_file": "telemetry__log_level",
+        "docs": "Which records are written, as `tracing` filter directives: a level (`info`), or a level\nper target (`warn,tabula_server=debug`).",
+        "ty": "String",
+        "values": [],
+        "constraint": {
+          "type": "string"
+        },
+        "text_form": "text",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "info",
+        "default_value": "info",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      },
+      {
+        "path": "telemetry.log_format",
+        "env": "TABULA_TELEMETRY__LOG_FORMAT",
+        "env_file": "TABULA_TELEMETRY__LOG_FORMAT_FILE",
+        "secrets_file": "telemetry__log_format",
+        "docs": "How each record is written: `json`, one object per line, or `plain` text.",
+        "ty": "LogFormat",
+        "values": [
+          "json",
+          "plain"
+        ],
+        "constraint": {
+          "enum": [
+            "json",
+            "plain"
+          ],
+          "type": "string"
+        },
+        "text_constraint": {
+          "pattern": "^\\s*(json|plain)\\s*$",
+          "type": "string"
+        },
+        "text_form": "choice",
+        "aliases": [],
+        "env_aliases": [],
+        "env_file_aliases": [],
+        "secrets_file_aliases": [],
+        "default": "json",
+        "default_value": "json",
+        "note": null,
+        "required": false,
+        "secret": false,
+        "reserved": false
+      }
+    ]
+  },
+  "json_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false,
+    "properties": {
+      "archive": {
+        "additionalProperties": false,
+        "properties": {
+          "compression_level": {
+            "description": "DEFLATE level of every entry: 0 stores, 9 compresses hardest.",
+            "maximum": 9,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compression_memory": {
+            "description": "About how many bytes compression may hold: 3 MiB per parallel entry at least.",
+            "minimum": 3145728,
+            "type": "integer"
+          },
+          "encoding": {
+            "description": "How rows are written into part entries: `ndjson` as stored, `json` as one array per\npart, or `csv` with a header row.",
+            "enum": [
+              "ndjson",
+              "json",
+              "csv"
+            ],
+            "type": "string"
+          },
+          "format": {
+            "description": "How volumes are packaged: `sealed` for the host to open and stream, or `aes_zip` for a\npassword-protected ZIP the blob store can serve.",
+            "enum": [
+              "sealed",
+              "aes_zip"
+            ],
+            "type": "string"
+          },
+          "parallel_entries": {
+            "description": "Parts of a volume compressed at once, each on its own blocking thread.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefix": {
+            "description": "Start of every volume's file name: 1 to 32 of `[a-z0-9-]`.",
+            "type": "string"
+          },
+          "volume_max_bytes": {
+            "description": "Largest volume, in bytes; at least four parts of the largest size.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "auth": {
+        "additionalProperties": false,
+        "properties": {
+          "audience": {
+            "default": "tabula",
+            "description": "The audience tokens must be minted for (`aud`).",
+            "type": "string"
+          },
+          "bearer_token_path": {
+            "description": "A token file sent when fetching keys, for an issuer that serves them only to\nauthenticated callers (the Kubernetes API server).",
+            "type": "string"
+          },
+          "ca_path": {
+            "description": "CA bundle for the issuer, such as the cluster CA.",
+            "type": "string"
+          },
+          "issuer": {
+            "description": "The token issuer (`iss`): in Kubernetes, the API server's service-account issuer.",
+            "examples": [
+              "https://app.example.com"
+            ],
+            "type": "string"
+          },
+          "jwks_uri": {
+            "description": "The issuer's key set; discovered from the issuer when unset.",
+            "examples": [
+              "https://app.example.com"
+            ],
+            "type": "string"
+          },
+          "timeout": {
+            "default": "10s",
+            "description": "Longest a key fetch or token review may take.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "token_review": {
+            "default": false,
+            "description": "Fall back to the cluster's TokenReview API when the key set cannot be fetched. Needs\nthe `system:auth-delegator` ClusterRole.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "blobs": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "properties": {
+            "azure": {
+              "additionalProperties": false,
+              "properties": {
+                "access_key": {
+                  "description": "The account's access key, which also signs presigned (SAS) URLs.",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                "account": {
+                  "description": "Storage account name.",
+                  "type": "string"
+                },
+                "container": {
+                  "description": "Container every object goes into. It must exist.",
+                  "type": "string"
+                },
+                "endpoint": {
+                  "description": "Base URL of an account-addressed service, such as a sovereign cloud or a custom domain;\ncontainers are addressed directly under it. `None` uses\n`https://<account>.blob.core.windows.net`. Emulators that put the account in the path\n(Azurite) are not supported. Plain `http://` is accepted only when spelled out here.",
+                  "examples": [
+                    "https://app.example.com"
+                  ],
+                  "type": "string"
+                },
+                "prefix": {
+                  "description": "Key prefix every object is stored under, so one container can hold several stores.",
+                  "examples": [
+                    "tabula",
+                    "tenants/acme"
+                  ],
+                  "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "backend": {
+              "description": "The kind of store.",
+              "enum": [
+                "filesystem",
+                "s3",
+                "gcs",
+                "azure"
+              ],
+              "type": "string"
+            },
+            "fanout": {
+              "description": "Spread keys over 256 two-hex-digit prefixes ([`tabula_core::KeyFanout`]), for object\nstores that limit the request rate per prefix. Set it only on an empty store: blobs\nwritten without it are not found with it, and the other way round.",
+              "type": "boolean"
+            },
+            "gcs": {
+              "additionalProperties": false,
+              "properties": {
+                "bucket": {
+                  "description": "Bucket every object goes into. It must exist.",
+                  "type": "string"
+                },
+                "prefix": {
+                  "description": "Key prefix every object is stored under, so one bucket can hold several stores.",
+                  "examples": [
+                    "tabula",
+                    "tenants/acme"
+                  ],
+                  "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                  "type": "string"
+                },
+                "service_account_key": {
+                  "description": "A service account key, the JSON document itself, which also signs presigned URLs. `None`\nuses application default credentials: the file `GOOGLE_APPLICATION_CREDENTIALS` names,\nthen gcloud's well-known file, then the metadata server. Those cannot be checked to sign\nURLs at startup, so a store without a key offers no presigning.",
+                  "type": "string",
+                  "writeOnly": true
+                }
+              },
+              "type": "object"
+            },
+            "root": {
+              "description": "Directory of a `filesystem` store, owned by the engine alone.",
+              "type": "string"
+            },
+            "s3": {
+              "additionalProperties": false,
+              "properties": {
+                "access_key_id": {
+                  "description": "Access key id.",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                "bucket": {
+                  "description": "Bucket every object goes into. It must exist.",
+                  "type": "string"
+                },
+                "endpoint": {
+                  "description": "Base URL of the service, such as `https://s3.eu-central-1.amazonaws.com` or\n`http://rustfs:9000`; such a service root needs `path_style`, and without it the endpoint\nmust be the bucket's own URL. `None` uses AWS's endpoint for the region. Plain `http://`\nis accepted only when spelled out here.",
+                  "examples": [
+                    "https://app.example.com"
+                  ],
+                  "type": "string"
+                },
+                "path_style": {
+                  "description": "Addresses the bucket in the path (`endpoint/bucket/key`) instead of the host name.\nRequired when `endpoint` is a service root, as with most self-hosted servers.",
+                  "type": "boolean"
+                },
+                "prefix": {
+                  "description": "Key prefix every object is stored under, so one bucket can hold several stores.",
+                  "examples": [
+                    "tabula",
+                    "tenants/acme"
+                  ],
+                  "pattern": "^[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?(/[a-z0-9_-]([a-z0-9._-]*[a-z0-9_-])?)*$",
+                  "type": "string"
+                },
+                "region": {
+                  "description": "Signing region.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "Secret access key.",
+                  "type": "string",
+                  "writeOnly": true
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "backend"
+          ],
+          "type": "object"
+        },
+        "description": "The blob stores, by id: 1 to 64 of `[a-z0-9_-]`. With one store, `placement` may be left\nout.",
+        "type": "object"
+      },
+      "database_url": {
+        "description": "The Postgres URL of the job store. Supply it from the secrets directory or a `_FILE`\nvariable, never from the TOML file.",
+        "type": "string",
+        "writeOnly": true
+      },
+      "engine": {
+        "additionalProperties": false,
+        "properties": {
+          "gone": {
+            "default": "fail",
+            "description": "What happens to a gone section's tasks: `fail` the job, or `skip_exports`.",
+            "enum": [
+              "fail",
+              "skip_exports"
+            ],
+            "type": "string"
+          },
+          "gone_after": {
+            "default": "1d",
+            "description": "How long a section may go without a claim before it is marked gone.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "profile": {
+            "additionalProperties": false,
+            "properties": {
+              "classes": {
+                "description": "Task classes this worker claims.",
+                "items": {
+                  "examples": [
+                    "control",
+                    "extract.light",
+                    "extract.heavy"
+                  ],
+                  "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "concurrency": {
+                "description": "Tasks run at once.",
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "lease": {
+                "description": "How long a claimed task may go without a heartbeat before another worker may take it.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "max_task_cost": {
+                "description": "Largest task cost this worker will claim.",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "refresh": {
+            "default": "30s",
+            "description": "How often the section catalog is read.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "runtime": {
+            "additionalProperties": false,
+            "properties": {
+              "blob_sweep_delay": {
+                "description": "Wait after a job ends before each of its blob sweeps (see [`JobStore::blob_sweeps_due`]).\nMust be at least twice the lease plus `settle_timeout`, so a writer that lost its lease\nhas stopped.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "blob_sweep_timeout": {
+                "description": "Longest one job's blob sweep may delete for; a slower one is abandoned and deferred. The\njob is held twice as long (see [`JobStore::begin_blob_sweep`]), so a retry never starts\nwhile a delete may still run.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "heavy_class": {
+                "description": "Class given to partitions costing more than `heavy_cost`.",
+                "examples": [
+                  "control",
+                  "extract.light",
+                  "extract.heavy"
+                ],
+                "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+                "type": "string"
+              },
+              "heavy_cost": {
+                "description": "The light/heavy threshold, in estimated rows.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "light_class": {
+                "description": "Class given to partitions costing at most `heavy_cost`.",
+                "examples": [
+                  "control",
+                  "extract.light",
+                  "extract.heavy"
+                ],
+                "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+                "type": "string"
+              },
+              "poll_max": {
+                "description": "Longest idle wait between empty claims.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "poll_min": {
+                "description": "First idle wait between empty claims; doubles up to `poll_max`.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "reap_interval": {
+                "description": "How often this worker repairs expired leases (see [`JobStore::reap`]) and sweeps the\nblobs of ended jobs.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "settle_timeout": {
+                "description": "Longest wait for one store call that settles a task, so a hung store cannot hang\nshutdown.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              },
+              "shutdown_grace": {
+                "description": "How long in-flight tasks may run on after shutdown before their leases are released.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "keys": {
+        "additionalProperties": false,
+        "properties": {
+          "current": {
+            "description": "Id of the key that wraps new data keys, when `keys` holds the ring.",
+            "type": "string"
+          },
+          "dir": {
+            "description": "Directory holding one file per key and a `current` file, as a mounted Secret lays it out.",
+            "type": "string"
+          },
+          "keys": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The keys, by id, each 32 bytes of standard base64. Previous keys stay listed until no\ndata key wrapped with them remains.",
+            "type": "object",
+            "writeOnly": true
+          }
+        },
+        "type": "object"
+      },
+      "ledger_key": {
+        "description": "The key erasure-ledger digests are made with: at least 32 bytes of standard base64.\nWithout it, erasures are not recorded for replay after a backup restore.",
+        "type": "string",
+        "writeOnly": true
+      },
+      "max_connections": {
+        "default": 16,
+        "description": "Connections the server keeps to Postgres.",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "metrics": {
+        "additionalProperties": false,
+        "properties": {
+          "listen": {
+            "description": "Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep\nit on the cluster network.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "migrate": {
+        "default": true,
+        "description": "Apply tabula's migrations at startup. Turn off when the schema is migrated by another\ntool (`export_migrations`).",
+        "type": "boolean"
+      },
+      "placement": {
+        "additionalProperties": false,
+        "properties": {
+          "deliverable": {
+            "additionalProperties": false,
+            "properties": {
+              "stores": {
+                "additionalProperties": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "The stores, by id, each with its weight.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "part": {
+            "additionalProperties": false,
+            "properties": {
+              "stores": {
+                "additionalProperties": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "The stores, by id, each with its weight.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "regions": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "deliverable": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "stores": {
+                      "additionalProperties": {
+                        "maximum": 4294967295,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "description": "The stores, by id, each with its weight.",
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "part": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "stores": {
+                      "additionalProperties": {
+                        "maximum": 4294967295,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "description": "The stores, by id, each with its weight.",
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "stores": {
+                  "additionalProperties": {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "description": "Stores for every class of blob, by id, each with its weight.",
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "description": "Placement of the jobs tagged with each region.",
+            "type": "object"
+          },
+          "stores": {
+            "additionalProperties": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Stores for every class of blob of a job without a region, by id, each with its weight.",
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "requests": {
+        "additionalProperties": false,
+        "properties": {
+          "delivery": {
+            "additionalProperties": false,
+            "properties": {
+              "channel": {
+                "description": "`host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.",
+                "enum": [
+                  "host_stream",
+                  "presigned_redirect"
+                ],
+                "type": "string"
+              },
+              "redirect_ttl": {
+                "description": "How long a redirect URL stays valid, minted anew per download; 1s to 1h.",
+                "examples": [
+                  "30s",
+                  "15m",
+                  "1h 30m",
+                  "90d"
+                ],
+                "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "hosts": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "tenants": {
+                  "description": "The tenants it may act in; every tenant when unset.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "description": "The host backends allowed to act for their subjects, by credential, each with the\ntenants it may act in.",
+            "type": "object"
+          },
+          "listen": {
+            "description": "Address the HTTP server listens on.",
+            "type": "string"
+          },
+          "max_attempts": {
+            "description": "Attempts per task of a requested job.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "singleton_class": {
+            "description": "The class the requested jobs' singleton tasks run in; one of the engine's classes.",
+            "examples": [
+              "control",
+              "extract.light",
+              "extract.heavy"
+            ],
+            "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+            "type": "string"
+          },
+          "ticket_key": {
+            "description": "Key tickets are digested with (HMAC-SHA-256): at least 32 bytes of standard base64.\nPlain SHA-256 when unset.",
+            "type": "string",
+            "writeOnly": true
+          },
+          "ticket_ttl": {
+            "description": "How long a minted ticket can be redeemed; at most an hour.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "store": {
+        "additionalProperties": false,
+        "properties": {
+          "max_defer": {
+            "default": "7d",
+            "description": "How long after its creation a job without a deadline may keep deferring tasks whose\nsource is not ready; a job with a deadline defers until the deadline instead.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "max_in_flight_per_job": {
+            "default": 8,
+            "description": "Most tasks of one job leased at once, so one job cannot take every worker.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_after_max": {
+            "default": "1h",
+            "description": "Longest wait a section's retry hint (`SectionError::retry_after`) can ask for, so a\nhostile `Retry-After` cannot park a task for years.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "retry_base": {
+            "default": "1s",
+            "description": "Delay before the first retry; doubles per attempt.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "retry_max": {
+            "default": "5m",
+            "description": "Longest retry delay.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "sweeper": {
+        "additionalProperties": false,
+        "properties": {
+          "batch": {
+            "description": "Artifacts claimed at once.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "claim_lease": {
+            "description": "How long a claimed purge may take before another sweeper retries it.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "drain": {
+            "description": "Wait after the last download of an exhausted or expired artifact, so its reader has opened\nthe blob. With presigned redirects, at least their lifetime\n(`tabula_archive::Delivery::check_drain`).",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "interval": {
+            "description": "Wait between passes.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "orphan_grace": {
+            "description": "Age at which a blob nothing refers to is deleted. At least an hour: a blob is written\nbefore the row that refers to it.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "temp_grace": {
+            "description": "Age at which a temporary file from a write that never finished is deleted. Writes still\nstreaming stay younger than this.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "tasks": {
+        "additionalProperties": false,
+        "properties": {
+          "lease": {
+            "default": "1m",
+            "description": "How long a claimed task stays leased without a heartbeat.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          },
+          "lease_token_key": {
+            "description": "The key lease tokens are sealed with: 32 bytes of standard base64, the same on every\nreplica. Changing it invalidates every lease in flight; their tasks are retried.",
+            "type": "string",
+            "writeOnly": true
+          },
+          "listen": {
+            "default": "0.0.0.0:50051",
+            "description": "Address the gRPC server listens on.",
+            "type": "string"
+          },
+          "max_claim": {
+            "default": 16,
+            "description": "Most tasks one claim returns.",
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_part_bytes": {
+            "default": 67108864,
+            "description": "Largest part a remote extract may produce, in bytes; the archive's volume cap is checked\nagainst it.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_wait": {
+            "default": "20s",
+            "description": "Longest a claim waits for work before answering with none.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "telemetry": {
+        "additionalProperties": false,
+        "properties": {
+          "log_format": {
+            "default": "json",
+            "description": "How each record is written: `json`, one object per line, or `plain` text.",
+            "enum": [
+              "json",
+              "plain"
+            ],
+            "type": "string"
+          },
+          "log_level": {
+            "default": "info",
+            "description": "Which records are written, as `tracing` filter directives: a level (`info`), or a level\nper target (`warn,tabula_server=debug`).",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "terms": {
+        "additionalProperties": false,
+        "properties": {
+          "max_downloads": {
+            "description": "Downloads each volume allows: 1 to 2147483647, the artifact store's 32-bit count.",
+            "maximum": 2147483647,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ttl": {
+            "description": "Time from the end of the assembly until the volumes expire: 1 second to 365 days.",
+            "examples": [
+              "30s",
+              "15m",
+              "1h 30m",
+              "90d"
+            ],
+            "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "workers": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "properties": {
+            "sections": {
+              "description": "The sections it may register and serve; each has one owner.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "tenants": {
+              "description": "The tenants whose restrictions it may watch; every tenant when unset.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "sections"
+          ],
+          "type": "object"
+        },
+        "description": "Each remote worker's credential (the token's `sub`, for a ServiceAccount\n`system:serviceaccount:<namespace>:<name>`) and what it may serve.",
+        "type": "object"
+      }
+    },
+    "title": "tabula-server configuration",
+    "type": "object"
+  },
+  "external": {
+    "env": [],
+    "ignore": [],
+    "unknown": "reject"
+  }
+}

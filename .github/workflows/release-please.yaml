@@ -6,6 +6,12 @@ name: release-please
 # release. The tag is the artefact: every crate is `publish = false` and consumed as a tagged git
 # dependency, all of them under the one version.
 #
+# The release also publishes the tabula-server image (`apps/server/Dockerfile`) to Docker Hub and
+# GitHub Container Registry under the release tag. Both registries are named in one build per
+# architecture and receive the same manifests, so a digest quoted from one resolves in the other.
+# The image's configuration contract is checked against the pushed image, attached to its digest
+# as an OCI referrer, and both are signed with cosign.
+#
 # The README and `Cargo.lock` are not maintained here. `generate.yaml` re-renders the README from
 # the version in `Cargo.toml` and re-resolves the lockfile on every pull request, so the release
 # pull request carries both.
@@ -23,6 +29,10 @@ concurrency:
 
 permissions: {}
 
+env:
+  DOCKERHUB_REPO: docker.io/timschoenle/tabula-server
+  GHCR_REPO: ghcr.io/timschoenle/tabula-server
+
 jobs:
   release-please:
     name: Release Please
@@ -34,8 +44,10 @@ jobs:
     # Nothing for `GITHUB_TOKEN`: every write below (the release commit, the tag, the GitHub
     # release and the release pull request) is made with the App token minted in this job.
     permissions: {}
-    # Per package, because `release-please` namespaces its outputs by path once a manifest names
-    # more than one: `<path>--release_created`, where `<path>` is the key under `packages` in
+    # One package (`.`), so the outputs are not namespaced by path.
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -62,3 +74,341 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+  # Each architecture is built on a runner of its own architecture and pushed untagged to both
+  # registries, addressed only by digest. `docker-release` merges them into one tagged index per
+  # registry.
+  docker-build:
+    environment:
+      name: release
+      deployment: false
+    name: Docker Build (${{ matrix.arch }})
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read # to check out the tag
+      packages: write # to push to GitHub Container Registry
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # The tag release-please just cut, not the event commit: a queued run can release a newer
+      # merge than the one that triggered it.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
+
+      # Downloaded fresh rather than restored from the Actions cache, where a poisoned entry
+      # would end up in the published image.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Labels only; the tag is set per registry in `docker-release`. Revision and ref come from
+      # the checked-out tag, not from the event.
+      - name: Extract metadata (labels) for Docker
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          context: git
+          images: |
+            ${{ env.DOCKERHUB_REPO }}
+            ${{ env.GHCR_REPO }}
+          tags: |
+            type=raw,value=${{ needs.release-please.outputs.tag_name }}
+
+      # One build, two destinations: the `name` CSV field holds both repositories, so BuildKit
+      # pushes the same manifest to each and the digest below resolves in both.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          sbom: true
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,"name=${{ env.DOCKERHUB_REPO }},${{ env.GHCR_REPO }}",push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            version=${{ needs.release-please.outputs.tag_name }}
+            release=${{ needs.release-please.outputs.tag_name }}
+            VERSION=${{ needs.release-please.outputs.tag_name }}
+
+      # The same build graph, so BuildKit serves the generator from the cache it just wrote. The
+      # exported bytes are what get attached to the digest, so they must be the bytes in the image.
+      - name: Export the config contract
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --file apps/server/Dockerfile \
+            --target contract-export \
+            --platform "${PLATFORM}" \
+            --output "type=local,dest=/tmp/contract" \
+            --build-arg "VERSION=${TAG}" \
+            .
+
+      - name: Upload the config contract
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-${{ matrix.arch }}
+          path: /tmp/contract/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-release:
+    environment:
+      name: release
+      deployment: false
+    name: Docker Release
+    needs: [ release-please, docker-build ]
+    if: ${{ needs.release-please.outputs.release_created }}
+    outputs:
+      image_digest: ${{ steps.manifest.outputs.digest }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # to check out the tag
+      packages: write # to push the index to GitHub Container Registry
+      id-token: write # cosign keyless signing
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # The contract check reads a script from the repository.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
+
+      # Makes the contract attach below idempotent; it shells out to the `oras` installed further
+      # down. Before Install Cosign, because this action also puts a cosign on PATH and the job's
+      # own pinned cosign must be the one that signs.
+      - name: Install terrace-contract
+        uses: TimSchoenle/actions/actions/terrace/setup@0103074813f9108bc51142caa830d66809db4c06 # tag=actions-terrace-setup-v4.0.6
+        with:
+          # renovate: datasource=github-releases depName=TimSchoenle/terrace-config extractVersion=^terrace-contract-v(?<version>.+)$
+          version: '0.15.0'
+          oras: 'false'
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Reads one platform's config blob and filesystem out of a multi-platform index.
+      - name: Install Crane
+        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+
+      # Pinned by version as well: which fallback an OCI 1.0 registry (Docker Hub) gets for
+      # referrers is the client's decision.
+      - name: Install ORAS
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.3.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      # Not merged: each architecture's copy stays apart so they can be compared.
+      - name: Download the config contracts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/contracts
+          pattern: contract-*
+
+      # One index per registry from that registry's own by-digest references, in the same order,
+      # so the two indexes are the same bytes and the same digest.
+      - name: Create multi-platform manifest lists and push
+        working-directory: /tmp/digests
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          for repo in "${DOCKERHUB_REPO}" "${GHCR_REPO}"; do
+            references=""
+            for digest in *; do
+              references="${references} ${repo}@sha256:${digest}"
+            done
+            # shellcheck disable=SC2086 # one string holding several arguments
+            docker buildx imagetools create -t "${repo}:${TAG}" ${references}
+          done
+
+      # Asserted rather than assumed: if the two differ, the checks below would cover one
+      # registry and not the other.
+      - name: Resolve pushed image digest
+        id: manifest
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          digest_of() {
+            docker buildx imagetools inspect "$1:${TAG}" --format '{{json .Manifest}}' | jq -r '.digest'
+          }
+          DIGEST="$(digest_of "${DOCKERHUB_REPO}")"
+          GHCR_DIGEST="$(digest_of "${GHCR_REPO}")"
+          if [ "${DIGEST}" != "${GHCR_DIGEST}" ]; then
+            echo "error: ${DOCKERHUB_REPO}:${TAG} is ${DIGEST} and ${GHCR_REPO}:${TAG} is" >&2
+            echo "       ${GHCR_DIGEST}: the registries serve different images under one tag." >&2
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Multi-platform index digest: ${DIGEST}"
+
+      # Every architecture renders the document from one tree with one set of arguments, so the
+      # copies must be byte-identical; otherwise which one is attached would be arbitrary.
+      - name: Reduce the per-architecture contracts to one
+        run: |
+          set -euo pipefail
+          canonical=""
+          for dir in /tmp/contracts/contract-*; do
+            [ -d "${dir}" ] || continue
+            if [ -z "${canonical}" ]; then
+              canonical="${dir}"
+              continue
+            fi
+            cmp "${canonical}/contract.json"   "${dir}/contract.json"
+            cmp "${canonical}/contract.labels" "${dir}/contract.labels"
+          done
+          if [ -z "${canonical}" ]; then
+            echo "error: no build job exported a config contract." >&2
+            exit 1
+          fi
+          cp "${canonical}/contract.json"   /tmp/contract.json
+          cp "${canonical}/contract.labels" /tmp/contract.labels
+
+      # Every platform in the index (provenance and SBOM manifests are `unknown/unknown`), read
+      # from the registry: labels live in each manifest's own config blob. Nothing is attached or
+      # signed until this passes. `crane config` reports `.config.Labels`.
+      - name: Verify the pushed image against its config contract
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          platforms="$(docker buildx imagetools inspect "${DOCKERHUB_REPO}@${DIGEST}" --format '{{json .Manifest}}' \
+            | jq -r '.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)/\(.platform.architecture)"')"
+          if [ -z "${platforms}" ]; then
+            echo "error: ${DIGEST} lists no platforms, so nothing was checked." >&2
+            exit 1
+          fi
+          status=0
+          for platform in ${platforms}; do
+            slug="${platform//\//-}"
+            crane config --platform "${platform}" "${DOCKERHUB_REPO}@${DIGEST}" \
+              | jq -c '.config.Labels' > "labels.${slug}.json"
+            if ! bash .github/scripts/verify-contract-labels.sh \
+                   "labels.${slug}.json" /tmp/contract.labels "${platform}"; then
+              status=1
+              continue
+            fi
+            # The in-image copy and the bytes about to be attached are one document; the path
+            # comes from the label.
+            contract_path="$(jq -r '.["dev.terrace.config.contract.path"]' "labels.${slug}.json")"
+            crane export --platform "${platform}" "${DOCKERHUB_REPO}@${DIGEST}" - \
+              | tar -xO "${contract_path#/}" > "from-image.${slug}.json"
+            if ! cmp "from-image.${slug}.json" /tmp/contract.json; then
+              echo "error: ${platform}: the copy at ${contract_path} is not the document being" >&2
+              echo "       attached to this digest." >&2
+              status=1
+            fi
+          done
+          exit "${status}"
+
+      - name: Sign the images with GitHub OIDC Token
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes \
+            "${DOCKERHUB_REPO}:${TAG}@${DIGEST}" \
+            "${GHCR_REPO}:${TAG}@${DIGEST}"
+
+      # Attached to the digest, not a tag, verbatim. `terrace-contract image attach` is
+      # idempotent: a referrer with these bytes is reused, one with other bytes fails the step,
+      # and only a digest with none gets a new one. It prints the referrer's digest, which is what
+      # gets signed; nothing reads `oras discover` back, because Docker Hub's referrers index is
+      # eventually consistent. Registries are named in full: `oras` applies no `docker.io`
+      # default.
+      - name: Attach and sign the config contract on both registries
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for repo in "${DOCKERHUB_REPO}" "${GHCR_REPO}"; do
+            referrer="$(terrace-contract image attach /tmp/contract.json --image "${repo}@${DIGEST}")"
+            if [[ ! "${referrer}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "error: terrace-contract image attach printed '${referrer}' for" >&2
+              echo "       ${repo}@${DIGEST}, which is not a referrer digest. Nothing is signed." >&2
+              exit 1
+            fi
+            cosign sign --yes "${repo}@${referrer}"
+          done
