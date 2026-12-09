@@ -155,6 +155,7 @@ pub struct ClaimResponse {
 }
 /// A unit of work over one partition.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct Partition {
     /// The section's own bounds, one JSON value as text.
     #[prost(string, tag = "1")]

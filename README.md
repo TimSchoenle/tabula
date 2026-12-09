@@ -45,6 +45,7 @@ stable, and the crates are not published: depend on a git tag.
 | `tabula-proto` | the task API contract (`tabula.task.v1`): protobuf types and the tonic client and server, generated and committed | gRPC |
 | `tabula-server` | the task API for remote workers (`tabula.task.v1`), with ServiceAccount and OIDC token checks and per-principal scopes | gRPC |
 | `tabula-remote` | serving sections from another service: the worker that claims their tasks from `tabula-server`, and a local copy of restrictions | gRPC |
+| `tabula-sql` | declarative sections over the host's own tables, and a check that every table holding subject data is covered | Postgres |
 
 `crates/runtime/examples/minimal.rs` is a complete host in about 200 lines. Run it with
 `TABULA_DATABASE_URL=… cargo run -p tabula-runtime --example minimal`.
@@ -67,6 +68,22 @@ stable, and the crates are not published: depend on a git tag.
 A host uses, but does not implement, `JobStore`, `ArtifactStore`, `TicketStore`,
 `RestrictionStore` and `AuditStore` (`tabula_store_pg::PgJobStore` implements all five), and `BlobStore`
 (`tabula_blob`). A `Placement` is optional: see [Blob stores and placement](#blob-stores-and-placement).
+
+### Sections over the host's tables
+
+Most sections are one table each. `tabula_sql::SqlSection` is that section described instead
+of written: the table, the column holding the subject (or its identifier in a namespace), an
+optional tenant column, the key that pages the rows, the exported columns, and whether erasure
+deletes the rows or overwrites columns (which must include the subject column, so a replay
+finds nothing). Plan pages the subject's rows by key, extract reads each page as JSON objects,
+erase works in bounded batches and verify checks that nothing is left. Names are checked
+identifiers and every value is a bound parameter; errors carry the SQLSTATE, never Postgres's
+message, which can quote the subject's identifier.
+
+`tabula_sql::Coverage` keeps the set of sections honest. It lists every table in the given
+schemas with a column that marks subject data (`user_id`, `email`, ... by default) and reports
+the ones with neither a section nor a recorded exemption, and exemptions for tables that are
+gone. Run it in a test, so a migration that adds such a column cannot ship without a decision.
 
 ### Testing sections
 

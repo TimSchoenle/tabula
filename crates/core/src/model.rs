@@ -279,10 +279,22 @@ impl From<TaskClass> for String {
 ///
 /// `bounds` are opaque keyset bounds the section interprets; `cost` is an estimated row count
 /// used to pick a task class and to keep large work away from small workers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Bounds can hold key values of the subject's rows, which may be personal (a unique email used
+/// as the paging key), so `Debug` leaves them out.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Partition {
     /// Keyset bounds, opaque to the engine.
     pub bounds: serde_json::Value,
     /// Estimated number of rows.
     pub cost: u64,
+}
+
+impl std::fmt::Debug for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partition")
+            .field("bounds", &"<redacted>")
+            .field("cost", &self.cost)
+            .finish()
+    }
 }

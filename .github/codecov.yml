@@ -80,6 +80,9 @@ component_management:
     - component_id: tabula_remote
       name: tabula-remote
       paths: ['crates/remote/**']
+    - component_id: tabula_sql
+      name: tabula-sql
+      paths: ['crates/sql/**']
     - component_id: tabula_testkit
       name: tabula-testkit
       paths: ['crates/testkit/**']
