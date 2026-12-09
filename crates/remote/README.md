@@ -52,8 +52,9 @@ does in the embedded runtime.
 
 `Restrictions::watch` follows `WatchRestrictions` for the tenants the credential may watch,
 reconnecting from its last cursor. `is_restricted` answers from memory, and refuses
-(`RestrictionsError`) until the first snapshot arrived and while the stream has been down longer
-than the allowed staleness. Treat a refusal as restricted.
+(`RestrictionsError`) until the first snapshot arrived, and once the copy has not been current
+for longer than the allowed staleness: the stream is down, a reopened stream has not yet replayed
+what it missed, or the watch stopped. Treat a refusal as restricted.
 
 ## Transport and credentials
 

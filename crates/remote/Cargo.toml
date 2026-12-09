@@ -20,7 +20,7 @@ tabula-core = { path = "../core" }
 tabula-proto = { path = "../proto" }
 thiserror = { workspace = true }
 time = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "fs"] }
 tokio-util = { workspace = true }
 # A client over `Channel`: the host builds the channel (TLS, keepalive) and hands it over.
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }

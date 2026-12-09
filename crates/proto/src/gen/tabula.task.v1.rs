@@ -335,7 +335,8 @@ pub struct WatchRestrictionsResponse {
     pub cursor: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
     pub restriction: ::core::option::Option<Restriction>,
-    /// True on the message that ends the snapshot, which carries no restriction.
+    /// True on the one message that says the stream has caught up: it ends the snapshot, or
+    /// the replay of the changes a resumed stream missed. It carries no restriction.
     #[prost(bool, tag = "3")]
     pub synced: bool,
 }

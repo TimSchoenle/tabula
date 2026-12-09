@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use secrecy::ExposeSecret;
 use tabula_core::{
     EraseContext, ExtractContext, Partition, PlanContext, RowSink, Section, SectionEraser,
     SectionError,
@@ -15,6 +16,7 @@ use tabula_proto::task::v1 as pb;
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::{TaskClient, retryable};
 use crate::convert::{
@@ -81,13 +83,16 @@ pub struct RemoteWorkerConfig {
     pub batch_bytes: usize,
     /// Longest wait between retries of a failed claim or registration.
     pub retry_max: Duration,
+    /// Longest one `Complete`, `Fail` or `Release` call may take before it counts as failed
+    /// and is retried; a settlement makes at most 4 calls.
+    pub settle_timeout: Duration,
     /// Sent with each registration, for the server's logs.
     pub sdk: String,
 }
 
 impl Default for RemoteWorkerConfig {
     /// 4 tasks at once, 20 s claims, batches of up to 1000 rows and 4 MiB, retries up to 30 s
-    /// apart.
+    /// apart, settle calls of up to 30 s.
     fn default() -> Self {
         Self {
             concurrency: NonZeroU32::new(4).unwrap_or(NonZeroU32::MIN),
@@ -95,6 +100,7 @@ impl Default for RemoteWorkerConfig {
             batch_rows: 1000,
             batch_bytes: 4 << 20,
             retry_max: Duration::from_secs(30),
+            settle_timeout: Duration::from_secs(30),
             sdk: concat!("tabula-remote/", env!("CARGO_PKG_VERSION")).to_owned(),
         }
     }
@@ -281,7 +287,11 @@ impl RemoteWorker {
                     sdk: self.shared.config.sdk.clone(),
                     section: Some(registration.clone()),
                 };
-                match self.shared.client.register(request).await {
+                let registered = tokio::select! {
+                    () = shutdown.cancelled() => return Ok(None),
+                    registered = self.shared.client.register(request) => registered,
+                };
+                match registered {
                     Ok(response) => break response.task_class,
                     Err(status) if retryable(&status) => {
                         tracing::warn!(section = %name, %status, "tabula-remote retries a registration");
@@ -356,12 +366,15 @@ enum Stopped {
 
 async fn handle(shared: &Shared, task: pb::Task, shutdown: CancellationToken) {
     let lease_gone = CancellationToken::new();
-    let heartbeats = tokio::spawn(heartbeat(
+    // Both guards act when this handler is dropped too (the worker dropped, a section
+    // panicked): a heartbeat left running would keep extending a lease nobody works on.
+    let heartbeats = AbortOnDropHandle::new(tokio::spawn(heartbeat(
         shared.client.clone(),
         task.clone(),
         lease_gone.clone(),
-    ));
+    )));
     let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     let outcome = tokio::select! {
         result = work(shared, &task, cancel.clone()) => Ok(result),
         () = lease_gone.cancelled() => Err(Stopped::LeaseGone),
@@ -374,7 +387,7 @@ async fn handle(shared: &Shared, task: pb::Task, shutdown: CancellationToken) {
         Ok(Err(error)) => {
             let request = failure(&task, &error);
             let client = shared.client.clone();
-            report(&task, "fail", || {
+            report(shared, &task, "fail", || {
                 let (client, request) = (client.clone(), request.clone());
                 async move { client.fail(request).await.map(|r| r.outcome()) }
             })
@@ -389,7 +402,7 @@ async fn handle(shared: &Shared, task: pb::Task, shutdown: CancellationToken) {
                 lease_token: task.lease_token.clone(),
             };
             let client = shared.client.clone();
-            report(&task, "release", || {
+            report(shared, &task, "release", || {
                 let (client, request) = (client.clone(), request.clone());
                 async move { client.release(request).await.map(|r| r.outcome()) }
             })
@@ -412,15 +425,16 @@ async fn settle_done(shared: &Shared, task: &pb::Task, done: Done) {
         Done::Settled => {}
     }
     let client = shared.client.clone();
-    report(task, "complete", || {
+    report(shared, task, "complete", || {
         let (client, request) = (client.clone(), request.clone());
         async move { client.complete(request).await.map(|r| r.outcome()) }
     })
     .await;
 }
 
-/// Makes a settle call, retrying what may pass on retry a few times.
-async fn report<F, Fut>(task: &pb::Task, what: &str, call: F)
+/// Makes a settle call, retrying what may pass on retry a few times. Each call is bounded by
+/// `settle_timeout`, so a settlement ends within about 4 of them plus 2 s of backoff.
+async fn report<F, Fut>(shared: &Shared, task: &pb::Task, what: &str, call: F)
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<pb::SettleOutcome, tonic::Status>>,
@@ -428,7 +442,14 @@ where
     const ATTEMPTS: u32 = 4;
     let mut backoff = Backoff::new(Duration::from_secs(5));
     for attempt in 1..=ATTEMPTS {
-        match call().await {
+        let outcome = tokio::time::timeout(shared.config.settle_timeout, call())
+            .await
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(
+                    "the settle call took longer than settle_timeout",
+                ))
+            });
+        match outcome {
             Ok(pb::SettleOutcome::LeaseLost) => {
                 tracing::info!(task = %task.task_id, what, "tabula-remote settled too late: the lease was lost");
                 return;
@@ -454,13 +475,21 @@ async fn heartbeat(client: TaskClient, task: pb::Task, gone: CancellationToken) 
             Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or(Duration::ZERO)
         });
         tokio::time::sleep((left / 3).max(Duration::from_secs(1))).await;
-        match client
-            .heartbeat(pb::HeartbeatRequest {
-                task_id: task.task_id.clone(),
-                lease_token: task.lease_token.clone(),
-            })
-            .await
-        {
+        // A heartbeat still pending when the lease runs out cannot save it: the server may
+        // hand the task to another worker, so stop working on it here.
+        let until_expiry = expires.map_or(Duration::from_secs(10), |at| {
+            Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or(Duration::ZERO)
+        });
+        let request = pb::HeartbeatRequest {
+            task_id: task.task_id.clone(),
+            lease_token: task.lease_token.clone(),
+        };
+        let Ok(answer) = tokio::time::timeout(until_expiry, client.heartbeat(request)).await else {
+            tracing::warn!(task = %task.task_id, "tabula-remote gave up a task: no heartbeat answer before the lease ran out");
+            gone.cancel();
+            return;
+        };
+        match answer {
             Ok(response) if response.outcome() == pb::HeartbeatOutcome::Extended => {
                 expires = convert::timestamp(response.lease_expires_at.as_ref()).or(expires);
             }
@@ -512,7 +541,7 @@ async fn work(
     match task.phase() {
         pb::Phase::Plan => {
             let plan = PlanContext::new(&cx.subject, cx.as_of, cx.job, cancel)
-                .with_identifier(cx.identifier.as_deref());
+                .with_identifier(cx.identifier.as_ref().map(ExposeSecret::expose_secret));
             Ok(Done::Plan(timed(limit, section.plan(&plan)).await?))
         }
         pb::Phase::Extract => {
@@ -524,7 +553,7 @@ async fn work(
                 cx.attempt,
                 cancel,
             )
-            .with_identifier(cx.identifier.as_deref());
+            .with_identifier(cx.identifier.as_ref().map(ExposeSecret::expose_secret));
             let mut sink = Batches::new(&shared.client, task, &shared.config);
             timed(limit, section.extract(&extract, &mut sink)).await?;
             sink.flush().await?;
@@ -563,7 +592,7 @@ fn eraser(entry: &RemoteSection) -> Result<&dyn SectionEraser, SectionError> {
 
 fn erase_context(cx: &TaskContext, cancel: CancellationToken) -> EraseContext<'_> {
     EraseContext::new(&cx.subject, cx.as_of, cx.job, cx.attempt, cancel)
-        .with_identifier(cx.identifier.as_deref())
+        .with_identifier(cx.identifier.as_ref().map(ExposeSecret::expose_secret))
 }
 
 /// Erases batches until one removes nothing, reporting each.

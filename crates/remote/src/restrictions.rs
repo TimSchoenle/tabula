@@ -21,12 +21,14 @@ pub enum RestrictionsError {
     /// The first snapshot has not arrived yet.
     #[error("the restriction snapshot has not arrived yet")]
     NotSynced,
-    /// The stream has been down longer than the allowed staleness; the copy may miss changes.
-    #[error("the restriction stream has been down for {0:?}")]
+    /// The copy has not been known current for longer than the allowed staleness: the stream
+    /// is down, has not caught up since it reopened, or the watch stopped. It may miss changes.
+    #[error("the restriction copy has not been current for {0:?}")]
     Stale(Duration),
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+/// No `Debug`: the subject id is personal data.
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
     tenant: String,
     subject: String,
@@ -40,8 +42,10 @@ struct State {
     /// Active restrictions per key, by id, so two restrictions on one key lift separately.
     active: HashMap<Key, Vec<(String, Option<OffsetDateTime>)>>,
     cursor: Option<String>,
+    /// The first snapshot arrived whole.
     synced: bool,
-    /// When the stream last went down; `None` while it is up.
+    /// Since when the copy may miss changes: the stream went down, or was reopened and has
+    /// not yet said it caught up, or the watch stopped. `None` while the copy is current.
     down_since: Option<Instant>,
 }
 
@@ -66,6 +70,16 @@ impl State {
             .entry(key)
             .or_default()
             .push((r.id.clone(), lifted));
+    }
+
+    /// Forgets a snapshot that never arrived whole, so the next stream starts a new one: a
+    /// resumed stream would not send the marker that ends it.
+    fn restart_snapshot(&mut self) {
+        if !self.synced {
+            self.by_id.clear();
+            self.active.clear();
+            self.cursor = None;
+        }
     }
 
     fn restricted(&self, key: &Key, now: OffsetDateTime) -> bool {
@@ -93,7 +107,8 @@ impl std::fmt::Debug for Restrictions {
 
 impl Restrictions {
     /// Starts watching through `client` until `shutdown` fires. Answers are refused until the
-    /// first snapshot arrived, and while the stream has been down longer than `max_stale`.
+    /// first snapshot arrived, and once the copy has not been current for longer than `max_stale`
+    /// (the stream is down or still replaying what it missed, or `shutdown` fired).
     ///
     /// Must be called from within a Tokio runtime: the watch runs as a task of its own, and
     /// reconnects with backoff from the last cursor it saw.
@@ -103,7 +118,12 @@ impl Restrictions {
             state: Arc::new(RwLock::new(State::default())),
             max_stale,
         };
-        tokio::spawn(follow(client, Arc::clone(&restrictions.state), shutdown));
+        let state = Arc::clone(&restrictions.state);
+        tokio::spawn(async move {
+            follow(client, &state, shutdown).await;
+            // Nothing keeps the copy current any more; clones still held go stale.
+            down(&state);
+        });
         restrictions
     }
 
@@ -136,24 +156,31 @@ impl Restrictions {
     }
 }
 
-async fn follow(client: TaskClient, state: Arc<RwLock<State>>, shutdown: CancellationToken) {
+fn down(state: &RwLock<State>) {
+    state
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .down_since
+        .get_or_insert_with(Instant::now);
+}
+
+async fn follow(client: TaskClient, state: &RwLock<State>, shutdown: CancellationToken) {
     let mut wait = Duration::from_millis(250);
     while !shutdown.is_cancelled() {
-        let after = state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cursor
-            .clone();
+        let after = {
+            let mut s = state.write().unwrap_or_else(PoisonError::into_inner);
+            s.restart_snapshot();
+            s.cursor.clone()
+        };
         let opened = tokio::select! {
             () = shutdown.cancelled() => return,
-            opened = client.watch(pb::WatchRestrictionsRequest { after: after.clone() }) => opened,
+            opened = client.watch(pb::WatchRestrictionsRequest { after }) => opened,
         };
         match opened {
             Ok(mut stream) => {
-                {
-                    let mut s = state.write().unwrap_or_else(PoisonError::into_inner);
-                    s.down_since = None;
-                }
+                // Opening is not catching up: the copy counts as current again only once the
+                // stream sends its `synced` marker, after replaying what it missed.
+                down(state);
                 wait = Duration::from_millis(250);
                 loop {
                     let next = tokio::select! {
@@ -169,9 +196,9 @@ async fn follow(client: TaskClient, state: Arc<RwLock<State>>, shutdown: Cancell
                             if !message.cursor.is_empty() {
                                 s.cursor = Some(message.cursor);
                             }
-                            // A resumed stream sends no marker: the copy it resumes is whole.
                             if message.synced {
                                 s.synced = true;
+                                s.down_since = None;
                             }
                         }
                         Some(Err(status)) => {
@@ -186,10 +213,7 @@ async fn follow(client: TaskClient, state: Arc<RwLock<State>>, shutdown: Cancell
                 tracing::warn!(%status, "tabula-remote could not watch restrictions");
             }
         }
-        {
-            let mut s = state.write().unwrap_or_else(PoisonError::into_inner);
-            s.down_since.get_or_insert_with(Instant::now);
-        }
+        down(state);
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(wait) => {}
@@ -232,5 +256,21 @@ mod tests {
         // A lift in the future still restricts until it passes.
         state.apply(&restriction("r3", "s-1", Some(now.unix_timestamp() + 3600)));
         assert!(state.restricted(&key, now));
+    }
+
+    #[test]
+    fn an_unfinished_snapshot_starts_over_and_a_finished_one_resumes() {
+        let mut state = State::default();
+        state.apply(&restriction("r1", "s-1", None));
+        state.cursor = Some("7".to_owned());
+        state.restart_snapshot();
+        assert!(state.cursor.is_none() && state.by_id.is_empty() && state.active.is_empty());
+
+        state.apply(&restriction("r1", "s-1", None));
+        state.cursor = Some("7".to_owned());
+        state.synced = true;
+        state.restart_snapshot();
+        assert_eq!(state.cursor.as_deref(), Some("7"));
+        assert_eq!(state.by_id.len(), 1);
     }
 }

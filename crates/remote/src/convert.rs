@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use secrecy::SecretString;
 use tabula_core::{
     ErasePolicy, ExportPolicy, JobId, Partition, Section, SectionEraser, SectionError,
     SectionErrorKind, SubjectRef, TenantId,
@@ -114,7 +115,8 @@ pub(crate) fn registration(
 /// A claimed task's context, read out of the message once.
 pub(crate) struct TaskContext {
     pub(crate) subject: SubjectRef,
-    pub(crate) identifier: Option<String>,
+    /// Personal data: exposed only to build a section's context.
+    pub(crate) identifier: Option<SecretString>,
     pub(crate) job: JobId,
     pub(crate) as_of: OffsetDateTime,
     pub(crate) attempt: u32,
@@ -145,7 +147,7 @@ pub(crate) fn context(task: &pb::Task) -> Result<TaskContext, SectionError> {
     };
     Ok(TaskContext {
         subject,
-        identifier: task.identifier.clone(),
+        identifier: task.identifier.clone().map(SecretString::from),
         job,
         as_of,
         attempt: task.attempt.max(1),
@@ -193,6 +195,8 @@ pub(crate) fn status_error(status: tonic::Status) -> SectionError {
 
 #[cfg(test)]
 mod tests {
+    use secrecy::ExposeSecret;
+
     use super::*;
 
     #[test]
@@ -218,7 +222,10 @@ mod tests {
         assert_eq!(cx.job, job);
         assert_eq!(cx.subject.tenant().as_str(), "acme");
         assert_eq!(cx.subject.id(), "s-1");
-        assert_eq!(cx.identifier.as_deref(), Some("a@example.org"));
+        assert_eq!(
+            cx.identifier.as_ref().map(ExposeSecret::expose_secret),
+            Some("a@example.org")
+        );
         assert_eq!(cx.as_of.unix_timestamp(), 1_700_000_000);
         assert_eq!(cx.attempt, 2);
         assert_eq!(cx.partition.bounds["from"], 3);
