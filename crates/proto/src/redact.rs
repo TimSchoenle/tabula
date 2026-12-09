@@ -1,10 +1,11 @@
 //! `Debug` for the messages that carry personal data or a credential. The derived one would print
-//! a subject's identifiers, exported rows and lease tokens into logs and traces, so these print
-//! everything else and mark those fields as redacted. The wire format is untouched.
+//! a subject's identifiers, exported rows, partition bounds and lease tokens into logs and
+//! traces, so these print everything else and mark those fields as redacted. The wire format is
+//! untouched.
 
 use core::fmt;
 
-use crate::task::v1::{AppendRowsRequest, Restriction, Task};
+use crate::task::v1::{AppendRowsRequest, Partition, Restriction, Task};
 
 const REDACTED: &str = "<redacted>";
 
@@ -40,6 +41,16 @@ impl fmt::Debug for AppendRowsRequest {
     }
 }
 
+/// Bounds can hold key values of the subject's rows.
+impl fmt::Debug for Partition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Partition")
+            .field("bounds", &REDACTED)
+            .field("cost", &self.cost)
+            .finish()
+    }
+}
+
 impl fmt::Debug for Restriction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Restriction")
@@ -66,11 +77,18 @@ mod tests {
             subject_id: "alice@example.com".to_owned(),
             identifier: Some("alice-handle".to_owned()),
             section: "orders".to_owned(),
+            partition: Some(Partition {
+                bounds: r#"{"from":"bob@example.com"}"#.to_owned(),
+                cost: 7,
+            }),
             ..Task::default()
         };
         let text = format!("{task:?}");
-        assert!(text.contains("t-1") && text.contains("orders"), "{text}");
-        for secret in ["secret-token", "alice@example.com", "alice-handle"] {
+        assert!(
+            text.contains("t-1") && text.contains("orders") && text.contains("cost: 7"),
+            "{text}"
+        );
+        for secret in ["secret-token", "alice@example.com", "alice-handle", "bob@"] {
             assert!(!text.contains(secret), "{text}");
         }
         let unset = format!("{:?}", Task::default());

@@ -146,7 +146,7 @@ impl Coverage {
              FROM pg_catalog.pg_attribute a \
              JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition \
+             WHERE c.relkind IN ('r', 'p', 'f') AND NOT c.relispartition \
              AND n.nspname = ANY($1) AND a.attname = ANY($2) \
              AND a.attnum > 0 AND NOT a.attisdropped \
              ORDER BY 1, 2, 3",

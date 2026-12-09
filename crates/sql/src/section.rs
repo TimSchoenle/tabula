@@ -53,6 +53,10 @@ pub struct SqlTable {
     /// of a single-tenant host.
     pub tenant_column: Option<String>,
     /// A unique, ordered column that pages the subject's rows (usually the primary key).
+    ///
+    /// Each partition's bounds hold the key of its first row and of the next partition's, and
+    /// travel with the task (stored in the job's task, sent to a remote worker). `Debug` of a
+    /// partition leaves them out, but prefer a key that is not itself personal data.
     pub key_column: String,
     /// The columns exported, in this order; empty exports every column.
     pub columns: Vec<String>,
@@ -290,11 +294,19 @@ impl SqlSection {
     async fn types(&self) -> Result<&Types, SectionError> {
         self.types
             .get_or_try_init(|| async {
+                // The type's own name, without its modifier: a cast to `varchar(4)` or
+                // `numeric(10,2)` truncates or rounds, so two subjects could match the same rows,
+                // and `character` or `bit` without a length means a length of 1. A domain is
+                // replaced by its base type for the same reason.
                 let rows: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                    "SELECT a.attname::text, format('%I.%I', tn.nspname, t.typname) \
                      FROM pg_catalog.pg_attribute a \
                      JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_catalog.pg_type d ON d.oid = a.atttypid \
+                     JOIN pg_catalog.pg_type t \
+                       ON t.oid = CASE WHEN d.typtype = 'd' THEN d.typbasetype ELSE d.oid END \
+                     JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace \
                      WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 \
                      AND NOT a.attisdropped",
                 )
@@ -431,9 +443,12 @@ impl Section for SqlSection {
         let (filter, next) = self.subject_filter(types)?;
         let n = &self.names;
         // Every page's first key, in key order: deterministic for unchanged data, and a row
-        // added between plan and extract still falls into some page.
+        // added between plan and extract still falls into some page. A number is carried as
+        // its text: a JSON number past the 64-bit range would be read back as a rounded float,
+        // and a rounded start key could skip rows.
         let sql = format!(
-            "SELECT to_jsonb(k)::text, rn FROM (SELECT {key} AS k, \
+            "SELECT CASE WHEN jsonb_typeof(to_jsonb(k)) = 'number' THEN to_jsonb(k::text) \
+             ELSE to_jsonb(k) END::text, rn FROM (SELECT {key} AS k, \
              row_number() OVER (ORDER BY {key}) AS rn FROM {table} WHERE {filter}) s \
              WHERE (rn - 1) % ${next} = 0 ORDER BY k",
             key = n.key,
@@ -543,12 +558,18 @@ impl SectionEraser for SqlSection {
         let (filter, next) = self.subject_filter(types)?;
         let n = &self.names;
         let table = n.qualified();
-        let batch = format!("SELECT ctid FROM {table} WHERE {filter} LIMIT ${next}");
+        // A row is named by its table and `ctid`: the children of a partitioned or inherited
+        // table each number their rows, so a `ctid` alone can name another subject's row. The
+        // `ctid = ANY` keeps the row lookup a TID scan.
+        let batch = format!(
+            "WITH batch AS MATERIALIZED \
+             (SELECT tableoid AS t, ctid AS c FROM {table} WHERE {filter} LIMIT ${next})"
+        );
+        let rows = "ctid = ANY(ARRAY(SELECT c FROM batch)) \
+                    AND (tableoid, ctid) IN (SELECT t, c FROM batch)";
         let mut texts = Vec::new();
         let sql = match &self.erase {
-            SqlErase::Delete => {
-                format!("DELETE FROM {table} WHERE ctid = ANY(ARRAY({batch}))")
-            }
+            SqlErase::Delete => format!("{batch} DELETE FROM {table} WHERE {rows} RETURNING false"),
             SqlErase::Update(_) => {
                 let mut sets = Vec::new();
                 for (column, value) in &n.update {
@@ -561,13 +582,15 @@ impl SectionEraser for SqlSection {
                         } // `SqlValue` is this crate's own; every variant is handled above.
                     });
                 }
+                // Whether each overwritten row still matches the subject, read from its new
+                // values.
                 format!(
-                    "UPDATE {table} SET {} WHERE ctid = ANY(ARRAY({batch}))",
+                    "{batch} UPDATE {table} SET {} WHERE {rows} RETURNING ({filter})",
                     sets.join(", ")
                 )
             }
         };
-        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(value);
+        let mut query = sqlx::query_as::<_, (Option<bool>,)>(AssertSqlSafe(sql)).bind(value);
         if n.tenant.is_some() {
             query = query.bind(cx.subject.tenant().as_str());
         }
@@ -575,8 +598,20 @@ impl SectionEraser for SqlSection {
         for text in texts {
             query = query.bind(text);
         }
-        let done = query.execute(&self.pool).await.map_err(db_error)?;
-        Ok(done.rows_affected())
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let erased = query.fetch_all(&mut *tx).await.map_err(db_error)?;
+        if erased.iter().any(|(matches,)| *matches == Some(true)) {
+            // The value written equals the subject's (a constant or the column's default):
+            // the rows would match again on every batch, and the erasure would never finish.
+            tx.rollback().await.map_err(db_error)?;
+            return Err(SectionError::permanent(format!(
+                "the update erasure leaves rows matching the subject: the value it writes to {} \
+                 equals the subject's",
+                n.subject.as_str()
+            )));
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(u64::try_from(erased.len()).unwrap_or(u64::MAX))
     }
 
     async fn verify_erased(&self, cx: &EraseContext<'_>) -> Result<bool, SectionError> {

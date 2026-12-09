@@ -11,6 +11,7 @@ const PROTOS: &[&str] = &["tabula/task/v1/task.proto"];
 const REDACTED: &[&str] = &[
     ".tabula.task.v1.Task",
     ".tabula.task.v1.AppendRowsRequest",
+    ".tabula.task.v1.Partition",
     ".tabula.task.v1.Restriction",
 ];
 
