@@ -144,7 +144,10 @@ and the database. Either reads everything the process can, by design.
   as associated data: a worker cannot read or change one, and another principal cannot use a
   stolen one. The store's lease still fences every settle.
 - Workers never hold keys: the server seals the rows they send with the job's part key, so a
-  compromised worker leaks only the data its sections already hold. Rows must be JSON objects
+  compromised worker cannot read other sections' parts or volumes. Through the API it still
+  reads the subject ids and identifiers of its own sections' tasks, and from
+  `WatchRestrictions` the subject ids and purposes of every restriction in its tenant scope,
+  which is every tenant unless the scope names some: narrow the tenant scope to narrow that. Rows must be JSON objects
   within size limits; a planned row-schema check is not enforced yet.
 - Failure messages are capped and scrubbed of the task's subject id and identifier before they
   reach `last_error`.

@@ -9,8 +9,8 @@ use std::time::Duration;
 use futures::Stream;
 use tabula_archive::PartKey;
 use tabula_core::{
-    BlobClass, BlobError, CatalogEntry, ClaimedTask, Clock, Completion, FailureKind, Heartbeat,
-    KeyProvider, NewTask, PlaceRequest, Protocol, REMOTE_CLASS_PREFIX, Registration,
+    BlobClass, BlobError, BlobKey, CatalogEntry, ClaimedTask, Clock, Completion, FailureKind,
+    Heartbeat, KeyProvider, NewTask, PlaceRequest, Protocol, REMOTE_CLASS_PREFIX, Registration,
     RestrictionCursor, RestrictionFeed, SectionCatalog, Settle, StoreError, TaskClass, TaskId,
     TaskPhase, TenantId, WorkerId, WorkerProfile,
 };
@@ -137,30 +137,50 @@ impl TaskApi {
         Ok((principal, scope))
     }
 
-    fn grant(&self, token: &str, principal: &Principal) -> Result<Grant, Status> {
-        self.parts
+    /// Opens `token` for `principal` and checks it is the lease of `task_id`, so a worker
+    /// holding several tasks' tokens cannot settle one task with another's.
+    fn grant(&self, task_id: &str, token: &str, principal: &Principal) -> Result<Grant, Status> {
+        let grant = self
+            .parts
             .grants
             .open(token, principal)
-            .ok_or_else(|| Status::invalid_argument("the lease token is not valid"))
+            .ok_or_else(|| Status::invalid_argument("the lease token is not valid"))?;
+        if task_id != grant.task().to_string() {
+            return Err(Status::invalid_argument(
+                "the task id does not match the lease token",
+            ));
+        }
+        Ok(grant)
+    }
+
+    /// Extends the grant's lease, refusing when it is gone: rows are only accepted from the
+    /// current claim. A batch put after a lease is lost in between lands under the old claim's
+    /// key, which nothing joins.
+    async fn fence(&self, grant: &Grant) -> Result<Heartbeat, Status> {
+        self.parts
+            .jobs
+            .heartbeat(grant.task(), grant.lease(), self.config.lease, self.now())
+            .await
+            .map_err(store_status)
     }
 
     fn now(&self) -> time::OffsetDateTime {
         self.parts.clock.now()
     }
 
-    fn sealing(&self, grant: &Grant) -> Result<Option<Arc<PartKey>>, Status> {
-        grant
+    /// The key the grant's rows are sealed with. Remote extracts are always sealed: an export
+    /// without a part key is refused at claim time, so a missing one here is an error.
+    fn sealing(&self, grant: &Grant) -> Result<Arc<PartKey>, Status> {
+        let wrapped = grant
             .part_key()
             .map_err(Status::internal)?
-            .map(|wrapped| {
-                PartKey::unwrap(self.parts.keys.as_ref(), grant.job(), &wrapped)
-                    .map(Arc::new)
-                    .map_err(|err| {
-                        tracing::error!(job = %grant.job(), error = %err, "tabula cannot unwrap a part key");
-                        Status::unavailable("the part key cannot be unwrapped")
-                    })
+            .ok_or_else(|| Status::failed_precondition("the export has no part key"))?;
+        PartKey::unwrap(self.parts.keys.as_ref(), grant.job(), &wrapped)
+            .map(Arc::new)
+            .map_err(|err| {
+                tracing::error!(job = %grant.job(), error = %err, "tabula cannot unwrap a part key");
+                Status::unavailable("the part key cannot be unwrapped")
             })
-            .transpose()
     }
 
     fn target(&self, grant: &Grant) -> Result<Target<'_>, Status> {
@@ -177,11 +197,14 @@ impl TaskApi {
 
     /// Turns a claimed task into the message the worker gets, or settles it here when it cannot
     /// run remotely; `None` then.
+    ///
+    /// `claimed_at` is the time the claim was made with, which the store's lease runs from.
     async fn hand_out(
         &self,
         task: ClaimedTask,
         principal: &Principal,
         sections: &BTreeMap<String, CatalogEntry>,
+        claimed_at: time::OffsetDateTime,
     ) -> Result<Option<pb::Task>, Status> {
         let now = self.now();
         let entry = task.section.as_deref().and_then(|s| sections.get(s));
@@ -204,6 +227,24 @@ impl TaskApi {
             .as_ref()
             .and_then(|ns| task.identifiers.get(ns))
             .map(str::to_owned);
+        if task.phase == TaskPhase::Extract && task.part_key.is_none() {
+            // Exports have had part keys since sealed parts; rows of one without are never
+            // written in plaintext.
+            tracing::error!(task = %task.id, job = %task.job_id, "tabula refused a remote extract without a part key");
+            self.parts
+                .jobs
+                .fail(
+                    task.id,
+                    task.lease,
+                    FailureKind::Permanent,
+                    "the export has no part key",
+                    None,
+                    now,
+                )
+                .await
+                .map_err(store_status)?;
+            return Ok(None);
+        }
         let store = if task.phase == TaskPhase::Extract {
             let request =
                 PlaceRequest::new(BlobClass::Part, task.job_id).with_region(task.region.as_ref());
@@ -235,7 +276,7 @@ impl TaskApi {
         Ok(Some(pb::Task {
             task_id: task.id.to_string(),
             lease_token,
-            lease_expires_at: Some(convert::timestamp(now + self.config.lease)),
+            lease_expires_at: Some(convert::timestamp(claimed_at + self.config.lease)),
             phase: phase.into(),
             job_id: task.job_id.to_string(),
             job_kind: match task.kind {
@@ -302,11 +343,13 @@ impl TaskApi {
         Ok((parsed, sections))
     }
 
+    /// The completion to settle with, and for an extract the batches its part was joined from,
+    /// to delete once the settle is written.
     async fn complete_task(
         &self,
         grant: &Grant,
         request: &pb::CompleteRequest,
-    ) -> Result<Completion, Status> {
+    ) -> Result<(Completion, Vec<BlobKey>), Status> {
         match grant.phase {
             TaskPhase::SectionPlan => {
                 if request.partitions.len() > self.config.max_partitions {
@@ -334,22 +377,29 @@ impl TaskApi {
                         })
                     })
                     .collect::<Result<_, Status>>()?;
-                Ok(Completion {
-                    next,
-                    ..Completion::default()
-                })
+                Ok((
+                    Completion {
+                        next,
+                        ..Completion::default()
+                    },
+                    Vec::new(),
+                ))
             }
             TaskPhase::Extract => {
                 let target = self.target(grant)?;
-                let part = upload::finish_part(&target, grant, request.rows, &self.config.upload)
-                    .await
-                    .map_err(|e| upload_status(&e, grant))?;
-                Ok(Completion {
-                    part: Some(part),
-                    ..Completion::default()
-                })
+                let (part, chunks) =
+                    upload::finish_part(&target, grant, request.rows, &self.config.upload)
+                        .await
+                        .map_err(|e| upload_status(&e, grant))?;
+                Ok((
+                    Completion {
+                        part: Some(part),
+                        ..Completion::default()
+                    },
+                    chunks,
+                ))
             }
-            _ => Ok(Completion::default()),
+            _ => Ok((Completion::default(), Vec::new())),
         }
     }
 
@@ -404,6 +454,10 @@ impl WatchState {
             for change in page.changes {
                 self.cursor = Some(change.cursor);
                 if !self.scope.watches(change.restriction.subject.tenant()) {
+                    continue;
+                }
+                // The snapshot holds the restrictions in force; a lift is news only after it.
+                if !self.synced && change.restriction.lifted_at.is_some() {
                     continue;
                 }
                 self.pending.push_back(pb::WatchRestrictionsResponse {
@@ -552,19 +606,36 @@ impl TaskService for TaskApi {
         let worker = worker(&principal)?;
         let deadline = Instant::now() + wait;
         let mut tasks = Vec::new();
-        loop {
+        // Tasks handed back (released without spending an attempt) are claimable again at
+        // once, so a class holding work no remote worker runs would otherwise spin here.
+        let mut handed_back = 0;
+        'claiming: loop {
             while tasks.len() < max as usize {
+                let claimed_at = self.now();
                 let Some(task) = self
                     .parts
                     .jobs
-                    .claim(&worker, &profile, self.now())
+                    .claim(&worker, &profile, claimed_at)
                     .await
                     .map_err(store_status)?
                 else {
                     break;
                 };
-                if let Some(task) = self.hand_out(task, &principal, &sections).await? {
+                if let Some(task) = self
+                    .hand_out(task, &principal, &sections, claimed_at)
+                    .await?
+                {
                     tasks.push(task);
+                    continue;
+                }
+                handed_back += 1;
+                if handed_back >= max {
+                    if tasks.is_empty() {
+                        return Err(Status::failed_precondition(
+                            "these classes hold tasks no remote worker can run; see the server log",
+                        ));
+                    }
+                    break 'claiming;
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -584,7 +655,8 @@ impl TaskService for TaskApi {
         request: Request<pb::HeartbeatRequest>,
     ) -> Result<Response<pb::HeartbeatResponse>, Status> {
         let (principal, _) = self.caller(&request).await?;
-        let grant = self.grant(&request.get_ref().lease_token, &principal)?;
+        let body = request.get_ref();
+        let grant = self.grant(&body.task_id, &body.lease_token, &principal)?;
         let now = self.now();
         let outcome = self
             .parts
@@ -612,13 +684,20 @@ impl TaskService for TaskApi {
     ) -> Result<Response<pb::AppendRowsResponse>, Status> {
         let (principal, _) = self.caller(&request).await?;
         let body = request.get_ref();
-        let grant = self.grant(&body.lease_token, &principal)?;
+        let grant = self.grant(&body.task_id, &body.lease_token, &principal)?;
         if grant.phase != TaskPhase::Extract {
             return Err(Status::failed_precondition("only an extract sends rows"));
         }
         let rows = upload::ndjson(&body.rows, &self.config.upload)
             .map_err(|e| upload_status(&e, &grant))?;
         let target = self.target(&grant)?;
+        match self.fence(&grant).await? {
+            Heartbeat::Extended => {}
+            Heartbeat::Lost => return Err(Status::failed_precondition("the lease is lost")),
+            Heartbeat::Cancelled => {
+                return Err(Status::failed_precondition("the job is cancelled"));
+            }
+        }
         let written = upload::write_batch(&target, &grant, body.seq, rows, &self.config.upload)
             .await
             .map_err(|e| upload_status(&e, &grant))?;
@@ -633,14 +712,15 @@ impl TaskService for TaskApi {
     ) -> Result<Response<pb::ReportEraseResponse>, Status> {
         let (principal, _) = self.caller(&request).await?;
         let body = request.get_ref();
-        let grant = self.grant(&body.lease_token, &principal)?;
+        let grant = self.grant(&body.task_id, &body.lease_token, &principal)?;
         if grant.phase != TaskPhase::Erase {
             return Err(Status::failed_precondition("only an erase reports batches"));
         }
+        // Not the idempotency key: the caller chooses it and may build it from a record id.
         tracing::debug!(
             job = %grant.job(),
+            task = %grant.task(),
             section = %grant.section,
-            batch = %body.idempotency_key,
             erased = body.erased,
             %principal,
             "tabula recorded an erase batch"
@@ -654,14 +734,26 @@ impl TaskService for TaskApi {
     ) -> Result<Response<pb::CompleteResponse>, Status> {
         let (principal, _) = self.caller(&request).await?;
         let body = request.get_ref();
-        let grant = self.grant(&body.lease_token, &principal)?;
-        let completion = self.complete_task(&grant, body).await?;
+        let grant = self.grant(&body.task_id, &body.lease_token, &principal)?;
+        // A repeated Complete whose first answer was lost finds the lease gone and writes
+        // nothing; the first one's part and record stand.
+        if grant.phase == TaskPhase::Extract && self.fence(&grant).await? == Heartbeat::Lost {
+            return Ok(Response::new(pb::CompleteResponse {
+                outcome: pb::SettleOutcome::LeaseLost.into(),
+            }));
+        }
+        let (completion, chunks) = self.complete_task(&grant, body).await?;
         let outcome = self
             .parts
             .jobs
             .complete(grant.task(), grant.lease(), completion, self.now())
             .await
             .map_err(store_status)?;
+        // Only now are the batches spent: a settle that failed leaves them for the retry.
+        if !chunks.is_empty() {
+            let target = self.target(&grant)?;
+            upload::discard(&target, &grant, &chunks).await;
+        }
         Ok(Response::new(pb::CompleteResponse {
             outcome: settle(outcome).into(),
         }))
@@ -673,7 +765,7 @@ impl TaskService for TaskApi {
     ) -> Result<Response<pb::FailResponse>, Status> {
         let (principal, _) = self.caller(&request).await?;
         let body = request.get_ref();
-        let grant = self.grant(&body.lease_token, &principal)?;
+        let grant = self.grant(&body.task_id, &body.lease_token, &principal)?;
         let kind = match body.kind() {
             pb::FailureKind::Transient => FailureKind::Transient,
             pb::FailureKind::Permanent => FailureKind::Permanent,
@@ -683,7 +775,14 @@ impl TaskService for TaskApi {
             }
         };
         let now = self.now();
-        let not_before = convert::duration(body.retry_after.as_ref())?.map(|d| now + d);
+        let not_before = convert::duration(body.retry_after.as_ref())?
+            .map(|d| {
+                time::Duration::try_from(d)
+                    .ok()
+                    .and_then(|d| now.checked_add(d))
+                    .ok_or_else(|| Status::invalid_argument("retry_after is too far away"))
+            })
+            .transpose()?;
         let message = convert::scrub(&body.message, grant.secrets(), self.config.max_message);
         let outcome = self
             .parts
@@ -701,7 +800,8 @@ impl TaskService for TaskApi {
         request: Request<pb::ReleaseRequest>,
     ) -> Result<Response<pb::ReleaseResponse>, Status> {
         let (principal, _) = self.caller(&request).await?;
-        let grant = self.grant(&request.get_ref().lease_token, &principal)?;
+        let body = request.get_ref();
+        let grant = self.grant(&body.task_id, &body.lease_token, &principal)?;
         let outcome = self
             .parts
             .jobs
@@ -724,6 +824,8 @@ impl TaskService for TaskApi {
             .get_ref()
             .after
             .as_deref()
+            // An empty snapshot's `synced` carries an empty cursor: the start.
+            .filter(|after| !after.is_empty())
             .map(str::parse::<RestrictionCursor>)
             .transpose()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;

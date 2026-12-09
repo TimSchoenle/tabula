@@ -34,12 +34,12 @@ let service = TaskServiceServer::new(api);
 | `RegisterSection` | Checks the protocol version (its own major, at its minor or the one before) and the caller's scope, then registers the section in the catalog. Another owner, a lower version, or a policy change at the same version is refused. Answers the task class, `svc.<name>`. |
 | `Claim` | Claims up to `max` tasks of the caller's registered sections, waiting up to `wait` (capped at `max_wait`, 20 s by default). Each task carries the subject id and, when the section names a namespace, the identifier in it. |
 | `Heartbeat` | Extends the lease, or answers `LOST` / `CANCELLED`. |
-| `AppendRows` | Checks each row (a JSON object on one line, within the size limits), seals the batch with the job's part key and stores it. A replayed `seq` is ignored; a gap is refused. |
+| `AppendRows` | Checks each row (a JSON object on one line, within the size limits), extends the lease (refusing a lost one), seals the batch with the job's part key and stores it. A replayed `seq` is ignored; a gap is refused. An export without a part key is never handed to a remote worker. |
 | `ReportErase` | Logged per batch. |
-| `Complete` | A plan's partitions become extract tasks; an extract's batches are joined into one sealed part, whose row count must match the worker's. |
+| `Complete` | A plan's partitions become extract tasks; an extract's batches are joined into one sealed part under a key of its own, whose row count must match the worker's. The batches are deleted once the store has the settle, so a failed settle can be retried; a repeat after a settle answers `LEASE_LOST` and writes nothing. |
 | `Fail` | Records the failure; the message is capped and scrubbed of the subject id and identifier. |
 | `Release` | Hands the task back without spending its attempt. |
-| `WatchRestrictions` | Streams every restriction change of the tenants in the caller's scope, a `synced` marker once caught up, then new changes. |
+| `WatchRestrictions` | Without `after`: the restrictions in force of the tenants in the caller's scope, a `synced` marker once caught up, then every change. With `after` (any cursor it sent, the `synced` one included): the changes after it, with no `synced` marker. |
 
 ## Credentials
 
@@ -47,8 +47,11 @@ Every call carries `authorization: Bearer <jwt>`.
 
 - `JwtAuthenticator` checks the signature against the issuer's JWKS (`HttpJwks` discovers it
   through `/.well-known/openid-configuration`, or takes `jwks_uri`), and `iss`, `aud`, `exp`,
-  `nbf` and `sub`. Only asymmetric algorithms are accepted. Keys are cached for 5 minutes and
-  fetched at most every 30 s.
+  `nbf` and `sub`. Only asymmetric algorithms are accepted. Keys are fetched again when 5
+  minutes old or when a token names an unknown key, with fetches (failed ones too) at least
+  30 s apart. While the issuer is unreachable the cached keys stay in use, and a token naming a
+  key they lack cannot be checked rather than being refused, so `FallbackAuthenticator` asks
+  the API server.
 - `TokenReviewAuthenticator` asks the Kubernetes API server. The server's ServiceAccount then
   needs `create` on `tokenreviews.authentication.k8s.io` (the `system:auth-delegator`
   ClusterRole).

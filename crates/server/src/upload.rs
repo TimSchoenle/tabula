@@ -3,9 +3,10 @@
 //! Replicas keep no upload state, and batches of one task may reach different replicas, so each
 //! accepted batch is its own sealed blob (a chunk) next to where the part will be, numbered by
 //! the batch's `seq`. Completing the task joins the chunks, in order, into one part sealed like
-//! a part the embedded runtime writes, and records it. Chunks of a claim that never completes
-//! lie under the job's sections prefix with the lease in their name, so the job's blob sweeps
-//! remove them.
+//! a part the embedded runtime writes, and records it. The chunks are deleted only once the
+//! store has written that settle, so a settle that fails can be retried. Chunks of a claim that
+//! never completes lie under the job's sections prefix with the lease in their name, so the job's
+//! blob sweeps remove them.
 
 use std::sync::{Arc, Mutex};
 
@@ -58,14 +59,17 @@ fn key(text: String) -> Result<BlobKey, UploadError> {
     BlobKey::new(text).map_err(|e| UploadError::Unavailable(format!("blob key: {e}")))
 }
 
-/// The part's key, as the embedded runtime names it, so assembly and sweeps treat both alike.
+/// A key for one attempt to join the part, under the job's sections prefix like the embedded
+/// runtime's parts, so sweeps treat both alike. Each attempt gets its own: a repeated
+/// `Complete` never overwrites the part a settled one recorded.
 pub(crate) fn part_key(grant: &Grant) -> Result<BlobKey, UploadError> {
     key(format!(
-        "jobs/{}/sections/section-{}/part-{:05}.{}.ndjson",
+        "jobs/{}/sections/section-{}/part-{:05}.{}.{}.ndjson",
         grant.job(),
         grant.section,
         grant.seq,
-        grant.lease()
+        grant.lease(),
+        uuid::Uuid::new_v4().simple()
     ))
 }
 
@@ -118,7 +122,7 @@ pub(crate) fn ndjson(rows: &[String], limits: &UploadLimits) -> Result<Vec<u8>, 
 pub(crate) struct Target<'a> {
     pub(crate) blobs: &'a BlobStores,
     pub(crate) store: StoreId,
-    pub(crate) sealing: Option<Arc<PartKey>>,
+    pub(crate) sealing: Arc<PartKey>,
 }
 
 /// Writes batch `seq` of `grant`'s part. A batch already written is left alone and `Ok(false)`
@@ -150,12 +154,11 @@ pub(crate) async fn write_batch(
     {
         return Err(UploadError::Gap(seq, previous));
     }
-    let mut stream: ByteStream = Box::pin(stream::once(async move { Ok(Bytes::from(body)) }));
-    if let Some(sealing) = &target.sealing {
-        stream = sealing
-            .seal(chunk.as_str(), stream)
-            .map_err(|e| UploadError::Unavailable(format!("part key: {e}")))?;
-    }
+    let plain: ByteStream = Box::pin(stream::once(async move { Ok(Bytes::from(body)) }));
+    let stream = target
+        .sealing
+        .seal(chunk.as_str(), plain)
+        .map_err(|e| UploadError::Unavailable(format!("part key: {e}")))?;
     blobs
         .put_stream(&chunk, stream)
         .await
@@ -178,15 +181,15 @@ struct Tally {
     bytes: u64,
 }
 
-/// Joins `grant`'s batches into its part and returns the record to complete the task with.
-/// `expected` is the row count the worker reports; a different count fails, since a batch was
-/// lost. The chunks are deleted once the part is written; a failed delete is left to the sweep.
+/// Joins `grant`'s batches into a part and returns the record to complete the task with, and
+/// the batches it was joined from, for [`discard`] once the settle is written. `expected` is
+/// the row count the worker reports; a different count fails, since a batch was lost.
 pub(crate) async fn finish_part(
     target: &Target<'_>,
     grant: &Grant,
     expected: u64,
     limits: &UploadLimits,
-) -> Result<PartRecord, UploadError> {
+) -> Result<(PartRecord, Vec<BlobKey>), UploadError> {
     let blobs = target.blobs.get(&target.store).map_err(unavailable)?;
     let mut chunks = Vec::new();
     for seq in 0..limits.max_batches {
@@ -211,12 +214,9 @@ pub(crate) async fn finish_part(
                         .get_stream(&chunk)
                         .await
                         .map_err(std::io::Error::other)?;
-                    match &opener {
-                        Some(key) => key
-                            .open(chunk.as_str(), body)
-                            .map_err(std::io::Error::other),
-                        None => Ok(body),
-                    }
+                    opener
+                        .open(chunk.as_str(), body)
+                        .map_err(std::io::Error::other)
                 }
             })
             .try_flatten()
@@ -229,47 +229,52 @@ pub(crate) async fn finish_part(
             }),
     );
     let part = part_key(grant)?;
-    let body = match &target.sealing {
-        Some(key) => key
-            .seal(part.as_str(), plain)
-            .map_err(|e| UploadError::Unavailable(format!("part key: {e}")))?,
-        None => plain,
-    };
+    let body = target
+        .sealing
+        .seal(part.as_str(), plain)
+        .map_err(|e| UploadError::Unavailable(format!("part key: {e}")))?;
     let meta = blobs.put_stream(&part, body).await.map_err(unavailable)?;
     let tally = std::mem::take(
         &mut *tally
             .lock()
             .map_err(|_| UploadError::Unavailable("the row tally is poisoned".to_owned()))?,
     );
-    let stored = if target.sealing.is_some() {
-        sealed_part_len(tally.bytes)
-    } else {
-        tally.bytes
-    };
-    if meta.bytes != stored {
+    if meta.bytes != sealed_part_len(tally.bytes) {
         return Err(UploadError::Unavailable(
             "the part's size does not match its rows".to_owned(),
         ));
     }
     if tally.rows != expected {
-        // The part stays for the sweep: the lease is in its name, so a retry writes another.
+        // The part stays for the sweep: each attempt writes its own.
         return Err(UploadError::Refused(format!(
             "the worker sent {expected} rows but {} arrived",
             tally.rows
         )));
     }
-    for chunk in &chunks {
-        if let Err(err) = blobs.delete(chunk).await {
-            tracing::warn!(job = %grant.job(), error = %err, "tabula left a row chunk for the sweep");
-        }
-    }
-    Ok(PartRecord {
+    let record = PartRecord {
         store: target.store.clone(),
         blob_key: part.as_str().to_owned(),
         sha256: hex(&tally.hasher.finalize()),
         rows: tally.rows,
         bytes: tally.bytes,
-    })
+    };
+    Ok((record, chunks))
+}
+
+/// Deletes the batches a settled part was joined from; a failed delete is left to the sweep.
+pub(crate) async fn discard(target: &Target<'_>, grant: &Grant, chunks: &[BlobKey]) {
+    let blobs = match target.blobs.get(&target.store) {
+        Ok(blobs) => blobs,
+        Err(err) => {
+            tracing::warn!(job = %grant.job(), error = %err, "tabula left row chunks for the sweep");
+            return;
+        }
+    };
+    for chunk in chunks {
+        if let Err(err) = blobs.delete(chunk).await {
+            tracing::warn!(job = %grant.job(), error = %err, "tabula left a row chunk for the sweep");
+        }
+    }
 }
 
 /// Counts row ends. Not worth the `bytecount` crate: parts are written once.

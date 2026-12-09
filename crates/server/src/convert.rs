@@ -68,8 +68,12 @@ pub(crate) fn duration(value: Option<&prost_types::Duration>) -> Result<Option<D
             let secs = u64::try_from(d.seconds)
                 .map_err(|_| Status::invalid_argument("a duration must not be negative"))?;
             let nanos = u32::try_from(d.nanos)
-                .map_err(|_| Status::invalid_argument("a duration must not be negative"))?;
-            Ok(Duration::new(secs, 0).saturating_add(Duration::from_nanos(u64::from(nanos))))
+                .ok()
+                .filter(|n| *n < 1_000_000_000)
+                .ok_or_else(|| {
+                    Status::invalid_argument("a duration's nanos must be in 0..1000000000")
+                })?;
+            Ok(Duration::new(secs, nanos))
         })
         .transpose()
 }

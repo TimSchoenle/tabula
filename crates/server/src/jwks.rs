@@ -85,7 +85,7 @@ impl HttpJwks {
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: &str) -> Result<T, AuthError> {
         let mut request = self.client.get(url);
         if let Some(file) = &self.bearer_file {
-            request = request.bearer_auth(read_token_file(file)?);
+            request = request.bearer_auth(read_token_file(file).await?);
         }
         let response = request
             .send()
@@ -143,9 +143,11 @@ pub(crate) fn https_client(
         .map_err(|e| format!("building the HTTP client: {e}"))
 }
 
-/// Reads a projected token, which the kubelet rotates in place: read on every use.
-pub(crate) fn read_token_file(file: &std::path::Path) -> Result<String, AuthError> {
-    std::fs::read_to_string(file)
+/// Reads a projected token, which the kubelet rotates in place: read on every use, off the
+/// runtime's threads.
+pub(crate) async fn read_token_file(file: &std::path::Path) -> Result<String, AuthError> {
+    tokio::fs::read_to_string(file)
+        .await
         .map(|t| t.trim().to_owned())
         .map_err(|e| AuthError::Unavailable(format!("reading {}: {e}", file.display())))
 }
@@ -183,15 +185,21 @@ impl JwtPolicy {
 
 struct Cached {
     keys: Vec<Jwk>,
+    /// The last successful fetch.
     fetched: Option<Instant>,
+    /// The last fetch, successful or not: [`JwtPolicy::min_refresh`] spaces these.
+    attempted: Option<Instant>,
+    /// Whether the last fetch failed.
+    failing: bool,
 }
 
 /// Verifies JWTs against an issuer's keys, with the principal taken from `sub`.
 ///
-/// The keys are cached for [`JwtPolicy::max_key_age`]; a token naming a key the cache lacks
-/// fetches them again, at most once per [`JwtPolicy::min_refresh`]. When a fetch fails and
-/// cached keys exist they stay in use; without any, the token cannot be checked
-/// ([`AuthError::Unavailable`]).
+/// The keys are fetched again once they are [`JwtPolicy::max_key_age`] old, or when a token
+/// names a key the cache lacks; fetches, failed ones included, are at least
+/// [`JwtPolicy::min_refresh`] apart. When a fetch fails, cached keys stay in use, however old;
+/// a token whose key is not cached then cannot be checked ([`AuthError::Unavailable`]) rather
+/// than being refused.
 pub struct JwtAuthenticator {
     policy: JwtPolicy,
     source: Arc<dyn JwksSource>,
@@ -212,6 +220,8 @@ impl JwtAuthenticator {
             cache: Mutex::new(Cached {
                 keys: Vec::new(),
                 fetched: None,
+                attempted: None,
+                failing: false,
             }),
         }
     }
@@ -226,23 +236,35 @@ impl JwtAuthenticator {
             .is_none_or(|at| now.duration_since(at) >= self.policy.max_key_age);
         let missing = find(&cache.keys, kid).is_none();
         let may_fetch = cache
-            .fetched
+            .attempted
             .is_none_or(|at| now.duration_since(at) >= self.policy.min_refresh);
+        let mut fetch_error = None;
         if (stale || missing) && may_fetch {
+            cache.attempted = Some(now);
             match self.source.fetch().await {
                 Ok(set) => {
                     cache.keys = set.keys;
                     cache.fetched = Some(now);
+                    cache.failing = false;
                 }
-                Err(err) if cache.keys.is_empty() => return Err(err),
                 Err(err) => {
-                    tracing::warn!(error = %err, "tabula keeps its cached issuer keys");
+                    tracing::warn!(error = %err, "tabula could not fetch the issuer's keys");
+                    cache.failing = true;
+                    fetch_error = Some(err);
                 }
             }
         }
-        find(&cache.keys, kid)
-            .cloned()
-            .ok_or_else(|| AuthError::Invalid("the token names no known key".to_owned()))
+        if let Some(key) = find(&cache.keys, kid) {
+            return Ok(key.clone());
+        }
+        // Only a fetch that succeeded proves the key unknown.
+        Err(match fetch_error {
+            Some(err) => err,
+            None if cache.failing => {
+                AuthError::Unavailable("the issuer's keys cannot be fetched".to_owned())
+            }
+            None => AuthError::Invalid("the token names no known key".to_owned()),
+        })
     }
 }
 
@@ -282,5 +304,55 @@ impl Authenticator for JwtAuthenticator {
             return Err(AuthError::Invalid("empty subject".to_owned()));
         }
         Ok(Principal::new(data.claims.sub))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// An issuer that is down, counting the fetches it was asked for.
+    struct Down(AtomicUsize);
+
+    #[async_trait]
+    impl JwksSource for Down {
+        async fn fetch(&self) -> Result<JwkSet, AuthError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(AuthError::Unavailable("issuer down".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issuer_outage_is_unavailable_and_fetched_at_most_once_per_interval() {
+        let source = Arc::new(Down(AtomicUsize::new(0)));
+        let auth = JwtAuthenticator::new(
+            JwtPolicy::new("https://issuer", "tabula"),
+            Arc::clone(&source) as Arc<dyn JwksSource>,
+        );
+        for _ in 0..3 {
+            assert!(matches!(
+                auth.key(Some("k1")).await,
+                Err(AuthError::Unavailable(_))
+            ));
+        }
+        assert_eq!(
+            source.0.load(Ordering::SeqCst),
+            1,
+            "failed fetches are spaced too"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_fetch_proves_a_key_unknown() {
+        let auth = JwtAuthenticator::new(
+            JwtPolicy::new("https://issuer", "tabula"),
+            Arc::new(StaticJwks(JwkSet { keys: Vec::new() })),
+        );
+        assert!(matches!(
+            auth.key(Some("k1")).await,
+            Err(AuthError::Invalid(_))
+        ));
     }
 }

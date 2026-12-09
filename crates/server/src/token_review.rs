@@ -133,7 +133,7 @@ impl Authenticator for TokenReviewAuthenticator {
         let response = self
             .client
             .post(&self.url)
-            .bearer_auth(read_token_file(&self.own_token)?)
+            .bearer_auth(read_token_file(&self.own_token).await?)
             .json(&review)
             .send()
             .await

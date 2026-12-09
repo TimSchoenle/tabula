@@ -13,9 +13,10 @@
 //! verified [`Principal`] must have a [`Scope`]: the sections it serves and the tenants whose
 //! restrictions it may watch.
 //!
-//! Replicas share only the database and the blob stores: lease tokens carry the claim's
-//! context sealed under a shared [`GrantKey`], and the rows of an extract are stored batch by
-//! batch and joined into the part when the task completes.
+//! Replicas share the database, the blob stores and the [`GrantKey`], and nothing else: lease
+//! tokens carry the claim's context sealed under that key, so every replica must hold the same
+//! one to accept another's tokens, and the rows of an extract are stored batch by batch and
+//! joined into the part when the task completes.
 
 mod auth;
 mod convert;

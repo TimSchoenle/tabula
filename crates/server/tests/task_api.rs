@@ -296,6 +296,32 @@ async fn plan_two_partitions(f: &Fixture) {
     assert_eq!(settled.outcome(), pb::SettleOutcome::Applied);
 }
 
+/// Completes `task` a second time, as a worker whose first answer was lost would.
+async fn a_repeated_complete_writes_nothing(f: &Fixture, task: &pb::Task, key: &BlobKey) {
+    let sealed = || async {
+        f.blobs
+            .get_stream(key)
+            .await
+            .expect("part")
+            .map(|chunk| chunk.expect("chunk").to_vec())
+            .concat()
+            .await
+    };
+    let before = sealed().await;
+    let again = f
+        .api
+        .complete(call(BILLING, complete(task, 3, Vec::new())))
+        .await
+        .expect("a repeated complete answers")
+        .into_inner();
+    assert_eq!(again.outcome(), pb::SettleOutcome::LeaseLost);
+    assert_eq!(
+        sealed().await,
+        before,
+        "a repeated complete leaves the recorded part alone"
+    );
+}
+
 #[tokio::test]
 async fn a_remote_section_plans_and_extracts_into_sealed_parts() {
     let f = fixture();
@@ -368,16 +394,22 @@ async fn a_remote_section_plans_and_extracts_into_sealed_parts() {
         format!("{big}\n{{}}\n{{\"b\":2}}\n"),
         "rows are kept as sent, ids exact"
     );
-    let chunk = format!(
-        "{}.chunk-000000.ndjson",
-        key.as_str().trim_end_matches(".ndjson")
-    );
+    // part-00000.<lease>.<attempt>.ndjson -> part-00000.<lease>.chunk-000000.ndjson
+    let claim_prefix = key
+        .as_str()
+        .trim_end_matches(".ndjson")
+        .rsplit_once('.')
+        .expect("an attempt segment")
+        .0;
+    let chunk = format!("{claim_prefix}.chunk-000000.ndjson");
     let left = f
         .blobs
         .head(&BlobKey::new(chunk).expect("key"))
         .await
         .expect("head");
-    assert_eq!(left, None, "chunks are removed once joined");
+    assert_eq!(left, None, "chunks are removed once the settle is written");
+
+    a_repeated_complete_writes_nothing(&f, first, &key).await;
     assert_ne!(
         f.store
             .job(job)
@@ -497,6 +529,24 @@ async fn a_failure_message_loses_the_subject() {
         .expect("registered");
     let job = planned_export(&f).await;
     let plan = claim(&f, 1).await;
+    let far = f
+        .api
+        .fail(call(
+            BILLING,
+            pb::FailRequest {
+                task_id: plan[0].task_id.clone(),
+                lease_token: plan[0].lease_token.clone(),
+                kind: pb::FailureKind::NotReady.into(),
+                retry_after: Some(prost_types::Duration {
+                    seconds: 315_576_000_000,
+                    nanos: 0,
+                }),
+                message: String::new(),
+            },
+        ))
+        .await
+        .expect_err("a deadline past the calendar");
+    assert_eq!(far.code(), Code::InvalidArgument);
     let failed = f
         .api
         .fail(call(
@@ -558,4 +608,84 @@ async fn restrictions_stream_a_snapshot_then_changes() {
     let synced = stream.next().await.expect("a message").expect("ok");
     assert!(synced.synced && synced.restriction.is_none());
     assert_eq!(synced.cursor, first.cursor);
+}
+
+#[tokio::test]
+async fn a_lease_token_settles_only_its_own_task() {
+    let f = fixture();
+    f.api
+        .register_section(call(BILLING, registration("orders", 1)))
+        .await
+        .expect("registered");
+    planned_export(&f).await;
+    plan_two_partitions(&f).await;
+    let extracts = claim(&f, 4).await;
+    assert_eq!(extracts.len(), 2);
+    let mixed = pb::CompleteRequest {
+        task_id: extracts[1].task_id.clone(),
+        ..complete(&extracts[0], 0, Vec::new())
+    };
+    let err = f
+        .api
+        .complete(call(BILLING, mixed))
+        .await
+        .expect_err("another task's token");
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let mixed_rows = pb::AppendRowsRequest {
+        task_id: extracts[1].task_id.clone(),
+        ..rows(&extracts[0], 0, &["{}"])
+    };
+    let err = f
+        .api
+        .append_rows(call(BILLING, mixed_rows))
+        .await
+        .expect_err("another task's token");
+    assert_eq!(err.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn a_snapshot_leaves_out_lifted_restrictions_and_its_cursor_resumes() {
+    let f = fixture();
+    let watch = |after: Option<String>| {
+        f.api
+            .watch_restrictions(call(BILLING, pb::WatchRestrictionsRequest { after }))
+    };
+    let mut empty = watch(None).await.expect("watch").into_inner();
+    let synced = empty.next().await.expect("a message").expect("ok");
+    assert!(synced.synced && synced.restriction.is_none());
+    assert_eq!(synced.cursor, "");
+    watch(Some(synced.cursor))
+        .await
+        .expect("the empty snapshot's cursor resumes");
+
+    let new = NewRestriction {
+        subject: SubjectRef::new("subject-7").expect("subject"),
+        purpose: Purpose::new("marketing").expect("purpose"),
+        basis: RestrictionBasis::Objection,
+        external_ref: None,
+    };
+    let now = OffsetDateTime::now_utc();
+    let mut tx = RestrictionStore::begin(f.store.as_ref())
+        .await
+        .expect("begin");
+    let id = f
+        .store
+        .restrict(tx.as_mut(), &new, now)
+        .await
+        .expect("restrict");
+    f.store
+        .lift(tx.as_mut(), id, "objection withdrawn", now)
+        .await
+        .expect("lift")
+        .expect("lifted");
+    RestrictionStore::commit(f.store.as_ref(), tx)
+        .await
+        .expect("commit");
+    let mut stream = watch(None).await.expect("watch").into_inner();
+    let first = stream.next().await.expect("a message").expect("ok");
+    assert!(
+        first.synced && first.restriction.is_none(),
+        "a lifted restriction is not in the snapshot"
+    );
+    assert_ne!(first.cursor, "", "the cursor moved past the lift");
 }
