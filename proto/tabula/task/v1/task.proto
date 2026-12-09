@@ -5,6 +5,11 @@
 // Every call is unary or server-streaming, so each one also works over HTTP/1.1 bindings added
 // later. Every call carries the worker's credential (a JWT in the `authorization` metadata) and
 // is refused outside the credential's scope.
+//
+// Stable: this package changes only additively, and CI checks every change with `buf breaking`
+// (`FILE` rules) against the base branch and the latest release. Additions raise the protocol's
+// minor version (`PROTOCOL` in tabula-proto); a breaking change is a new package. See
+// docs/stability.md.
 syntax = "proto3";
 
 package tabula.task.v1;
