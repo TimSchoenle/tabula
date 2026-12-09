@@ -489,6 +489,7 @@
       "additionalProperties": false,
       "properties": {
         "listen": {
+          "default": "0.0.0.0:9090",
           "description": "Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep\nit on the cluster network.",
           "type": "string"
         }
@@ -601,6 +602,7 @@
           "additionalProperties": false,
           "properties": {
             "channel": {
+              "default": "host_stream",
               "description": "`host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.",
               "enum": [
                 "host_stream",
@@ -609,6 +611,7 @@
               "type": "string"
             },
             "redirect_ttl": {
+              "default": "5m",
               "description": "How long a redirect URL stays valid, minted anew per download; 1s to 1h.",
               "examples": [
                 "30s",
@@ -640,10 +643,12 @@
           "type": "object"
         },
         "listen": {
+          "default": "0.0.0.0:8080",
           "description": "Address the HTTP server listens on.",
           "type": "string"
         },
         "max_attempts": {
+          "default": 5,
           "description": "Attempts per task of a requested job.",
           "maximum": 4294967295,
           "minimum": 1,
@@ -665,6 +670,7 @@
           "writeOnly": true
         },
         "ticket_ttl": {
+          "default": "5m",
           "description": "How long a minted ticket can be redeemed; at most an hour.",
           "examples": [
             "30s",
@@ -861,9 +867,6 @@
           "type": "string"
         }
       },
-      "required": [
-        "lease_token_key"
-      ],
       "type": "object"
     },
     "telemetry": {
@@ -942,9 +945,7 @@
     }
   },
   "required": [
-    "database_url",
     "blobs",
-    "tasks",
     "auth",
     "archive",
     "terms",

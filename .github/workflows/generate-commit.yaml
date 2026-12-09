@@ -85,7 +85,8 @@ jobs:
       # The allowlist is every file a generator in generate.yaml writes, and nothing else:
       #
       #   README.md   `render`
-      #   Cargo.lock  `lockfiles`
+      #   Cargo.lock, apps/server/Cargo.lock
+      #               `lockfiles`
       #   deny.toml   `cargo-deny-skips`
       #   apps/server/docs/config.{md,json,contract.json}, apps/server/config.example.toml
       #               `config-docs`
@@ -100,6 +101,7 @@ jobs:
           allowed_paths: >-
             README.md
             Cargo.lock
+            apps/server/Cargo.lock
             deny.toml
             apps/server/docs/config.md
             apps/server/docs/config.json

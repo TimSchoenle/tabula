@@ -586,8 +586,10 @@ jobs:
       - name: Fail if a generated file moved
         run: |
           set -euo pipefail
-          if ! git diff --exit-code --stat -- apps/server; then
+          # `git status`, not `git diff`: a generated file the commit deleted comes back untracked.
+          if [ -n "$(git status --porcelain -- apps/server)" ]; then
             echo "::error::A generated file is stale. Run 'cargo xtask config-docs' and commit the result."
+            git status --short -- apps/server
             git --no-pager diff -- apps/server
             exit 1
           fi

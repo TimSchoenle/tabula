@@ -196,13 +196,12 @@ issuer = "https://app.example.com"
 #   secrets directory
 # timeout = "10s"
 
-[requests]
+# [requests]
 # Address the HTTP server listens on.
 # Type: String
 # Also from: TABULA_REQUESTS__LISTEN, TABULA_REQUESTS__LISTEN_FILE=/path/to/file, requests__listen
 #   in the secrets directory
-# Unset by default: the value below is only the shape.
-# listen = "<value>"
+# listen = "0.0.0.0:8080"
 
 # The host backends allowed to act for their subjects, by credential, each with the
 # tenants it may act in.
@@ -217,15 +216,13 @@ issuer = "https://app.example.com"
 # Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
 # Also from: TABULA_REQUESTS__TICKET_TTL, TABULA_REQUESTS__TICKET_TTL_FILE=/path/to/file,
 #   requests__ticket_ttl in the secrets directory
-# Unset by default: the value below is only the shape.
-# ticket_ttl = "30s"
+# ticket_ttl = "5m"
 
 # Attempts per task of a requested job.
 # Type: u32
 # Also from: TABULA_REQUESTS__MAX_ATTEMPTS, TABULA_REQUESTS__MAX_ATTEMPTS_FILE=/path/to/file,
 #   requests__max_attempts in the secrets directory
-# Unset by default: the value below is only the shape.
-# max_attempts = 0
+# max_attempts = 5
 
 # The class the requested jobs' singleton tasks run in; one of the engine's classes.
 # Type: task class
@@ -244,14 +241,13 @@ issuer = "https://app.example.com"
 # Secret: the value below is a placeholder.
 # ticket_key = "<secret>"
 
-[requests.delivery]
+# [requests.delivery]
 # `host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.
 # Type: ChannelKind — one of: host_stream, presigned_redirect
 # Also from: TABULA_REQUESTS__DELIVERY__CHANNEL,
 #   TABULA_REQUESTS__DELIVERY__CHANNEL_FILE=/path/to/file, requests__delivery__channel in the
 #   secrets directory
-# Unset by default: the value below is only the shape.
-# channel = "<value>"
+# channel = "host_stream"
 
 # How long a redirect URL stays valid, minted anew per download; 1s to 1h.
 # Type: duration
@@ -259,17 +255,15 @@ issuer = "https://app.example.com"
 # Also from: TABULA_REQUESTS__DELIVERY__REDIRECT_TTL,
 #   TABULA_REQUESTS__DELIVERY__REDIRECT_TTL_FILE=/path/to/file, requests__delivery__redirect_ttl
 #   in the secrets directory
-# Unset by default: the value below is only the shape.
-# redirect_ttl = "30s"
+# redirect_ttl = "5m"
 
-[metrics]
+# [metrics]
 # Address the scrape endpoint (`GET /metrics`) listens on. It has no authentication: keep
 # it on the cluster network.
 # Type: String
 # Also from: TABULA_METRICS__LISTEN, TABULA_METRICS__LISTEN_FILE=/path/to/file, metrics__listen in
 #   the secrets directory
-# Unset by default: the value below is only the shape.
-# listen = "<value>"
+# listen = "0.0.0.0:9090"
 
 [placement]
 # Stores for every class of blob of a job without a region, by id, each with its weight.
@@ -286,7 +280,7 @@ issuer = "https://app.example.com"
 # Unset by default: the value below is only the shape.
 # regions = {}
 
-[placement.part]
+# [placement.part]
 # The stores, by id, each with its weight.
 # Type: BTreeMap<StoreId, u32>
 # Also from: TABULA_PLACEMENT__PART__STORES, TABULA_PLACEMENT__PART__STORES_FILE=/path/to/file,
@@ -294,7 +288,7 @@ issuer = "https://app.example.com"
 # Unset by default: the value below is only the shape.
 # stores = {}
 
-[placement.deliverable]
+# [placement.deliverable]
 # The stores, by id, each with its weight.
 # Type: BTreeMap<StoreId, u32>
 # Also from: TABULA_PLACEMENT__DELIVERABLE__STORES,

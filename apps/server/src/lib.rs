@@ -717,6 +717,16 @@ pub fn documented_defaults() -> serde_json::Value {
             "token_review": false,
             "timeout": terrace_scalars::duration::format(defaults::auth_timeout()),
         },
+        // Defaults that apply once the section is set; the sections themselves are off by default.
+        "requests": {
+            "listen": defaults::requests_listen(),
+            "delivery": DeliverySettings::default(),
+            "ticket_ttl": terrace_scalars::duration::format(defaults::ticket_ttl()),
+            "max_attempts": defaults::max_attempts(),
+        },
+        "metrics": {
+            "listen": defaults::metrics_listen(),
+        },
         "engine": {
             "refresh": terrace_scalars::duration::format(defaults::refresh()),
             "gone_after": terrace_scalars::duration::format(defaults::gone_after()),

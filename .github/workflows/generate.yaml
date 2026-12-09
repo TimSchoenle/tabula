@@ -98,12 +98,18 @@ jobs:
       - name: Resolve the lockfile
         run: cargo fetch
 
+      # `apps/server` is a workspace of its own whose lockfile records the same `tabula-*` versions
+      # through path dependencies.
+      - name: Resolve the server lockfile
+        run: cargo fetch
+        working-directory: apps/server
+
       - name: Create Patch
         id: patch
         uses: TimSchoenle/actions/actions/common/create-patch@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-create-patch-v2.1.3
         with:
           artifact_name: update-files-lockfiles
-          paths: 'Cargo.lock'
+          paths: 'Cargo.lock apps/server/Cargo.lock'
 
   # Deletes the [bans] skip entries cargo-deny reports as unnecessary, which `-D unnecessary-skip`
   # in ci.yml would otherwise fail on, so a dependency update that resolves a duplicate does not need a
@@ -138,6 +144,12 @@ jobs:
 
       - name: Install pinned toolchain
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+
+      # The generator runs `--locked`, which a release pull request's version move would refuse
+      # until the `lockfiles` patch lands. The refreshed lockfile stays out of this job's patch.
+      - name: Resolve the server lockfile
+        run: cargo fetch
+        working-directory: apps/server
 
       - name: Regenerate the configuration reference and contract
         run: cargo xtask config-docs
