@@ -325,6 +325,10 @@ pub struct ReapplyReport {
 /// already being erased is counted, not queued twice. Once that erasure finished, another run
 /// queues it again: run this once per restore.
 ///
+/// The queued erasures plan from the legal holds in the restored database, which lacks every
+/// hold placed after the backup was taken. Place those holds again before calling this (the
+/// host received each as a `hold.placed` event), or the erasures remove what they keep.
+///
 /// # Errors
 /// The first blob-store or store failure; subjects queued before it stay queued.
 pub async fn reapply_erasures(

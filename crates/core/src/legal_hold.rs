@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::id::{JobId, SubjectRef};
+use crate::id::{JobId, LeaseId, SubjectRef, TaskId};
 use crate::store::{StoreError, StoreTx};
 
 /// Longest hold reason or release note stored, in bytes.
@@ -319,17 +319,23 @@ pub trait LegalHoldStore: Send + Sync {
         at: OffsetDateTime,
     ) -> Result<Vec<LegalHold>, StoreError>;
 
-    /// Records the sections erasure `job` leaves in place, replacing what an earlier attempt at
-    /// its plan recorded. Each is audited at `at`.
+    /// Records the sections the erasure planned by `task` leaves in place, replacing what an
+    /// earlier attempt at its plan recorded. Each is audited at `at`.
+    ///
+    /// Fenced by the lease: returns `false`, recording nothing, unless `lease` still owns
+    /// `task`, so an attempt that lost its lease cannot overwrite the exemptions of the one that
+    /// took over.
     ///
     /// # Errors
-    /// [`StoreError::Corrupt`] for a job the store does not know.
+    /// [`StoreError::Corrupt`] for an exemption that names no section or an unknown hold, or a
+    /// section exempted twice.
     async fn record_exemptions(
         &self,
-        job: JobId,
+        task: TaskId,
+        lease: LeaseId,
         exemptions: &[Exemption],
         at: OffsetDateTime,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 
     /// The sections erasure `job` left in place, by section name. Empty for a job that left none
     /// or that the store does not know.

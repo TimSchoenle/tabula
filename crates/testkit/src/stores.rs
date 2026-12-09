@@ -42,7 +42,7 @@ use tabula_core::{
     TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
 use tabula_core::{EndpointCursor, EndpointId, EventOutbox, FailureKind, OutboxEvent, PurgeReason};
-use tabula_core::{Exemption, HoldBasis, HoldId, LegalHoldStore, NewHold};
+use tabula_core::{Exemption, HoldBasis, HoldId, LeaseId, LegalHoldStore, NewHold};
 use time::OffsetDateTime;
 
 /// The fixed time the checks start at.
@@ -2062,8 +2062,8 @@ pub async fn a_hold_is_released_once<S: LegalHoldStore + ?Sized>(store: &S) {
     ));
 }
 
-/// The exemptions an erasure records replace an earlier attempt's, and each is in the job's
-/// trail.
+/// The exemptions an erasure records replace an earlier attempt's, each is in the job's trail,
+/// and an attempt that lost its lease records nothing.
 pub async fn exemptions_replace_and_leave_a_trail<S>(store: &S)
 where
     S: JobStore + AuditStore + LegalHoldStore + ?Sized,
@@ -2077,29 +2077,53 @@ where
         hold,
         basis: HoldBasis::LegalObligation,
     };
+    let first = claim(store, t0()).await;
+    assert!(
+        store
+            .record_exemptions(
+                first.id,
+                first.lease,
+                &[exemption("orders"), exemption("invoices")],
+                t0()
+            )
+            .await
+            .expect("record")
+    );
+    // The lease expires and another attempt takes the plan over.
     let later = t0() + time::Duration::minutes(1);
-    store
-        .record_exemptions(job, &[exemption("orders"), exemption("invoices")], t0())
-        .await
-        .expect("record");
-    store
-        .record_exemptions(job, &[exemption("invoices")], later)
-        .await
-        .expect("record again");
+    store.reap(later).await.expect("reap");
+    let second = claim(store, later).await;
+    assert_eq!(second.id, first.id);
+    assert!(
+        store
+            .record_exemptions(second.id, second.lease, &[exemption("invoices")], later)
+            .await
+            .expect("record again")
+    );
+    assert!(
+        !store
+            .record_exemptions(first.id, first.lease, &[exemption("orders")], later)
+            .await
+            .expect("stale record"),
+        "the lost lease records nothing"
+    );
     assert_eq!(
         store.exemptions(job).await.expect("exemptions"),
         vec![exemption("invoices")],
-        "the last attempt's exemptions"
+        "the current attempt's exemptions"
     );
     assert_eq!(
         store.exemptions(JobId::new()).await.expect("exemptions"),
         Vec::new(),
         "no exemptions for an unknown job"
     );
-    assert!(matches!(
-        store.record_exemptions(JobId::new(), &[], t0()).await,
-        Err(StoreError::Corrupt(_))
-    ));
+    assert!(
+        !store
+            .record_exemptions(TaskId::new(), LeaseId::new(), &[], t0())
+            .await
+            .expect("unknown task"),
+        "an unknown task records nothing"
+    );
 
     let exempted = |section: &str| AuditAction::SectionExempted {
         section: section.to_owned(),
@@ -2113,6 +2137,15 @@ where
                 kind: JobKind::Erase,
                 deadline: None,
                 region: None,
+            },
+        ),
+        (
+            t0(),
+            AuditAction::JobStatus {
+                kind: Some(JobKind::Erase),
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+                error: None,
             },
         ),
         (t0(), exempted("invoices")),

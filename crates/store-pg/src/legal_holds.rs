@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use tabula_core::{
-    Exemption, HoldBasis, HoldId, JobId, LegalHold, LegalHoldStore, NewHold, StoreError, StoreTx,
-    SubjectRef, TenantId, checked_hold_text,
+    Exemption, HoldBasis, HoldId, JobId, LeaseId, LegalHold, LegalHoldStore, NewHold, StoreError,
+    StoreTx, SubjectRef, TaskId, TenantId, checked_hold_text,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -159,23 +159,47 @@ impl LegalHoldStore for PgJobStore {
 
     async fn record_exemptions(
         &self,
-        job: JobId,
+        task: TaskId,
+        lease: LeaseId,
         exemptions: &[Exemption],
         at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        // Locks the job, so two attempts at its plan replace each other's rows in turn.
-        let tenant = sqlx::query_scalar!(
-            "SELECT tenant_id FROM tabula.jobs WHERE id = $1 FOR UPDATE",
-            job.as_uuid(),
+        let Some(job) = sqlx::query_scalar!(
+            "SELECT job_id FROM tabula.tasks WHERE id = $1",
+            task.as_uuid(),
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(backend)?
-        .ok_or_else(|| corrupt(format!("no job {job} to record exemptions for")))?;
+        else {
+            return Ok(false);
+        };
+        // Job first, then task, the order `complete` locks them in. The job lock makes two
+        // attempts replace each other's rows in turn; the task lock keeps the lease from moving
+        // to another attempt until this one commits.
+        let tenant = sqlx::query_scalar!(
+            "SELECT tenant_id FROM tabula.jobs WHERE id = $1 FOR UPDATE",
+            job,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend)?;
+        let owned = sqlx::query_scalar!(
+            "SELECT 1 AS \"one!\" FROM tabula.tasks \
+             WHERE id = $1 AND lease_id = $2 AND status = 'leased' FOR SHARE",
+            task.as_uuid(),
+            lease.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(backend)?;
+        if owned.is_none() {
+            return Ok(false);
+        }
         sqlx::query!(
             "DELETE FROM tabula.erasure_exemptions WHERE job_id = $1",
-            job.as_uuid(),
+            job,
         )
         .execute(&mut *tx)
         .await
@@ -191,7 +215,7 @@ impl LegalHoldStore for PgJobStore {
                  (job_id, tenant_id, section, hold_id, basis, recorded_at) \
              SELECT $1, $2, section, hold_id, basis, $6 \
              FROM UNNEST($3::text[], $4::uuid[], $5::text[]) AS e(section, hold_id, basis)",
-            job.as_uuid(),
+            job,
             tenant,
             &sections,
             &holds,
@@ -201,7 +225,8 @@ impl LegalHoldStore for PgJobStore {
         .execute(&mut *tx)
         .await
         .map_err(backend)?;
-        tx.commit().await.map_err(backend)
+        tx.commit().await.map_err(backend)?;
+        Ok(true)
     }
 
     async fn exemptions(&self, job: JobId) -> Result<Vec<Exemption>, StoreError> {

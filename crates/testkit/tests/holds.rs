@@ -346,3 +346,25 @@ async fn a_hold_on_a_cascaded_section_fails_the_erasure() {
     );
     assert_eq!(host.orders.rows(), 3, "nothing was erased");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cascaded_section_kept_only_through_after_fails_the_erasure() {
+    let mut host = Host::new();
+    // `invoices` is erased after the held `invoice_lines`, so the hold keeps it too; but its
+    // rows go with another section's erase, which no exemption stops.
+    host.invoices = Arc::new(Table {
+        name: "invoices",
+        after: &["invoice_lines"],
+        cascade: true,
+        rows: AtomicU64::new(3),
+    });
+    let hold = host.place(Some(&["invoice_lines"])).await;
+    let (_, status, error) = host.erase().await;
+    assert_eq!(status, JobStatus::Failed);
+    let error = error.expect("an error");
+    assert!(
+        error.contains(&hold.to_string()) && error.contains("invoices"),
+        "{error}"
+    );
+    assert_eq!(host.orders.rows(), 3, "nothing was erased");
+}

@@ -1494,10 +1494,16 @@ impl Inner {
         self.end_exports(subject).await?;
         if let Some(holds) = &self.holds {
             let list: Vec<Exemption> = exemptions.values().cloned().collect();
-            holds
-                .record_exemptions(task.job_id, &list, self.clock.now())
+            let recorded = holds
+                .record_exemptions(task.id, task.lease, &list, self.clock.now())
                 .await
                 .map_err(|e| store_failure(&e))?;
+            if !recorded {
+                // Another attempt holds the plan now; its exemptions stand.
+                return Err(SectionError::transient(
+                    "the plan lost its lease before recording exemptions",
+                ));
+            }
         }
         let mut next = Vec::new();
         for (level, names) in self.registry.erase_levels().iter().enumerate() {
@@ -1558,14 +1564,6 @@ impl Inner {
                 .iter()
                 .filter(|s| hold.covers(s.name()) && self.registry.eraser(s.name()).is_some());
             for section in held {
-                if matches!(section.erase_policy(), ErasePolicy::Cascade) {
-                    return Err(SectionError::permanent(format!(
-                        "legal hold {} keeps section {}, which a cascade removes with another \
-                         section; hold every section, or the section it cascades from",
-                        hold.id,
-                        section.name()
-                    )));
-                }
                 exempt
                     .entry(section.name().to_owned())
                     .or_insert_with(|| Exemption {
@@ -1593,12 +1591,27 @@ impl Inner {
                 })
                 .collect();
             if added.is_empty() {
-                return Ok(exempt);
+                break;
             }
             for exemption in added {
                 exempt.insert(exemption.section.clone(), exemption);
             }
         }
+        // A Cascade section loses its rows to another section's erase, which skipping its own
+        // erase task does not stop: held directly or through `after`, it cannot be kept.
+        let cascaded = exempt.values().find(|e| {
+            self.registry
+                .get(&e.section)
+                .is_some_and(|s| matches!(s.erase_policy(), ErasePolicy::Cascade))
+        });
+        if let Some(e) = cascaded {
+            return Err(SectionError::permanent(format!(
+                "legal hold {} keeps section {}, which a cascade removes with another section; \
+                 hold every section, or the section it cascades from",
+                e.hold, e.section
+            )));
+        }
+        Ok(exempt)
     }
 
     /// One [`TaskPhase::SectionVerify`] task per section whose data must be gone, each in the

@@ -118,8 +118,10 @@ Releases whose migrations need more than that:
 - Migrations 0032 and 0033 (legal holds): the new release writes audit actions an older reader
   does not know (`section.exempted`, `hold.placed`, `hold.released`), so an older webhook
   dispatcher stops at the first one, as above. Stop the previous release's dispatchers before a
-  worker of the new release plans an erasure or a hold is placed. The migrations themselves
-  write no events.
+  worker of the new release plans an erasure or a hold is placed. Older workers never read
+  holds and plan an erase task for every section, so drain them (below) before the first hold
+  is placed: a hold placed while one of them can still claim an erasure does not protect its
+  data. The migrations themselves write no events.
 
 To drain: stop the old workers' claims (scale them to zero or stop their claim loop), wait for
 their leases to expire or their tasks to settle, then start the new release. Running tasks of a

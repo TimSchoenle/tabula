@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use tabula_core::{
-    AuditAction, Exemption, HoldId, JobId, LegalHold, LegalHoldStore, NewHold, StoreError, StoreTx,
-    SubjectRef, checked_hold_text,
+    AuditAction, Exemption, HoldId, JobId, LeaseId, LegalHold, LegalHoldStore, NewHold, StoreError,
+    StoreTx, SubjectRef, TaskId, checked_hold_text,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -194,11 +194,15 @@ impl LegalHoldStore for MemoryStore {
 
     async fn record_exemptions(
         &self,
-        job: JobId,
+        task: TaskId,
+        lease: LeaseId,
         exemptions: &[Exemption],
         at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut state = self.lock()?;
+        let Some((job, _, _)) = state.owned(task, lease) else {
+            return Ok(false);
+        };
         let tenant = state
             .jobs
             .get(&job)
@@ -236,7 +240,7 @@ impl LegalHoldStore for MemoryStore {
         if !exemptions.is_empty() {
             self.events.notify_waiters();
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn exemptions(&self, job: JobId) -> Result<Vec<Exemption>, StoreError> {
