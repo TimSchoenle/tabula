@@ -150,11 +150,12 @@ command for notices sent by hand. An outcome other than `notified` needs a note 
 
 A restore brings back subjects erased since the backup was taken.
 
-1. Run `tabula_runtime::reapply_erasures` with every subject the host holds. It queues an
+1. Place again any legal hold placed after the backup, before anything is queued. Planning
+   records a hold's exemptions once, so a hold placed after the erasure is planned does not
+   protect its data.
+2. Run `tabula_runtime::reapply_erasures` with every subject the host holds. It queues an
    erasure for each one the erasure ledger names (this needs the ledger key, see the README's
    erasure ledger section).
-2. Place again any legal hold placed after the backup. The ledger's erasures will otherwise
-   erase what the hold kept.
 3. Notices, rectifications and audit events recorded after the backup are lost. Reconcile
    them from the host's own records and from webhook receivers.
 

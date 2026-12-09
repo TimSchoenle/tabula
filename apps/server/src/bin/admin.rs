@@ -29,9 +29,9 @@ use std::process::ExitCode;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 use tabula_core::{
-    AuditStore, CatalogEntry, HoldBasis, HoldId, JobId, JobKind, JobStatus, JobStore, LegalHold,
-    LegalHoldStore, NewHold, Notice, NoticeId, NoticeOutcome, RectificationStore, SectionCatalog,
-    SubjectRef, TenantId,
+    AuditAction, AuditEvent, AuditStore, CatalogEntry, HoldBasis, HoldId, JobId, JobKind,
+    JobStatus, JobStore, LegalHold, LegalHoldStore, NewHold, Notice, NoticeId, NoticeOutcome,
+    RectificationStore, SectionCatalog, SubjectRef, TenantId,
 };
 use tabula_server_app::{Config, loader};
 use tabula_store_pg::PgJobStore;
@@ -43,9 +43,12 @@ const USAGE: &str = "usage: tabula-admin <jobs|sections|holds|notices|migrate> .
                      (see the binary's docs or docs/runbook.md)";
 
 fn main() -> ExitCode {
-    let args = match Args::parse(std::env::args().skip(1)) {
-        Ok(args) => args,
-        Err(error) => {
+    let command = match Args::parse(std::env::args().skip(1))
+        .map_err(Failure::Usage)
+        .and_then(|args| Command::parse(&args))
+    {
+        Ok(command) => command,
+        Err(Failure::Usage(error) | Failure::Run(error)) => {
             eprintln!("{error}\n{USAGE}");
             return ExitCode::from(2);
         }
@@ -67,7 +70,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(&config, &args)) {
+    match runtime.block_on(run(&config, command)) {
         Ok(lines) => {
             let mut out = std::io::stdout().lock();
             for line in lines {
@@ -209,56 +212,166 @@ fn subject(args: &Args) -> Result<SubjectRef, Failure> {
         .map_err(|e| usage(e.to_string()))
 }
 
-async fn run(config: &Config, args: &Args) -> Result<Vec<Value>, Failure> {
-    let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
-    // Checked before connecting, so a typo fails fast.
-    let known: &[&str] = match words.as_slice() {
-        ["jobs", "list"] => &["kind", "status", "limit"],
-        ["jobs", "failed"] => &["kind", "since", "limit"],
-        ["jobs", "show" | "retry" | "cancel", _] | ["sections", "list"] | ["migrate"] => &[],
-        ["holds", "list"] => &["subject", "tenant"],
-        ["holds", "place"] => &[
-            "subject", "tenant", "basis", "reason", "section", "until", "ref",
-        ],
-        ["holds", "release", _] => &["note"],
-        ["notices", "pending"] => &["tenant", "after", "limit"],
-        ["notices", "settle", _] => &["outcome", "note"],
-        _ => return Err(usage("unknown command")),
-    };
-    args.only(known)?;
+/// A command with every value parsed, so bad arguments fail before any configuration or
+/// connection is touched.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    JobsList {
+        kind: JobKind,
+        status: Option<JobStatus>,
+        limit: u32,
+    },
+    JobsFailed {
+        kind: JobKind,
+        since: Option<OffsetDateTime>,
+        limit: u32,
+    },
+    JobsShow(JobId),
+    JobsRetry(JobId),
+    JobsCancel(JobId),
+    SectionsList,
+    HoldsList(SubjectRef),
+    HoldsPlace(NewHold),
+    HoldsRelease {
+        id: HoldId,
+        note: String,
+    },
+    NoticesPending {
+        tenant: TenantId,
+        after: Option<NoticeId>,
+        limit: u32,
+    },
+    NoticesSettle {
+        id: NoticeId,
+        outcome: NoticeOutcome,
+        note: Option<String>,
+    },
+    Migrate,
+}
+
+impl Command {
+    fn parse(args: &Args) -> Result<Self, Failure> {
+        let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
+        let known: &[&str] = match words.as_slice() {
+            ["jobs", "list"] => &["kind", "status", "limit"],
+            ["jobs", "failed"] => &["kind", "since", "limit"],
+            ["jobs", "show" | "retry" | "cancel", _] | ["sections", "list"] | ["migrate"] => &[],
+            ["holds", "list"] => &["subject", "tenant"],
+            ["holds", "place"] => &[
+                "subject", "tenant", "basis", "reason", "section", "until", "ref",
+            ],
+            ["holds", "release", _] => &["note"],
+            ["notices", "pending"] => &["tenant", "after", "limit"],
+            ["notices", "settle", _] => &["outcome", "note"],
+            _ => return Err(usage("unknown command")),
+        };
+        args.only(known)?;
+        let job = || uuid(args.words.get(2), "job").map(JobId::from_uuid);
+        Ok(match words.as_slice() {
+            ["jobs", "list"] => Self::JobsList {
+                kind: kind(args)?,
+                status: args
+                    .one("status")?
+                    .map(|s| JobStatus::parse(s).ok_or_else(|| usage("unknown --status")))
+                    .transpose()?,
+                limit: limit(args, 50)?,
+            },
+            ["jobs", "failed"] => Self::JobsFailed {
+                kind: kind(args)?,
+                since: args
+                    .one("since")?
+                    .map(|s| timestamp(s, "since"))
+                    .transpose()?,
+                limit: limit(args, 50)?,
+            },
+            ["jobs", "show", _] => Self::JobsShow(job()?),
+            ["jobs", "retry", _] => Self::JobsRetry(job()?),
+            ["jobs", "cancel", _] => Self::JobsCancel(job()?),
+            ["sections", "list"] => Self::SectionsList,
+            ["holds", "list"] => Self::HoldsList(subject(args)?),
+            ["holds", "place"] => Self::HoldsPlace(new_hold(args)?),
+            ["holds", "release", _] => Self::HoldsRelease {
+                id: HoldId::from_uuid(uuid(args.words.get(2), "hold")?),
+                note: args.required("note")?.to_owned(),
+            },
+            ["notices", "pending"] => Self::NoticesPending {
+                tenant: tenant(args)?,
+                after: args
+                    .one("after")?
+                    .map(|a| uuid(Some(&a.to_owned()), "notice").map(NoticeId::from_uuid))
+                    .transpose()?,
+                limit: limit(args, 100)?,
+            },
+            ["notices", "settle", _] => Self::NoticesSettle {
+                id: NoticeId::from_uuid(uuid(args.words.get(2), "notice")?),
+                outcome: NoticeOutcome::parse(args.required("outcome")?).ok_or_else(|| {
+                    usage("--outcome is notified, impossible or disproportionate_effort")
+                })?,
+                note: args.one("note")?.map(str::to_owned),
+            },
+            _ => Self::Migrate,
+        })
+    }
+}
+
+fn new_hold(args: &Args) -> Result<NewHold, Failure> {
+    let basis = args.required("basis")?;
+    Ok(NewHold {
+        subject: subject(args)?,
+        sections: match args.all("section") {
+            [] => None,
+            names => Some(names.iter().cloned().collect()),
+        },
+        basis: HoldBasis::parse(basis).ok_or_else(|| {
+            usage("--basis is freedom_of_expression, legal_obligation, public_health, archiving or legal_claims")
+        })?,
+        reason: args.required("reason")?.to_owned(),
+        until: args.one("until")?.map(|t| timestamp(t, "until")).transpose()?,
+        external_ref: args.one("ref")?.map(str::to_owned),
+    })
+}
+
+async fn run(config: &Config, command: Command) -> Result<Vec<Value>, Failure> {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .connect(config.database_url.expose_secret())
         .await
         // sqlx's connect error does not repeat the URL.
         .map_err(|e| failed(format!("cannot connect to Postgres: {e}")))?;
-    if words == ["migrate"] {
+    if command == Command::Migrate {
         tabula_store_pg::migrate(&pool).await.map_err(failed)?;
         return Ok(vec![json!({"migrated": true})]);
     }
     let store = PgJobStore::new(pool, config.store.clone());
     let now = OffsetDateTime::now_utc();
-    match words.as_slice() {
-        ["jobs", ..] => jobs(&store, args, now).await,
-        ["sections", "list"] => {
+    match command {
+        Command::SectionsList => {
             let sections = store.sections().await.map_err(failed)?;
             Ok(sections.iter().map(section_line).collect())
         }
-        ["holds", ..] => holds(&store, args, now).await,
-        ["notices", ..] => notices(&store, args, now).await,
-        _ => Err(usage("unknown command")),
+        Command::HoldsList(_) | Command::HoldsPlace(_) | Command::HoldsRelease { .. } => {
+            holds(&store, command, now).await
+        }
+        Command::NoticesPending { .. } | Command::NoticesSettle { .. } => {
+            notices(&store, command, now).await
+        }
+        _ => jobs(&store, command, now).await,
     }
 }
 
-async fn jobs(store: &PgJobStore, args: &Args, now: OffsetDateTime) -> Result<Vec<Value>, Failure> {
-    match args.words[1].as_str() {
-        "list" => {
-            let status = args
-                .one("status")?
-                .map(|s| JobStatus::parse(s).ok_or_else(|| usage("unknown --status")))
-                .transpose()?;
+async fn jobs(
+    store: &PgJobStore,
+    command: Command,
+    now: OffsetDateTime,
+) -> Result<Vec<Value>, Failure> {
+    match command {
+        Command::JobsList {
+            kind,
+            status,
+            limit,
+        } => {
             let jobs = store
-                .jobs_of_kind(kind(args)?, status, limit(args, 50)?)
+                .jobs_of_kind(kind, status, limit)
                 .await
                 .map_err(failed)?;
             Ok(jobs
@@ -266,12 +379,10 @@ async fn jobs(store: &PgJobStore, args: &Args, now: OffsetDateTime) -> Result<Ve
                 .map(|j| job_line(&j.record, j.created_at, j.finished_at))
                 .collect())
         }
-        "failed" => {
-            let since = args
-                .one("since")?
-                .map_or(Ok(now - time::Duration::days(7)), |s| timestamp(s, "since"))?;
+        Command::JobsFailed { kind, since, limit } => {
+            let since = since.unwrap_or(now - time::Duration::days(7));
             let jobs = store
-                .failed_jobs(kind(args)?, since, limit(args, 50)?)
+                .failed_jobs(kind, since, limit)
                 .await
                 .map_err(failed)?;
             Ok(jobs
@@ -279,8 +390,7 @@ async fn jobs(store: &PgJobStore, args: &Args, now: OffsetDateTime) -> Result<Ve
                 .map(|j| json!({"job": j.id, "error": j.error, "finished_at": format_time(j.finished_at)}))
                 .collect())
         }
-        "show" => {
-            let id = JobId::from_uuid(uuid(args.words.get(2), "job")?);
+        Command::JobsShow(id) => {
             let summary = store
                 .job_summary(id)
                 .await
@@ -305,17 +415,15 @@ async fn jobs(store: &PgJobStore, args: &Args, now: OffsetDateTime) -> Result<Ve
                 }));
             }
             for event in store.job_audit(id).await.map_err(failed)? {
-                lines.push(json!({"event": event}));
+                lines.push(json!({"event": event_line(&event)}));
             }
             Ok(lines)
         }
-        "retry" => {
-            let id = JobId::from_uuid(uuid(args.words.get(2), "job")?);
+        Command::JobsRetry(id) => {
             let retried = store.retry_job(id, now).await.map_err(failed)?;
             Ok(vec![json!({"job": id, "retried": retried})])
         }
-        "cancel" => {
-            let id = JobId::from_uuid(uuid(args.words.get(2), "job")?);
+        Command::JobsCancel(id) => {
             store.cancel_job(id, now).await.map_err(failed)?;
             Ok(vec![json!({"job": id, "cancel_requested": true})])
         }
@@ -325,32 +433,15 @@ async fn jobs(store: &PgJobStore, args: &Args, now: OffsetDateTime) -> Result<Ve
 
 async fn holds(
     store: &PgJobStore,
-    args: &Args,
+    command: Command,
     now: OffsetDateTime,
 ) -> Result<Vec<Value>, Failure> {
-    match args.words[1].as_str() {
-        "list" => {
-            let holds = store
-                .active_holds(&subject(args)?, now)
-                .await
-                .map_err(failed)?;
+    match command {
+        Command::HoldsList(subject) => {
+            let holds = store.active_holds(&subject, now).await.map_err(failed)?;
             Ok(holds.iter().map(hold_line).collect())
         }
-        "place" => {
-            let basis = args.required("basis")?;
-            let new = NewHold {
-                subject: subject(args)?,
-                sections: match args.all("section") {
-                    [] => None,
-                    names => Some(names.iter().cloned().collect()),
-                },
-                basis: HoldBasis::parse(basis).ok_or_else(|| {
-                    usage("--basis is freedom_of_expression, legal_obligation, public_health, archiving or legal_claims")
-                })?,
-                reason: args.required("reason")?.to_owned(),
-                until: args.one("until")?.map(|t| timestamp(t, "until")).transpose()?,
-                external_ref: args.one("ref")?.map(str::to_owned),
-            };
+        Command::HoldsPlace(new) => {
             let mut tx = store.begin_holds().await.map_err(failed)?;
             let id = store
                 .place_hold(tx.as_mut(), &new, now)
@@ -359,12 +450,10 @@ async fn holds(
             store.commit_holds(tx).await.map_err(failed)?;
             Ok(vec![json!({"hold": id, "placed": true})])
         }
-        "release" => {
-            let id = HoldId::from_uuid(uuid(args.words.get(2), "hold")?);
-            let note = args.required("note")?;
+        Command::HoldsRelease { id, note } => {
             let mut tx = store.begin_holds().await.map_err(failed)?;
             let released = store
-                .release_hold(tx.as_mut(), id, note, now)
+                .release_hold(tx.as_mut(), id, &note, now)
                 .await
                 .map_err(failed)?;
             store.commit_holds(tx).await.map_err(failed)?;
@@ -376,29 +465,25 @@ async fn holds(
 
 async fn notices(
     store: &PgJobStore,
-    args: &Args,
+    command: Command,
     now: OffsetDateTime,
 ) -> Result<Vec<Value>, Failure> {
-    match args.words[1].as_str() {
-        "pending" => {
-            let after = args
-                .one("after")?
-                .map(|a| uuid(Some(&a.to_owned()), "notice").map(NoticeId::from_uuid))
-                .transpose()?;
+    match command {
+        Command::NoticesPending {
+            tenant,
+            after,
+            limit,
+        } => {
             let notices = store
-                .pending_notices(&tenant(args)?, after, limit(args, 100)?)
+                .pending_notices(&tenant, after, limit)
                 .await
                 .map_err(failed)?;
             Ok(notices.iter().map(notice_line).collect())
         }
-        "settle" => {
-            let id = NoticeId::from_uuid(uuid(args.words.get(2), "notice")?);
-            let outcome = NoticeOutcome::parse(args.required("outcome")?).ok_or_else(|| {
-                usage("--outcome is notified, impossible or disproportionate_effort")
-            })?;
+        Command::NoticesSettle { id, outcome, note } => {
             let mut tx = store.begin_notices().await.map_err(failed)?;
             let settled = store
-                .settle_notice(tx.as_mut(), id, outcome, args.one("note")?, now)
+                .settle_notice(tx.as_mut(), id, outcome, note.as_deref(), now)
                 .await
                 .map_err(failed)?;
             store.commit_notices(tx).await.map_err(failed)?;
@@ -406,6 +491,17 @@ async fn notices(
         }
         _ => Err(usage("unknown command")),
     }
+}
+
+/// An audit event without the deadline extension's reason, which is host-supplied text.
+fn event_line(event: &AuditEvent) -> Value {
+    let mut line = serde_json::to_value(event).unwrap_or(Value::Null);
+    if let AuditAction::DeadlineExtended { .. } = event.action
+        && let Some(detail) = line.get_mut("detail").and_then(Value::as_object_mut)
+    {
+        detail.remove("reason");
+    }
+    line
 }
 
 /// A job without its subject or the host's reference, either of which may name the subject.
@@ -512,6 +608,52 @@ mod tests {
             Err(Failure::Usage(_))
         ));
         assert_eq!(tenant(&args("x")), Ok(TenantId::default()));
+    }
+
+    #[test]
+    fn bad_values_fail_while_parsing_the_command() {
+        for line in [
+            "jobs list --kind both",
+            "jobs failed --kind erase --since yesterday",
+            "jobs show not-a-uuid",
+            "jobs list --kind erase --limit 0",
+            "notices pending --after nope",
+            "holds place --subject s --basis none --reason r",
+            "notices settle 00000000-0000-0000-0000-000000000000 --outcome maybe",
+        ] {
+            assert!(
+                matches!(Command::parse(&args(line)), Err(Failure::Usage(_))),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            Command::parse(&args("jobs list --kind erase")),
+            Ok(Command::JobsList {
+                kind: JobKind::Erase,
+                status: None,
+                limit: 50
+            })
+        );
+        assert_eq!(Command::parse(&args("migrate")), Ok(Command::Migrate));
+    }
+
+    #[test]
+    fn events_leave_out_the_deadline_reason() {
+        let event = AuditEvent {
+            seq: 1,
+            job: Some(JobId::new()),
+            tenant: TenantId::default(),
+            at: OffsetDateTime::UNIX_EPOCH,
+            action: AuditAction::DeadlineExtended {
+                deadline: OffsetDateTime::UNIX_EPOCH,
+                original: OffsetDateTime::UNIX_EPOCH,
+                reason: "told user-42 about the delay".to_owned(),
+            },
+        };
+        let line = event_line(&event);
+        assert!(!line.to_string().contains("user-42"), "{line}");
+        assert_eq!(line["action"], "job.deadline_extended");
+        assert!(line["detail"]["deadline"].is_string(), "{line}");
     }
 
     #[test]

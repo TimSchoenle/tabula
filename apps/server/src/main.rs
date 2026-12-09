@@ -229,6 +229,9 @@ const BYTES_BUCKETS: &[f64] = &[
     17_179_869_184.0,
 ];
 
+/// How often the recorder drains histogram samples when nothing scrapes it.
+const METRICS_UPKEEP: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Installs the Prometheus recorder for the `tabula_*` series and serves `GET /metrics`.
 async fn serve_metrics(
     addr: std::net::SocketAddr,
@@ -248,6 +251,20 @@ async fn serve_metrics(
         .map_err(|e| format!("metrics: {e}"))?;
     tabula_runtime::metrics::describe();
     tabula_archive::metrics::describe();
+    // Drains histogram samples even when nothing scrapes; `render` alone would leave them to
+    // pile up while Prometheus is away.
+    let upkeep = handle.clone();
+    let stop = shutdown.clone();
+    tasks.spawn(async move {
+        let mut tick = tokio::time::interval(METRICS_UPKEEP);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => break,
+                _ = tick.tick() => upkeep.run_upkeep(),
+            }
+        }
+    });
     let router = axum::Router::new().route(
         "/metrics",
         axum::routing::get(move || std::future::ready(handle.render())),
