@@ -191,7 +191,15 @@ pub fn documented_defaults() -> serde_json::Value {
     let class = TaskClass::new("placeholder").expect("a valid class literal");
     let runtime = RuntimeConfig::new(class.clone(), class, 1);
     let sweeper = SweeperConfig::new(Duration::from_secs(1), Duration::from_secs(1));
-    let archive = { let mut v = ArchiveSettings::new(String::new(), 0); v.compression_level = ArchiveSettings::DEFAULT_COMPRESSION_LEVEL; v.format = tabula_core::DeliveryFormat::default(); v.parallel_entries = ArchiveSettings::DEFAULT_PARALLEL_ENTRIES; v.compression_memory = tabula_archive::DEFAULT_COMPRESSION_MEMORY; v.encoding = tabula_archive::ExportEncoding::default(); v };
+    let archive = {
+        let mut v = ArchiveSettings::new(String::new(), 0);
+        v.compression_level = ArchiveSettings::DEFAULT_COMPRESSION_LEVEL;
+        v.format = tabula_core::DeliveryFormat::default();
+        v.parallel_entries = ArchiveSettings::DEFAULT_PARALLEL_ENTRIES;
+        v.compression_memory = tabula_archive::DEFAULT_COMPRESSION_MEMORY;
+        v.encoding = tabula_archive::ExportEncoding::default();
+        v
+    };
     serde_json::json!({
         "runtime": without(&runtime, &["light_class", "heavy_class", "heavy_cost"]),
         "store": PgStoreConfig::default(),
