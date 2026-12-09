@@ -68,7 +68,8 @@ where
             span.record("parent_id", parent.parent_id_hex());
             request.extensions_mut().insert(parent);
         }
-        self.inner.call(request).instrument(span)
+        // Entered for the synchronous part of `call` too, not only while the future is polled.
+        span.in_scope(|| self.inner.call(request)).instrument(span)
     }
 }
 

@@ -73,4 +73,5 @@ Each task runs in a fresh W3C trace: the worker logs inside a `tabula.task` span
 which `tabula-server` records on its own span for the call. Grep both sides' logs for one
 `trace_id` to follow a task. A service with its own tracer (OpenTelemetry, say) builds its
 client with `TaskClient::with_trace_source` and hands out its current context instead, so the
-server joins its traces. Only `traceparent` is sent, never `tracestate`.
+server joins its traces; the worker then starts no trace and opens no `tabula.task` span of its
+own. Only `traceparent` is sent, never `tracestate`.

@@ -107,6 +107,9 @@ impl TokenSource for TokenFile {
 pub struct TaskClient {
     inner: TaskServiceClient<TraceContext<Channel>>,
     tokens: std::sync::Arc<dyn TokenSource>,
+    /// Whether calls carry the worker's per-task trace ([`TaskTrace`]) rather than a
+    /// caller's source.
+    task_traces: bool,
 }
 
 impl std::fmt::Debug for TaskClient {
@@ -122,7 +125,9 @@ impl TaskClient {
     /// A client on `channel`, which the caller builds with the TLS and keepalive it needs.
     /// Calls made for a task carry that task's trace context ([`TaskTrace`]).
     pub fn new(channel: Channel, tokens: std::sync::Arc<dyn TokenSource>) -> Self {
-        Self::with_trace_source(channel, tokens, std::sync::Arc::new(TaskTrace))
+        let mut client = Self::with_trace_source(channel, tokens, std::sync::Arc::new(TaskTrace));
+        client.task_traces = true;
+        client
     }
 
     /// A client that takes each call's `traceparent` from `traces`, such as a service's own
@@ -137,7 +142,14 @@ impl TaskClient {
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
             tokens,
+            task_traces: false,
         }
+    }
+
+    /// Whether calls carry the worker's per-task trace, so a task's `tabula.task` span names
+    /// the trace the server sees.
+    pub(crate) fn task_traces(&self) -> bool {
+        self.task_traces
     }
 
     async fn request<T>(&self, body: T) -> Result<Request<T>, Status> {
