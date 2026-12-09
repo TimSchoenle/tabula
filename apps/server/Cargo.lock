@@ -2790,6 +2790,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic",
+ "tower-layer",
+ "tower-service",
  "tracing",
  "uuid",
 ]

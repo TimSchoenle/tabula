@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 async-trait = { workspace = true }
 futures = { workspace = true }
+http = "1"
 prost-types = "0.14"
 secrecy = { workspace = true }
 serde_json = { workspace = true }
@@ -24,6 +25,8 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "fs"] }
 tokio-util = { workspace = true }
 # A client over `Channel`: the host builds the channel (TLS, keepalive) and hands it over.
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+# The trace-context layer around the channel; already in the tree under tonic.
+tower-service = "0.3"
 tracing = { workspace = true }
 uuid = { workspace = true }
 

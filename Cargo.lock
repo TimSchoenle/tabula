@@ -3467,6 +3467,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures",
+ "http",
  "jsonwebtoken",
  "prost-types",
  "secrecy",
@@ -3484,6 +3485,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tower-service",
  "tracing",
  "uuid",
 ]
@@ -3547,6 +3549,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic",
+ "tower-layer",
+ "tower-service",
  "tracing",
  "uuid",
 ]

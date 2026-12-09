@@ -38,6 +38,9 @@ time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time", "macros"] }
 tokio-util = { workspace = true }
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+# The trace-context layer; both already in the tree under tonic and axum.
+tower-layer = "0.3"
+tower-service = "0.3"
 tracing = { workspace = true }
 uuid = { workspace = true }
 
