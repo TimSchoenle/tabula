@@ -43,6 +43,10 @@ use tabula_core::{
 };
 use tabula_core::{EndpointCursor, EndpointId, EventOutbox, FailureKind, OutboxEvent, PurgeReason};
 use tabula_core::{Exemption, HoldBasis, HoldId, LeaseId, LegalHoldStore, NewHold};
+use tabula_core::{
+    NewRectification, NoticeCause, NoticeId, NoticeOutcome, RecipientId, RectificationId,
+    RectificationStore,
+};
 use time::OffsetDateTime;
 
 /// The fixed time the checks start at.
@@ -2155,6 +2159,310 @@ where
     assert_eq!(trail(store, job).await, expected(events));
 }
 
+fn recipient(id: &str) -> RecipientId {
+    RecipientId::new(id).expect("a valid recipient")
+}
+
+fn new_rectification(subject_id: &str) -> NewRectification {
+    NewRectification {
+        subject: subject(subject_id),
+        sections: ["profile".to_owned()].into(),
+        note: " corrected the postal address ".to_owned(),
+        external_ref: Some("ticket-1".to_owned()),
+    }
+}
+
+async fn record<S: RectificationStore + ?Sized>(
+    store: &S,
+    subject_id: &str,
+    at: OffsetDateTime,
+) -> RectificationId {
+    let mut tx = store.begin_notices().await.expect("begin");
+    let id = store
+        .record_rectification(tx.as_mut(), &new_rectification(subject_id), at)
+        .await
+        .expect("record");
+    store.commit_notices(tx).await.expect("commit");
+    id
+}
+
+/// A rectification is recorded once committed, with its note trimmed, and listed per subject,
+/// oldest first; one without sections is refused.
+pub async fn a_rectification_is_recorded_per_subject<S: RectificationStore + ?Sized>(store: &S) {
+    let later = t0() + time::Duration::hours(1);
+    let first = record(store, "s1", t0()).await;
+    let second = record(store, "s1", later).await;
+    record(store, "s2", later).await;
+    let mut tx = store.begin_notices().await.expect("begin");
+    store
+        .record_rectification(tx.as_mut(), &new_rectification("s3"), t0())
+        .await
+        .expect("record");
+    let empty = NewRectification {
+        sections: std::collections::BTreeSet::new(),
+        ..new_rectification("s1")
+    };
+    assert!(matches!(
+        store.record_rectification(tx.as_mut(), &empty, t0()).await,
+        Err(StoreError::Corrupt(_))
+    ));
+    drop(tx);
+    assert_eq!(
+        store
+            .rectifications_for(&subject("s3"))
+            .await
+            .expect("list"),
+        Vec::new(),
+        "an uncommitted rectification is not recorded"
+    );
+    let recorded = store
+        .rectification(first)
+        .await
+        .expect("get")
+        .expect("recorded");
+    assert_eq!(
+        recorded.note, "corrected the postal address",
+        "the note is trimmed"
+    );
+    assert_eq!(recorded.recorded_at, t0());
+    let ids: Vec<RectificationId> = store
+        .rectifications_for(&subject("s1"))
+        .await
+        .expect("list")
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids, vec![first, second], "oldest first, one subject");
+}
+
+/// Forgetting a subject deletes its rectifications; their notices stay. A notice can be asked
+/// for in the transaction that records its rectification.
+pub async fn a_forgotten_subjects_rectifications_are_deleted<S>(store: &S)
+where
+    S: JobStore + RectificationStore + ?Sized,
+{
+    let mut tx = store.begin_notices().await.expect("begin");
+    let first = store
+        .record_rectification(tx.as_mut(), &new_rectification("s1"), t0())
+        .await
+        .expect("record");
+    let owed = store
+        .require_notices(
+            tx.as_mut(),
+            NoticeCause::Rectification(first),
+            &[recipient("crm")],
+            t0(),
+        )
+        .await
+        .expect("notices for a rectification recorded in the same transaction");
+    store.commit_notices(tx).await.expect("commit");
+    record(store, "s2", t0()).await;
+
+    let finalize = at_finalize(store, "s1").await;
+    let mut tx = store.begin().await.expect("begin");
+    store
+        .forget_subject(tx.as_mut(), &subject("s1"))
+        .await
+        .expect("forget");
+    store
+        .complete_finalize(tx.as_mut(), finalize.id, finalize.lease, t0())
+        .await
+        .expect("finalize");
+    store.commit(tx).await.expect("commit");
+    assert_eq!(
+        store
+            .rectifications_for(&subject("s1"))
+            .await
+            .expect("list"),
+        Vec::new(),
+        "a forgotten subject's rectifications are deleted"
+    );
+    assert_eq!(store.rectification(first).await.expect("get"), None);
+    assert_eq!(
+        store
+            .rectifications_for(&subject("s2"))
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    let notices = store
+        .notices_for(NoticeCause::Rectification(first))
+        .await
+        .expect("notices");
+    assert_eq!(
+        notices.iter().map(|n| n.id).collect::<Vec<_>>(),
+        owed,
+        "a notice outlives its rectification"
+    );
+}
+
+/// A recipient is owed one notice per cause, for a cause the store holds; open notices are
+/// paged per tenant.
+pub async fn a_notice_is_owed_once_per_cause<S>(store: &S)
+where
+    S: JobStore + RectificationStore + ?Sized,
+{
+    let created = new_job(JobKind::Erase, "s1", None);
+    let cause = NoticeCause::Erasure(created.id);
+    store.create_job(created, t0()).await.expect("create");
+    let export = new_job(JobKind::Export, "s2", None);
+    let export_id = export.id;
+    store.create_job(export, t0()).await.expect("create");
+    let mut tx = store.begin_notices().await.expect("begin");
+    let ids = store
+        .require_notices(
+            tx.as_mut(),
+            cause,
+            &[recipient("crm"), recipient("ads")],
+            t0(),
+        )
+        .await
+        .expect("require");
+    let again = store
+        .require_notices(tx.as_mut(), cause, &[recipient("ads")], t0())
+        .await
+        .expect("require again");
+    assert_eq!(
+        again,
+        vec![ids[1]],
+        "a recipient keeps the notice it is owed"
+    );
+    for bad in [
+        NoticeCause::Erasure(export_id),
+        NoticeCause::Erasure(JobId::new()),
+        NoticeCause::Restriction(RestrictionId::new()),
+        NoticeCause::Rectification(RectificationId::new()),
+    ] {
+        assert!(
+            matches!(
+                store
+                    .require_notices(tx.as_mut(), bad, &[recipient("crm")], t0())
+                    .await,
+                Err(StoreError::Corrupt(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert!(matches!(
+        store
+            .require_notices(tx.as_mut(), cause, &[recipient("x"), recipient("x")], t0())
+            .await,
+        Err(StoreError::Corrupt(_))
+    ));
+    store.commit_notices(tx).await.expect("commit");
+
+    let tenant = TenantId::default();
+    let page = store.pending_notices(&tenant, None, 1).await.expect("page");
+    assert_eq!(page.len(), 1);
+    let rest = store
+        .pending_notices(&tenant, Some(page[0].id), 10)
+        .await
+        .expect("page");
+    let mut open: Vec<NoticeId> = page.iter().chain(&rest).map(|n| n.id).collect();
+    open.sort();
+    let mut expected_open = ids;
+    expected_open.sort();
+    assert_eq!(open, expected_open, "every open notice once");
+    let other = TenantId::new("other").expect("tenant");
+    assert_eq!(
+        store.pending_notices(&other, None, 10).await.expect("page"),
+        Vec::new()
+    );
+    assert!(matches!(
+        store.pending_notices(&tenant, None, 0).await,
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+/// A notice settles once, with a note when it was not sent, and an erasure's notices are in
+/// its trail.
+pub async fn a_notice_is_settled_once_and_audited<S>(store: &S)
+where
+    S: JobStore + AuditStore + RectificationStore + ?Sized,
+{
+    let created = new_job(JobKind::Erase, "s1", None);
+    let job = created.id;
+    let cause = NoticeCause::Erasure(job);
+    store.create_job(created, t0()).await.expect("create");
+    let mut tx = store.begin_notices().await.expect("begin");
+    let ids = store
+        .require_notices(
+            tx.as_mut(),
+            cause,
+            &[recipient("crm"), recipient("ads")],
+            t0(),
+        )
+        .await
+        .expect("require");
+    store.commit_notices(tx).await.expect("commit");
+
+    let later = t0() + time::Duration::minutes(5);
+    let mut tx = store.begin_notices().await.expect("begin");
+    assert!(matches!(
+        store
+            .settle_notice(tx.as_mut(), ids[1], NoticeOutcome::Impossible, None, later)
+            .await,
+        Err(StoreError::Corrupt(_))
+    ));
+    let settled = store
+        .settle_notice(tx.as_mut(), ids[0], NoticeOutcome::Notified, None, later)
+        .await
+        .expect("settle")
+        .expect("an open notice settles");
+    assert_eq!(settled.settled, Some((later, NoticeOutcome::Notified)));
+    assert_eq!(
+        store
+            .settle_notice(tx.as_mut(), ids[0], NoticeOutcome::Notified, None, later)
+            .await
+            .expect("settle"),
+        None,
+        "a notice settles once"
+    );
+    let effort = NoticeOutcome::DisproportionateEffort;
+    store
+        .settle_notice(
+            tx.as_mut(),
+            ids[1],
+            effort,
+            Some(" the API is gone "),
+            later,
+        )
+        .await
+        .expect("settle")
+        .expect("settled");
+    store.commit_notices(tx).await.expect("commit");
+    let notices = store.notices_for(cause).await.expect("notices");
+    let gone = notices.iter().find(|n| n.id == ids[1]).expect("listed");
+    assert_eq!(gone.settle_note.as_deref(), Some("the API is gone"));
+
+    let required = |notice: NoticeId, name: &str| AuditAction::NoticeRequired {
+        notice,
+        recipient: recipient(name),
+        cause,
+    };
+    let settled = |notice: NoticeId, name: &str, outcome| AuditAction::NoticeSettled {
+        notice,
+        recipient: recipient(name),
+        outcome,
+    };
+    let events = vec![
+        (
+            t0(),
+            AuditAction::JobCreated {
+                kind: JobKind::Erase,
+                deadline: None,
+                region: None,
+            },
+        ),
+        (t0(), required(ids[0], "crm")),
+        (t0(), required(ids[1], "ads")),
+        (later, settled(ids[0], "crm", NoticeOutcome::Notified)),
+        (later, settled(ids[1], "ads", effort)),
+    ];
+    assert_eq!(trail(store, job).await, expected(events));
+}
+
 /// Generates a `#[tokio::test]` per [`JobStore`](tabula_core::JobStore) check in
 /// [`stores`](crate::stores). The argument is an expression, evaluated once per test, that
 /// yields a fresh, empty store; it may `.await`.
@@ -2289,6 +2597,23 @@ macro_rules! legal_hold_conformance {
             a_hold_keeps_data_until_its_end,
             a_hold_is_released_once,
             exemptions_replace_and_leave_a_trail
+        );
+    };
+}
+
+/// Generates a `#[tokio::test]` per [`RectificationStore`](tabula_core::RectificationStore)
+/// check in [`stores`](crate::stores).
+///
+/// The store must also implement [`JobStore`] and [`AuditStore`]. The argument is an expression,
+/// evaluated once per test, that yields a fresh, empty store; it may `.await`.
+#[macro_export]
+macro_rules! rectification_conformance {
+    ($fresh:expr) => {
+        $crate::job_store_conformance!(@each $fresh;
+            a_rectification_is_recorded_per_subject,
+            a_forgotten_subjects_rectifications_are_deleted,
+            a_notice_is_owed_once_per_cause,
+            a_notice_is_settled_once_and_audited
         );
     };
 }

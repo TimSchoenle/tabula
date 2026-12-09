@@ -18,6 +18,7 @@ mod blob;
 mod catalog;
 mod holds;
 mod outbox;
+mod rectifications;
 mod restrictions;
 
 use std::any::Any;
@@ -41,6 +42,7 @@ use uuid::Uuid;
 
 pub use blob::MemoryBlobStore;
 pub use holds::MemoryHoldTx;
+pub use rectifications::MemoryNoticeTx;
 pub use restrictions::MemoryRestrictionTx;
 
 use artifacts::Artifact;
@@ -235,6 +237,9 @@ struct State {
     /// Legal holds, by id, and the sections each erasure left for them, by job.
     holds: BTreeMap<tabula_core::HoldId, tabula_core::LegalHold>,
     exemptions: BTreeMap<JobId, Vec<tabula_core::Exemption>>,
+    /// Rectifications and recipient notices, by id.
+    rectifications: BTreeMap<tabula_core::RectificationId, tabula_core::Rectification>,
+    notices: BTreeMap<tabula_core::NoticeId, tabula_core::Notice>,
 }
 
 #[derive(Debug)]
@@ -1130,6 +1135,7 @@ impl JobStore for MemoryStore {
             }
             for subject in &tx.forget {
                 state.tickets.retain(|_, t| !t.is(subject));
+                state.forget_rectifications(subject);
                 for row in state.jobs.values_mut().filter(|j| j.is(subject)) {
                     row.subject = None;
                     row.identifiers = SubjectIdentifiers::new();

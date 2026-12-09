@@ -23,6 +23,7 @@ mod export;
 mod ledger;
 mod legal_holds;
 mod outbox;
+mod rectifications;
 mod restrictions;
 
 use std::any::Any;
@@ -73,6 +74,7 @@ enum TxRole {
     Finalize,
     Restriction,
     Hold,
+    Notice,
 }
 
 impl StoreTx for PgStoreTx {
@@ -147,6 +149,9 @@ impl PgJobStore {
                 }
                 TxRole::Hold => {
                     "only a hold transaction commits through LegalHoldStore::commit_holds"
+                }
+                TxRole::Notice => {
+                    "only a notice transaction commits through RectificationStore::commit_notices"
                 }
             }));
         }
@@ -2261,6 +2266,14 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         let tx = self.own_tx(tx)?;
         sqlx::query!(
             "DELETE FROM tabula.download_tickets WHERE tenant_id = $2 AND subject_ref = $1",
+            subject.id(),
+            subject.tenant().as_str(),
+        )
+        .execute(&mut *tx.tx)
+        .await
+        .map_err(backend)?;
+        sqlx::query!(
+            "DELETE FROM tabula.rectifications WHERE tenant_id = $2 AND subject_ref = $1",
             subject.id(),
             subject.tenant().as_str(),
         )

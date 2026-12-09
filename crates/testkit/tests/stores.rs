@@ -28,6 +28,10 @@ mod holds {
     tabula_testkit::legal_hold_conformance!(tabula_testkit::memory::MemoryStore::default());
 }
 
+mod rectifications {
+    tabula_testkit::rectification_conformance!(tabula_testkit::memory::MemoryStore::default());
+}
+
 mod memory_blobs {
     tabula_testkit::blob_store_conformance!((tabula_testkit::memory::MemoryBlobStore::new(), ()));
 }
