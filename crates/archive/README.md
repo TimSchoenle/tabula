@@ -20,7 +20,8 @@ Encrypted ZIP64 export volumes for the [tabula](../../README.md) engine.
 
 The byte layout of volumes, parts and wrapped keys is in
 [docs/format.md](../../docs/format.md). Feature `testing` exposes a volume sealer for fuzzing and
-reader tests; it is not for production.
+reader tests; it is not for production. Feature `metrics` (on by default) records to the `metrics` facade; without it the crate does
+not depend on `metrics` and records nothing.
 
 Feature `serde` adds `ArchiveSettings`, `DeliverySettings` and `KeyRingSettings` and
 deserializes `Terms`;

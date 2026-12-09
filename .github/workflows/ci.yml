@@ -347,11 +347,14 @@ jobs:
           - -p tabula-blob --features serde
           - -p tabula-blob --features describe,s3,gcs,azure
           - -p tabula-runtime
+          - -p tabula-runtime --no-default-features
           - -p tabula-runtime --features describe
           - -p tabula-archive
+          - -p tabula-archive --no-default-features
           - -p tabula-archive --features describe
           - -p tabula-testkit
           - -p tabula-http
+          - -p tabula-http --no-default-features
           - -p tabula-http --features describe
           - -p tabula-http --features testing
           - -p tabula-http --features reqwest

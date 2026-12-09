@@ -867,13 +867,13 @@ impl Inner {
         let started = Instant::now();
         let class = task.class.to_string();
         let section = self.section_label(&task);
-        ::metrics::counter!(TASKS_CLAIMED, "class" => class.clone()).increment(1);
+        crate::metrics::counter!(TASKS_CLAIMED, "class" => class.clone()).increment(1);
         if claim_sent.elapsed() >= self.profile.lease {
             // The claim answered after its own lease ran out: another worker may already hold
             // the task, so no work starts. The release is fenced by the lease, so it only hands
             // the task back if nobody has reclaimed it.
             tracing::warn!(task = %task.id, "tabula claim arrived after its lease expired");
-            ::metrics::counter!(LEASE_LOST).increment(1);
+            crate::metrics::counter!(LEASE_LOST).increment(1);
             let now = self.clock.now();
             self.settle(task.id, self.store.release(task.id, task.lease, now))
                 .await;
@@ -922,10 +922,11 @@ impl Inner {
             }
             Outcome::Failed(kind, message, retry_after) => {
                 if kind == FailureKind::NotReady {
-                    ::metrics::counter!(TASK_DEFERRALS, "section" => section.clone()).increment(1);
+                    crate::metrics::counter!(TASK_DEFERRALS, "section" => section.clone())
+                        .increment(1);
                     tracing::debug!(task = %task.id, error = %message, "tabula task deferred");
                 } else {
-                    ::metrics::counter!(TASK_FAILURES, "class" => class.clone()).increment(1);
+                    crate::metrics::counter!(TASK_FAILURES, "class" => class.clone()).increment(1);
                     tracing::warn!(
                         task = %task.id,
                         phase = task.phase.as_str(),
@@ -952,11 +953,11 @@ impl Inner {
         beat.abort();
         let lost = settled == Some(Settle::LeaseLost);
         if lost {
-            ::metrics::counter!(LEASE_LOST).increment(1);
+            crate::metrics::counter!(LEASE_LOST).increment(1);
         }
         let recorded = finished && settled == Some(Settle::Applied);
         self.clean_up(&task, may_keep_blob && !lost, recorded).await;
-        ::metrics::histogram!(TASK_DURATION, "class" => class, "section" => section)
+        crate::metrics::histogram!(TASK_DURATION, "class" => class, "section" => section)
             .record(started.elapsed().as_secs_f64());
     }
 

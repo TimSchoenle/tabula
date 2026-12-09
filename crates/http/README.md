@@ -31,7 +31,8 @@ Features: `serde` and `describe` for `ApiSettings` and `WebhookSettings` (see th
 [repository README](../../README.md#configuration)), `testing` for `mock::MockTransport`, a
 scripted transport for testing sections without a network, and `reqwest` for `ReqwestTransport`
 over a `reqwest::Client` the host builds (redirects off, from `ReqwestTransport::builder`). The
-`reqwest` feature chooses no TLS backend: enable one on the host's own `reqwest` dependency.
+`reqwest` feature chooses no TLS backend: enable one on the host's own `reqwest` dependency. Feature `metrics` (on by default) records to the `metrics` facade; without it the crate does
+not depend on `metrics` and records nothing.
 
 `examples/paginate.rs` walks a cursor-paginated API inside an `extract` against the mock
 transport: `cargo run -p tabula-http --example paginate --features testing`.

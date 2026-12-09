@@ -334,15 +334,18 @@ impl ReloadingKeyRing {
         match outcome {
             Ok(Ok(Reload::Unchanged)) => {}
             Ok(Ok(Reload::Changed)) => {
-                ::metrics::counter!(metrics::KEY_RING_RELOADS, "outcome" => "changed").increment(1);
+                crate::metrics::counter!(metrics::KEY_RING_RELOADS, "outcome" => "changed")
+                    .increment(1);
                 tracing::info!(path = ?path, ring = ?self.current(), "key ring reloaded");
             }
             Ok(Err(err)) => {
-                ::metrics::counter!(metrics::KEY_RING_RELOADS, "outcome" => "failed").increment(1);
+                crate::metrics::counter!(metrics::KEY_RING_RELOADS, "outcome" => "failed")
+                    .increment(1);
                 tracing::warn!(path = ?path, error = %err, "key ring reload failed; keeping the previous ring");
             }
             Err(err) => {
-                ::metrics::counter!(metrics::KEY_RING_RELOADS, "outcome" => "failed").increment(1);
+                crate::metrics::counter!(metrics::KEY_RING_RELOADS, "outcome" => "failed")
+                    .increment(1);
                 tracing::warn!(path = ?path, error = %err, "key ring reload did not finish; keeping the previous ring");
             }
         }

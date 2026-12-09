@@ -473,7 +473,7 @@ pub async fn assemble(
         .ok()
         .and_then(|ttl| clock.now().checked_add(ttl))
         .ok_or_else(|| io::Error::other("the artifact lifetime is too long to represent"))?;
-    ::metrics::histogram!(ASSEMBLE_DURATION).record(started.elapsed().as_secs_f64());
+    crate::metrics::histogram!(ASSEMBLE_DURATION).record(started.elapsed().as_secs_f64());
     Ok(written
         .into_iter()
         .map(|volume| volume.into_artifact(expires_at, terms.max_downloads))
@@ -670,7 +670,7 @@ async fn write_volume(
         clippy::cast_precision_loss,
         reason = "a histogram sample; volumes are far below 2^53 bytes"
     )]
-    ::metrics::histogram!(ARTIFACT_BYTES).record(bytes as f64);
+    crate::metrics::histogram!(ARTIFACT_BYTES).record(bytes as f64);
     Ok(Written {
         id,
         volume,

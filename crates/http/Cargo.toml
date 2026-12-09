@@ -11,6 +11,10 @@ description = "HTTP helpers for data-subject-request sections backed by processo
 publish = false
 
 [features]
+default = ["metrics"]
+# Records to the `metrics` facade (names in `metrics`). Off, the same calls compile to nothing
+# and the crate does not depend on `metrics`.
+metrics = ["dep:metrics"]
 # Serialize/Deserialize on `ApiSettings`, durations written as `30s`.
 serde = ["dep:serde", "dep:terrace-scalars"]
 # `terrace_describe::Describe` on the same types, for terrace-config.
@@ -32,7 +36,7 @@ governor = { version = "0.10", default-features = false, features = ["std"] }
 hmac = { workspace = true }
 http = "1"
 httpdate = "1"
-metrics = { workspace = true }
+metrics = { workspace = true, optional = true }
 rand = { workspace = true }
 secrecy = { workspace = true }
 serde_json = { workspace = true }

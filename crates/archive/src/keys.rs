@@ -163,7 +163,11 @@ impl KeyProvider for AesKeyRing {
             .split_first_chunk::<NONCE_LEN>()
             .ok_or(KeyError::Unwrap)?;
         let nonce = Nonce::<Aes256Gcm>::from(*nonce);
-        for kek in &self.keys {
+        // The key the record names first, then the rest: a record whose key was renamed in the
+        // ring still opens, and the common case costs one decryption instead of one per key.
+        let named = self.keys.iter().filter(|kek| kek.id == wrapped.key_id);
+        let others = self.keys.iter().filter(|kek| kek.id != wrapped.key_id);
+        for kek in named.chain(others) {
             let mut buf = Zeroizing::new(sealed.to_vec());
             let opened = kek.cipher.decrypt_in_place(&nonce, context, &mut *buf);
             if opened.is_ok() {
@@ -205,6 +209,20 @@ pub(crate) mod tests {
             ring("a", &[("a", 2)]).unwrap(&wrapped, b"ctx").err(),
             Some(KeyError::Unwrap)
         );
+    }
+
+    /// Pins the fallback behind selecting by key id: a key that was renamed in the ring still
+    /// opens what it wrapped under its old name.
+    #[test]
+    fn a_key_renamed_in_the_ring_still_opens_what_it_wrapped() {
+        let data_key = generate_data_key();
+        let wrapped = ring("a", &[("a", 1)])
+            .wrap(&data_key, b"ctx")
+            .expect("wrap");
+        let opened = ring("b", &[("b", 2), ("renamed", 1)])
+            .unwrap(&wrapped, b"ctx")
+            .expect("unwrap");
+        assert_eq!(opened.expose_secret(), data_key.expose_secret());
     }
 
     /// Pins moving a wrapped key onto another artifact's row: the context is authenticated.

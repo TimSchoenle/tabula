@@ -156,7 +156,7 @@ impl MemoryStore {
         };
         if retry_at > limit {
             let message = format!("{message} (still not ready at the job's deferral limit)");
-            state.fail_final(task, &message, now);
+            state.fail_final(task, tabula_core::error_text(&message), now);
             return Ok(());
         }
         state.requeue(task, Some(message), retry_at);
@@ -992,6 +992,7 @@ impl JobStore for MemoryStore {
         not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
+        let message = tabula_core::error_text(message);
         let mut state = self.lock_at(now)?;
         let Some((_, _, runs)) = state.owned(task, lease_id) else {
             return Ok(Settle::LeaseLost);
