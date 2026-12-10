@@ -292,8 +292,12 @@ pub trait RestrictionStore: Send + Sync {
     ) -> Result<Option<Restriction>, StoreError>;
 
     /// Lifts up to `limit` restrictions whose scheduled lift is due at `now`, soonest due
-    /// first, and returns them. Fewer than `limit` means none is left due; call it again
-    /// otherwise. A restriction another process is lifting is skipped.
+    /// first, and returns them. Call it again while it returns `limit`. Fewer than `limit`
+    /// ends this pass, not every due lift: a restriction another transaction holds is skipped
+    /// and is lifted by a later pass, so call it on a schedule.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] for a `limit` of 0 or above [`MAX_RESTRICTION_PAGE`].
     async fn lift_due(
         &self,
         now: OffsetDateTime,
