@@ -326,7 +326,7 @@ impl Sweeper {
         if !self.store.finish_purge(claim, self.clock.now()).await? {
             return Ok(false);
         }
-        ::metrics::counter!(ARTIFACTS_PURGED, "reason" => claim.reason.as_str()).increment(1);
+        crate::metrics::counter!(ARTIFACTS_PURGED, "reason" => claim.reason.as_str()).increment(1);
         if claim.reason != PurgeReason::Requested {
             self.audit.purged(claim).await;
         }

@@ -214,7 +214,7 @@ impl Delivery {
                 .with_download_name(&file_name)
                 .map_err(|e| BlobError::Unsupported(e.to_string()))?;
             let url = presigner.presign_get(&key, options).await?;
-            ::metrics::counter!(DOWNLOADS).increment(1);
+            crate::metrics::counter!(DOWNLOADS, "kind" => "full").increment(1);
             return Ok(Download::Redirect { url });
         }
         // A store that cannot presign holds volumes from before a change of placement: they
@@ -227,7 +227,7 @@ impl Delivery {
             return Err(OpenError::Tampered);
         }
         let body = store.get_stream(&key).await?;
-        ::metrics::counter!(DOWNLOADS).increment(1);
+        crate::metrics::counter!(DOWNLOADS, "kind" => "full").increment(1);
         Ok(Download::Stream {
             body: checked_len(body, grant.bytes),
             bytes: grant.bytes,

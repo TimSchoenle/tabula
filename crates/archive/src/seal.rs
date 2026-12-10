@@ -329,7 +329,7 @@ pub async fn open_volume(
         }
         Some(Err(_)) | None => return Err(OpenError::Tampered),
     };
-    ::metrics::counter!(DOWNLOADS).increment(1);
+    crate::metrics::counter!(DOWNLOADS, "kind" => "full").increment(1);
     Ok(Box::pin(
         stream::once(async move { Ok(first) }).chain(plain),
     ))
@@ -427,6 +427,7 @@ pub async fn open_volume_range(
         }
         Some(Err(_)) | None => return Err(OpenError::Tampered),
     };
+    crate::metrics::counter!(DOWNLOADS, "kind" => "range").increment(1);
     Ok(Box::pin(stream::once(async move { Ok(head) }).chain(plain)))
 }
 

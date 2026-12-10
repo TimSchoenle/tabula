@@ -11,6 +11,10 @@ description = "Encrypted ZIP64 volumes for the data-subject-request engine: writ
 publish = false
 
 [features]
+default = ["metrics"]
+# Records to the `metrics` facade (names in `metrics`). Off, the same calls compile to nothing
+# and the crate does not depend on `metrics`.
+metrics = ["dep:metrics"]
 # `testing::seal_volume`, for fuzzing and tests of the volume reader. Not for production: a host's
 # volumes come from `assemble`.
 testing = []
@@ -43,7 +47,7 @@ tabula-core = { path = "../core" }
 # Raw DEFLATE and CRC-32. The ZIP framing around them is written here: see `zip.rs`.
 flate2 = { workspace = true }
 futures = { workspace = true }
-metrics = { workspace = true }
+metrics = { workspace = true, optional = true }
 rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }

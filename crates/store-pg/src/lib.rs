@@ -383,7 +383,7 @@ impl PgJobStore {
         };
         if retry_at > limit {
             let message = format!("{message} (still not ready at the job's deferral limit)");
-            return fail_final(tx, task, locked, &message, now).await;
+            return fail_final(tx, task, locked, tabula_core::error_text(&message), now).await;
         }
         requeue(tx, task, locked, Some(message), retry_at, now).await?;
         sqlx::query!(
@@ -1938,6 +1938,7 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         not_before: Option<OffsetDateTime>,
         now: OffsetDateTime,
     ) -> Result<Settle, StoreError> {
+        let message = tabula_core::error_text(message);
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let Some(locked) = lock_task(&mut tx, task.as_uuid(), Wait::Block).await? else {
             return abandon(tx, Settle::LeaseLost).await;

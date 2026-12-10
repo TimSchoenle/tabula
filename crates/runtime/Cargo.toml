@@ -11,6 +11,10 @@ description = "Worker runtime for the data-subject-request engine: profiles, cla
 publish = false
 
 [features]
+default = ["metrics"]
+# Records to the `metrics` facade (names in `metrics`). Off, the same calls compile to nothing
+# and the crate does not depend on `metrics`.
+metrics = ["dep:metrics", "tabula-archive/metrics"]
 # Opt-in: the runtime test needs Docker (an ephemeral Postgres for `tabula-store-pg`).
 integration = []
 # Serialize/Deserialize on `RuntimeConfig` and `SweeperConfig`, durations written as `15m`.
@@ -23,9 +27,9 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 tabula-core = { path = "../core" }
 # Seals the extract parts at rest, in the volume format.
-tabula-archive = { path = "../archive" }
+tabula-archive = { path = "../archive", default-features = false }
 futures = { workspace = true }
-metrics = { workspace = true }
+metrics = { workspace = true, optional = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

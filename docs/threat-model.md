@@ -93,7 +93,11 @@ and the database. Either reads everything the process can, by design.
   stores with credentials and wrapped keys omits the secret parts; secrets are held in `secrecy`
   types that wipe on drop.
 - Metric labels are fixed sets (outcome, class, phase), never subject ids.
-- Section code is the host's: a section that logs its rows leaks them. The conformance kit's
+- Section code is the host's: a section that logs its rows leaks them. The same holds for the
+  text of a `SectionError`: the job store keeps the first 1 KiB (`MAX_ERROR_BYTES`) of a failure
+  message with the task and the job until the job is purged, and the audit trail keeps its own
+  copy until the host sweeps it (`AuditStore::sweep_audit`, [operations.md](operations.md#audit-trail)),
+  which a job purge does not shorten. The conformance kit's
   error messages include the test subject's id on purpose, so give it one that cannot occur by
   chance.
 
@@ -170,7 +174,11 @@ and the database. Either reads everything the process can, by design.
 - Authenticate the subject before minting a ticket, and keep ticket and URL lifetimes short.
   `tabula-axum` carries the ticket in the download path: keep that path out of access logs, or
   accept that a logged ticket is already spent or expires within `RequestPolicy::ticket_ttl`.
-- Review sections for logging of row data, and run the conformance kit against them.
+- Review sections for logging of row data and for row data in their error messages, and run
+  the conformance kit against them.
+- Give the filesystem blob store a root only the engine can write to: it checks each path for
+  symlinks before using it, so a process that can write under the root could swap a directory
+  for a link between the check and the open.
 - In server mode, keep the lease token key secret and the same on every replica, give each
   service its own ServiceAccount (shared tokens are not supported), and expose the task API
   only to the services that need it.

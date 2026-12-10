@@ -23,4 +23,5 @@ TABULA_KEK="$(openssl rand -base64 32)" \
 
 Feature `serde` deserializes `RuntimeConfig` and `SweeperConfig`; feature `describe` adds their
 terrace-describe schema. Their `validate` methods check what deserialization cannot (see the
-[repository README](../../README.md#configuration)).
+[repository README](../../README.md#configuration)). Feature `metrics` (on by default) records to the `metrics` facade; without it the crate does
+not depend on `metrics` and records nothing.

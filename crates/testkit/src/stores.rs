@@ -200,6 +200,35 @@ pub async fn an_expired_lease_settles_nothing<S: JobStore + ?Sized>(store: &S) {
     assert_eq!(stale, Settle::LeaseLost);
 }
 
+/// A failure message is kept only up to [`MAX_ERROR_BYTES`](tabula_core::MAX_ERROR_BYTES): it
+/// comes from section code, which may have formatted a row into it.
+pub async fn a_long_failure_message_is_cut<S: JobStore + ?Sized>(store: &S) {
+    let new = new_job(JobKind::Erase, "s1", None);
+    let job = new.id;
+    store.create_job(new, t0()).await.expect("create");
+    let plan = claim(store, t0()).await;
+    let message = "x".repeat(tabula_core::MAX_ERROR_BYTES * 4);
+    let settled = store
+        .fail(
+            plan.id,
+            plan.lease,
+            FailureKind::Permanent,
+            &message,
+            None,
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(settled, Settle::Applied);
+    let record = store.job(job).await.expect("job").expect("the job exists");
+    let error = record.error.expect("the failed job keeps its error");
+    assert!(
+        error.len() <= tabula_core::MAX_ERROR_BYTES,
+        "kept {} bytes",
+        error.len()
+    );
+}
+
 /// Identifiers a plan task reports replace the job's, and every later claim carries them.
 pub async fn a_plan_records_resolved_identifiers<S: JobStore + ?Sized>(store: &S) {
     store
@@ -2472,6 +2501,7 @@ macro_rules! job_store_conformance {
         $crate::job_store_conformance!(@each $fresh;
             create_unless_active_returns_the_active_job,
             an_expired_lease_settles_nothing,
+            a_long_failure_message_is_cut,
             a_plan_records_resolved_identifiers,
             every_claim_carries_the_jobs_region,
             identifiers_from_a_later_task_are_refused,

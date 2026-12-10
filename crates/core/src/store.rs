@@ -239,6 +239,26 @@ pub enum Settle {
     LeaseLost,
 }
 
+/// The most bytes of a failure message a [`JobStore`] keeps.
+///
+/// Section errors come from host code, and nothing stops a section from formatting a row into
+/// one; a store keeps the start of the text, enough to diagnose, and no more. Keeping subject
+/// data out of error messages is still the section's job.
+pub const MAX_ERROR_BYTES: usize = 1024;
+
+/// `message` cut to at most [`MAX_ERROR_BYTES`], at a character boundary, for a store to keep.
+#[must_use]
+pub fn error_text(message: &str) -> &str {
+    if message.len() <= MAX_ERROR_BYTES {
+        return message;
+    }
+    let mut end = MAX_ERROR_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    &message[..end]
+}
+
 /// Snapshot of a job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobRecord {
@@ -361,6 +381,10 @@ pub trait JobStore: Send + Sync {
     /// purged on request, see `end_subject_exports`): it is retried like any other task, and
     /// when it fails for good it fails alone, leaving the job `Succeeded` (the volumes exist and
     /// can be downloaded). A stale lease token yields [`Settle::LeaseLost`] and writes nothing.
+    ///
+    /// The store keeps at most [`MAX_ERROR_BYTES`] of `message` (see [`error_text`]): the text
+    /// comes from section code, which may format a row into it, and is kept with the task and
+    /// the job until they are purged.
     async fn fail(
         &self,
         task: TaskId,
@@ -541,4 +565,24 @@ pub trait JobStore: Send + Sync {
         before: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<JobRecord>, StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_text_keeps_a_short_message_whole() {
+        assert_eq!(error_text("timed out"), "timed out");
+    }
+
+    /// Pins the cut at a character boundary: a multi-byte character straddling the limit is
+    /// dropped whole rather than split.
+    #[test]
+    fn error_text_cuts_at_a_character_boundary() {
+        let message = format!("{}é tail", "a".repeat(MAX_ERROR_BYTES - 1));
+        let kept = error_text(&message);
+        assert_eq!(kept.len(), MAX_ERROR_BYTES - 1);
+        assert!(kept.chars().all(|c| c == 'a'));
+    }
 }
