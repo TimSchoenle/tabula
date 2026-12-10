@@ -29,7 +29,10 @@ Not covered: items marked `#[doc(hidden)]`, the `testing` features, anything und
 `crates/proto/src/gen` beyond what the `.proto` file promises, the Grafana dashboard, log
 messages and their fields, error message text, the order of rows in a listing that documents no
 order, and the layout of tables in the `tabula` schema. Hosts must not read or write the `tabula`
-schema directly: go through the store traits or `tabula-admin`.
+schema directly: go through the store traits or `tabula-admin`. The one exception is the
+restriction join the [README](../README.md) and [threat model](threat-model.md) describe: the
+`(tenant_id, purpose, subject_ref)` columns of `tabula.processing_restrictions` and the
+`lifted_at IS NULL` filter keep their meaning, and only a major release changes them.
 
 Consumers of events and exports ignore what they do not know: an unknown event kind, an unknown
 field, or a manifest `schema_version` above the one they were written for, which they should
@@ -42,9 +45,10 @@ Types a store implementation builds (`ClaimedTask`, `JobRecord`, `PurgeClaim`, `
 `AuditEvent`, `DownloadGrant` and the other records the store traits return, and `Completion`,
 `NewTask` and `NewArtifact`, which the engine hands to a store) are exhaustive structs: a field
 added to one of them changes what every store has to persist, which is a breaking change for
-store implementations either way. Such a change waits for a major release. Structs a host builds
-or reads (`NewJob`, `NewHold`, the configuration types, reports) are `#[non_exhaustive]` and
-built with their constructors, so a minor release can add fields to them.
+store implementations either way. Such a change waits for a major release, as does a field
+added to the other exhaustive structs a store returns, such as `ReapReport`. Structs marked
+`#[non_exhaustive]` (`NewJob`, `NewHold`, the configuration types, `SweepReport` and the other
+reports so marked) are built with their constructors, so a minor release can add fields to them.
 
 ### Task API
 
@@ -88,9 +92,10 @@ its SHA-384), so a database migrated by one release is migrated the same way by 
 ### Downgrades
 
 Not supported once the new release's migrations ran: an older release may not understand the
-rows or blobs a newer one wrote. To go back, restore the backup taken before the upgrade, then
-replay erasures recorded since (`reapply_erasures`, [operations.md](operations.md)) so that no
-erased subject comes back.
+rows or blobs a newer one wrote. To go back, restore the backup taken before the upgrade,
+re-place any legal hold placed since, then replay erasures recorded since (`reapply_erasures`)
+so that no erased subject comes back, in the order
+[runbook.md](runbook.md#after-a-database-restore) gives.
 
 ### Across a major version
 

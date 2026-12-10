@@ -929,7 +929,8 @@ jobs:
       - name: no break against the latest release
         run: |
           set -euo pipefail
-          tag="$(git tag --list 'v*' --sort=-v:refname | head -n1)"
+          # sed reads the whole list: head would close the pipe early and fail under pipefail.
+          tag="$(git tag --list 'v*' --sort=-v:refname | sed -n '1p')"
           if [ -z "$tag" ]; then
             echo "::notice::no release tag yet: nothing to compare with"
             exit 0
