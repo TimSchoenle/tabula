@@ -1,5 +1,9 @@
 # The task API contract. `buf lint` and `buf breaking` run in CI (the `proto` job); the Rust code
 # generated from it is committed in `crates/proto` by `cargo xtask proto`.
+#
+# `tabula.task.v1` is frozen (docs/stability.md): changes are additive. `FILE` is the strictest
+# rule set: besides the wire and JSON forms it keeps names and file layout, which the generated
+# Rust code exposes. A breaking change is a new package, `tabula.task.v2`.
 version: v2
 modules:
   - path: .
@@ -8,4 +12,4 @@ lint:
     - STANDARD
 breaking:
   use:
-    - WIRE_JSON
+    - FILE

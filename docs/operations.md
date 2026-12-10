@@ -99,7 +99,8 @@ per migration (`crates/store-pg/tests/export.rs`). The Flyway and Liquibase wrap
 
 ## Upgrading
 
-A release may add migrations and change what workers write. Where a feature changes what a
+[stability.md](stability.md#upgrades) says which upgrades are supported and in what order to
+roll one out. A release may add migrations and change what workers write. Where a feature changes what a
 reader must understand, the README says to drain the old workers before turning it on: placing
 parts outside the `default` store is one such case, and tagging jobs with a `region` (which an
 older worker ignores, placing the job by its own policy) is another. Run `migrate` (or the exported migrations)

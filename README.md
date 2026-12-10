@@ -529,6 +529,8 @@ an application must pin terrace-config to a release on the same `terrace-describ
   upgrades, and data an older release left behind.
 - [docs/runbook.md](docs/runbook.md): what to do when a job fails or stalls, a section goes
   away, keys or webhooks fail, and after a restore; `tabula-admin` and the Grafana dashboard.
+- [docs/stability.md](docs/stability.md): what a minor release may change, the task API
+  freeze, supported upgrade paths and downgrades.
 
 ## Contributing
 

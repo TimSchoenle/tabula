@@ -7,7 +7,8 @@ Every commit message and pull request title is a [Conventional Commit](https://w
 the crate without its `tabula-` prefix (`core`, `store-pg`, `runtime`, …) or the surface (`ci`,
 `deps`). release-please reads these to write the changelog and pick the next version, so a
 mistyped type mis-versions the release instead of failing anything. A breaking change says so
-with `!` before the colon and a `BREAKING CHANGE:` footer.
+with `!` before the colon and a `BREAKING CHANGE:` footer; [docs/stability.md](docs/stability.md)
+says what counts as breaking.
 
 ## Checks
 

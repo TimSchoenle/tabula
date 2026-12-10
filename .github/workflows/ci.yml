@@ -917,6 +917,29 @@ jobs:
           push: false
           archive: false
           pr_comment: false
+      # The base branch alone lets a break through in steps: one pull request removes a field,
+      # the next one reuses its number. Comparing with the latest release also catches that, and
+      # checks pushes to main, which have no base branch.
+      # Puts `buf` on the PATH for the next step; the run above does not promise to.
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          # renovate: datasource=github-releases depName=bufbuild/buf
+          version: 1.76.0
+          setup_only: true
+      - name: no break against the latest release
+        run: |
+          set -euo pipefail
+          # sed reads the whole list: head would close the pipe early and fail under pipefail.
+          tag="$(git tag --list 'v*' --sort=-v:refname | sed -n '1p')"
+          if [ -z "$tag" ]; then
+            echo "::notice::no release tag yet: nothing to compare with"
+            exit 0
+          fi
+          if ! git cat-file -e "$tag:proto/buf.yaml" 2>/dev/null; then
+            echo "::notice::$tag has no task API contract: nothing to compare with"
+            exit 0
+          fi
+          buf breaking proto --against ".git#tag=$tag,subdir=proto"
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       - name: generated code is up to date
         run: |
