@@ -12,8 +12,8 @@ use tabula_core::{
     AuditAction, AuditStore, BlobStore, BlobStores, ClaimedTask, EraseContext, ErasePolicy,
     Exemption, ExportPolicy, ExtractContext, HoldBasis, HoldId, JobId, JobKind, JobStatus,
     JobStore, LegalHoldStore, NewHold, NewJob, Partition, PlanContext, RowSink, Section,
-    SectionEraser, SectionError, SectionInfo, SectionRegistry, StoreTx, SubjectIdentifiers,
-    SubjectRef, TaskClass, WorkerProfile,
+    SectionEraser, SectionError, SectionInfo, SectionRegistry, StoreTx, SubjectRef, TaskClass,
+    WorkerProfile,
 };
 use tabula_runtime::{Finalizer, RuntimeConfig, SystemClock, Worker};
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore};
@@ -152,13 +152,14 @@ impl Host {
         let id = store
             .place_hold(
                 tx.as_mut(),
-                &NewHold {
-                    subject: subject(),
-                    sections: sections.map(|s| s.iter().map(|&n| n.to_owned()).collect()),
-                    basis: HoldBasis::LegalObligation,
-                    reason: "invoices are kept for ten years".to_owned(),
-                    until: None,
-                    external_ref: None,
+                &{
+                    let mut v = NewHold::new(
+                        subject(),
+                        HoldBasis::LegalObligation,
+                        "invoices are kept for ten years".to_owned(),
+                    );
+                    v.sections = sections.map(|s| s.iter().map(|&n| n.to_owned()).collect());
+                    v
                 },
                 OffsetDateTime::now_utc(),
             )
@@ -185,15 +186,16 @@ impl Host {
                 .collect(),
         )
         .expect("erasers");
-        let profile = WorkerProfile {
-            classes: vec![class("control"), class("light")],
-            concurrency: NonZeroU32::new(4).expect("nonzero"),
-            max_task_cost: 1_000,
-            lease: Duration::from_secs(5),
-        };
-        let config = RuntimeConfig {
-            poll_max: Duration::from_millis(50),
-            ..RuntimeConfig::new(class("light"), class("light"), 100)
+        let profile = WorkerProfile::new(
+            vec![class("control"), class("light")],
+            NonZeroU32::new(4).expect("nonzero"),
+            1_000,
+            Duration::from_secs(5),
+        );
+        let config = {
+            let mut v = RuntimeConfig::new(class("light"), class("light"), 100);
+            v.poll_max = Duration::from_millis(50);
+            v
         };
         let worker = Worker::new(
             Arc::clone(&self.store) as Arc<dyn JobStore>,
@@ -208,20 +210,13 @@ impl Host {
         let shutdown = CancellationToken::new();
         let run = tokio::spawn(worker.run(shutdown.clone()));
 
-        let job = NewJob {
-            id: JobId::new(),
-            kind: JobKind::Erase,
-            subject: Some(subject()),
-            identifiers: SubjectIdentifiers::new(),
-            region: None,
-            external_ref: "request".to_owned(),
-            priority: 0,
-            deadline: None,
-            as_of: OffsetDateTime::now_utc(),
-            options: serde_json::json!({}),
-            max_attempts: 3,
-            singleton_class: class("control"),
-        };
+        let job = NewJob::new(
+            JobKind::Erase,
+            Some(subject()),
+            "request".to_owned(),
+            OffsetDateTime::now_utc(),
+            class("control"),
+        );
         let id = job.id;
         self.store
             .create_job(job, OffsetDateTime::now_utc())

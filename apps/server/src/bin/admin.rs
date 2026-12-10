@@ -316,18 +316,20 @@ impl Command {
 
 fn new_hold(args: &Args) -> Result<NewHold, Failure> {
     let basis = args.required("basis")?;
-    Ok(NewHold {
-        subject: subject(args)?,
-        sections: match args.all("section") {
+    Ok({
+        let mut v = NewHold::new(subject(args)?, HoldBasis::parse(basis).ok_or_else(|| {
+            usage("--basis is freedom_of_expression, legal_obligation, public_health, archiving or legal_claims")
+        })?, args.required("reason")?.to_owned());
+        v.sections = match args.all("section") {
             [] => None,
             names => Some(names.iter().cloned().collect()),
-        },
-        basis: HoldBasis::parse(basis).ok_or_else(|| {
-            usage("--basis is freedom_of_expression, legal_obligation, public_health, archiving or legal_claims")
-        })?,
-        reason: args.required("reason")?.to_owned(),
-        until: args.one("until")?.map(|t| timestamp(t, "until")).transpose()?,
-        external_ref: args.one("ref")?.map(str::to_owned),
+        };
+        v.until = args
+            .one("until")?
+            .map(|t| timestamp(t, "until"))
+            .transpose()?;
+        v.external_ref = args.one("ref")?.map(str::to_owned);
+        v
     })
 }
 

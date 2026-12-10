@@ -326,18 +326,32 @@ impl RestrictionStore for MemoryStore {
         Ok(Some(row))
     }
 
-    async fn lift_due(&self, now: OffsetDateTime) -> Result<Vec<Restriction>, StoreError> {
+    async fn lift_due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<Restriction>, StoreError> {
+        let limit = check_restriction_page(limit)?;
         let mut state = self.lock()?;
-        let mut lifted = Vec::new();
-        for row in state.restrictions.values_mut() {
-            if let (None, Some(due)) = (row.lifted_at, row.lift_due_at)
-                && due <= now
-            {
-                // Takes effect at the time announced, not at the time this pass ran.
-                let base = row.clone();
-                row.lifted_at = Some(due);
-                lifted.push((base, row.clone()));
-            }
+        let mut due: Vec<(OffsetDateTime, RestrictionId)> = state
+            .restrictions
+            .iter()
+            .filter_map(|(id, row)| match (row.lifted_at, row.lift_due_at) {
+                (None, Some(due)) if due <= now => Some((due, *id)),
+                _ => None,
+            })
+            .collect();
+        due.sort();
+        due.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        let mut lifted = Vec::with_capacity(due.len());
+        for (due, id) in due {
+            let Some(row) = state.restrictions.get_mut(&id) else {
+                continue;
+            };
+            // Takes effect at the time announced, not at the time this pass ran.
+            let base = row.clone();
+            row.lifted_at = Some(due);
+            lifted.push((base, row.clone()));
         }
         for (base, row) in &lifted {
             let at = row.lift_due_at.unwrap_or(now);

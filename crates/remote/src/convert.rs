@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 /// Why a registration could not be described in the protocol.
 #[derive(Debug, thiserror::Error)]
 #[error("section {section}: {reason}")]
+#[non_exhaustive]
 pub struct Unrepresentable {
     /// The section.
     pub section: String,

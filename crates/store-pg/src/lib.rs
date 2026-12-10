@@ -214,6 +214,7 @@ fn migrator() -> sqlx::migrate::Migrator {
     serde(default, deny_unknown_fields)
 )]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct PgStoreConfig {
     /// Most tasks of one job leased at once, so one job cannot take every worker.
     pub max_in_flight_per_job: NonZeroU32,
@@ -1096,6 +1097,7 @@ async fn insert_job(
 
 /// A job as a host reports it: the [`JobRecord`] plus who and when.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JobSummary {
     /// Status and progress.
     pub record: JobRecord,
@@ -1134,6 +1136,7 @@ async fn lock_active(
 
 /// One task of a job, as an operator sees its progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TaskProgress {
     /// Its phase.
     pub phase: TaskPhase,
@@ -1211,6 +1214,7 @@ pub async fn active_job_in(
 
 /// A failed job, as a host auditing failures lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FailedJob {
     /// The job.
     pub id: JobId,

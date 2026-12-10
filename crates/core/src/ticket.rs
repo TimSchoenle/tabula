@@ -137,6 +137,7 @@ pub enum TicketScheme {
 /// An HMAC key shorter than 32 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a ticket HMAC key needs at least {MIN_KEY_BYTES} bytes, got {0}")]
+#[non_exhaustive]
 pub struct ShortTicketKey(pub usize);
 
 impl TicketScheme {

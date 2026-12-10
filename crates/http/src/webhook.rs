@@ -102,6 +102,7 @@ impl WebhookSecret {
 /// One receiver of job events. `Debug` shows only the URL's scheme, host and port: its path or
 /// query may carry a token.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct WebhookEndpoint {
     /// Names the endpoint's cursor in the outbox. Keep it when the URL changes, or the endpoint
     /// starts over from the events recorded after the change.
@@ -139,6 +140,18 @@ fn redacted(url: &Url) -> String {
 }
 
 impl WebhookEndpoint {
+    /// A receiver named `id` at `url`, signed with `secret`, sent every kind of every tenant.
+    #[must_use]
+    pub const fn new(id: EndpointId, url: Url, secret: WebhookSecret) -> Self {
+        Self {
+            id,
+            url,
+            secret,
+            events: BTreeSet::new(),
+            tenant: None,
+        }
+    }
+
     fn wants(&self, kind: EventKind, tenant: &TenantId) -> bool {
         (self.events.is_empty() || self.events.contains(&kind))
             && self.tenant.as_ref().is_none_or(|t| t == tenant)
@@ -147,6 +160,7 @@ impl WebhookEndpoint {
 
 /// How the dispatcher retries and paces itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WebhookPolicy {
     /// Attempts per event before it is given up on; at least 1.
     pub max_attempts: u32,
@@ -194,6 +208,7 @@ impl WebhookPolicy {
 
 /// What one [`WebhookDispatcher::dispatch`] pass did, summed over endpoints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DispatchReport {
     /// Events delivered, retries included.
     pub delivered: u64,
@@ -520,6 +535,7 @@ mod settings {
     #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+    #[non_exhaustive]
     pub struct WebhookSettings {
         /// The receivers, by id: 1 to 64 of `[a-z0-9_-]`, the name of the endpoint's cursor.
         #[serde(default)]
@@ -573,6 +589,7 @@ mod settings {
     #[derive(Clone, serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+    #[non_exhaustive]
     pub struct WebhookEndpointSettings {
         /// Where events are posted: `https`, or `http` spelled out for a receiver in the
         /// cluster.
@@ -589,6 +606,19 @@ mod settings {
         /// Sends only this tenant's events; unset sends every tenant's.
         #[serde(default)]
         pub tenant: Option<String>,
+    }
+
+    impl WebhookEndpointSettings {
+        /// A receiver at `url` signed with `secret`, sent every kind of every tenant.
+        #[must_use]
+        pub fn new(url: impl Into<String>, secret: SecretString) -> Self {
+            Self {
+                url: url.into(),
+                secret,
+                events: Vec::new(),
+                tenant: None,
+            }
+        }
     }
 
     impl std::fmt::Debug for WebhookEndpointSettings {

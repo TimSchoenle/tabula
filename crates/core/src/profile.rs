@@ -40,6 +40,7 @@ pub enum ProfileError {
     serde(deny_unknown_fields)
 )]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct WorkerProfile {
     /// Task classes this worker claims.
     #[cfg_attr(
@@ -62,6 +63,23 @@ pub struct WorkerProfile {
 }
 
 impl WorkerProfile {
+    /// A worker claiming `classes`, running `concurrency` tasks at once, none costing more than
+    /// `max_task_cost`, each leased for `lease`.
+    #[must_use]
+    pub const fn new(
+        classes: Vec<TaskClass>,
+        concurrency: NonZeroU32,
+        max_task_cost: u64,
+        lease: Duration,
+    ) -> Self {
+        Self {
+            classes,
+            concurrency,
+            max_task_cost,
+            lease,
+        }
+    }
+
     /// Checks the profile against the heartbeat interval the runtime will use.
     ///
     /// # Errors
@@ -100,12 +118,12 @@ mod tests {
     }
 
     fn profile() -> WorkerProfile {
-        WorkerProfile {
-            classes: vec![class("extract.light")],
-            concurrency: NonZeroU32::new(2).expect("nonzero"),
-            max_task_cost: 1_000,
-            lease: Duration::from_secs(30),
-        }
+        WorkerProfile::new(
+            vec![class("extract.light")],
+            NonZeroU32::new(2).expect("nonzero"),
+            1_000,
+            Duration::from_secs(30),
+        )
     }
 
     const HEARTBEAT: Duration = Duration::from_secs(10);

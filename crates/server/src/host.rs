@@ -80,7 +80,11 @@ impl Authenticate for HostAuthenticate {
             .map(Region::new)
             .transpose()
             .map_err(|_| Unauthenticated)?;
-        Ok(Caller { subject, region })
+        Ok({
+            let mut v = Caller::new(subject);
+            v.region = region;
+            v
+        })
     }
 }
 

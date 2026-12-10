@@ -32,12 +32,12 @@ fn worker(name: &str) -> WorkerId {
 }
 
 fn profile(classes: &[&str], max_task_cost: u64) -> WorkerProfile {
-    WorkerProfile {
-        classes: classes.iter().map(|c| class(c)).collect(),
-        concurrency: NonZeroU32::MIN,
+    WorkerProfile::new(
+        classes.iter().map(|c| class(c)).collect(),
+        NonZeroU32::MIN,
         max_task_cost,
-        lease: LEASE,
-    }
+        LEASE,
+    )
 }
 
 fn control() -> WorkerProfile {
@@ -45,30 +45,25 @@ fn control() -> WorkerProfile {
 }
 
 fn new_job(kind: JobKind, max_attempts: u32) -> NewJob {
-    NewJob {
-        id: JobId::new(),
-        kind,
-        subject: Some(SubjectRef::new("subject-1").expect("valid subject")),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "request-1".to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: t0(),
-        options: serde_json::json!({}),
-        max_attempts,
-        singleton_class: class("control"),
+    {
+        let mut v = NewJob::new(
+            kind,
+            Some(SubjectRef::new("subject-1").expect("valid subject")),
+            "request-1".to_owned(),
+            t0(),
+            class("control"),
+        );
+        v.max_attempts = max_attempts;
+        v
     }
 }
 
 fn store(pool: PgPool, cap: u32) -> PgJobStore {
-    PgJobStore::new(
-        pool,
-        PgStoreConfig {
-            max_in_flight_per_job: NonZeroU32::new(cap).expect("nonzero cap"),
-            ..PgStoreConfig::default()
-        },
-    )
+    PgJobStore::new(pool, {
+        let mut v = PgStoreConfig::default();
+        v.max_in_flight_per_job = NonZeroU32::new(cap).expect("nonzero cap");
+        v
+    })
 }
 
 fn fan_out(phase: TaskPhase, costs: &[u64], task_class: &str) -> Vec<NewTask> {
@@ -1393,9 +1388,10 @@ async fn an_unrepresentable_lease_or_backoff_is_rejected_without_a_write() {
     let id = job.id;
     store.create_job(job, t0()).await.expect("create job");
 
-    let huge = WorkerProfile {
-        lease: Duration::MAX,
-        ..control()
+    let huge = {
+        let mut v = control();
+        v.lease = Duration::MAX;
+        v
     };
     let claimed = store.claim(&worker("w"), &huge, t0()).await;
     assert!(
@@ -1419,14 +1415,12 @@ async fn an_unrepresentable_lease_or_backoff_is_rejected_without_a_write() {
     assert!(matches!(beat, Err(StoreError::Corrupt(_))), "{beat:?}");
     assert_eq!(lease_state(&pool, id).await, leased);
 
-    let slow_retries = PgJobStore::new(
-        pool.clone(),
-        PgStoreConfig {
-            retry_base: Duration::MAX,
-            retry_max: Duration::MAX,
-            ..PgStoreConfig::default()
-        },
-    );
+    let slow_retries = PgJobStore::new(pool.clone(), {
+        let mut v = PgStoreConfig::default();
+        v.retry_base = Duration::MAX;
+        v.retry_max = Duration::MAX;
+        v
+    });
     let failed = slow_retries
         .fail(
             task.id,
@@ -2207,12 +2201,11 @@ async fn the_feed_says_when_it_holds_a_change_back() {
         .execute(&mut *older)
         .await
         .expect("take a transaction id");
-    let new = NewRestriction {
-        subject: SubjectRef::new("held").expect("valid subject"),
-        purpose: Purpose::new("ads").expect("valid purpose"),
-        basis: RestrictionBasis::Restriction,
-        external_ref: None,
-    };
+    let new = NewRestriction::new(
+        SubjectRef::new("held").expect("valid subject"),
+        Purpose::new("ads").expect("valid purpose"),
+        RestrictionBasis::Restriction,
+    );
     let mut tx = RestrictionStore::begin(&store).await.expect("begin");
     let id = store
         .restrict(tx.as_mut(), &new, t0())

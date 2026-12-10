@@ -182,7 +182,7 @@ The partial index `(tenant_id, purpose, subject_ref) WHERE lifted_at IS NULL` se
 query. Writes take a `StoreTx` from `begin()`, so the host can commit its own record of the
 request in the same transaction. `schedule_lift` and `lift_due` exist for Art. 18(3), which
 requires telling the subject before a lift: schedule the lift, notify the subject, and run
-`lift_due` periodically.
+`lift_due` periodically, a batch at a time until it returns fewer than it was allowed.
 
 A service whose data lives elsewhere cannot join. It has three ways in, from cheapest to set up:
 

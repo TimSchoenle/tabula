@@ -43,20 +43,13 @@ fn subject() -> SubjectRef {
 }
 
 fn new_job(kind: JobKind) -> NewJob {
-    NewJob {
-        id: JobId::new(),
+    NewJob::new(
         kind,
-        subject: Some(subject()),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "request".to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: OffsetDateTime::now_utc(),
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: class("control"),
-    }
+        Some(subject()),
+        "request".to_owned(),
+        OffsetDateTime::now_utc(),
+        class("control"),
+    )
 }
 
 /// Rows of the subject, erased one per batch.
@@ -274,15 +267,16 @@ fn start(
         .expect("registry")
         .with_erasers(vec![Arc::clone(orders) as Arc<dyn SectionEraser>])
         .expect("erasers");
-    let profile = WorkerProfile {
-        classes: vec![class("control"), class("light"), class("heavy")],
-        concurrency: NonZeroU32::new(4).expect("nonzero"),
-        max_task_cost: 1_000,
-        lease: Duration::from_secs(5),
-    };
-    let config = RuntimeConfig {
-        poll_max: Duration::from_millis(50),
-        ..RuntimeConfig::new(class("light"), class("heavy"), 100)
+    let profile = WorkerProfile::new(
+        vec![class("control"), class("light"), class("heavy")],
+        NonZeroU32::new(4).expect("nonzero"),
+        1_000,
+        Duration::from_secs(5),
+    );
+    let config = {
+        let mut v = RuntimeConfig::new(class("light"), class("heavy"), 100);
+        v.poll_max = Duration::from_millis(50);
+        v
     };
     let worker = Worker::new(
         Arc::clone(store) as Arc<dyn JobStore>,
@@ -429,10 +423,11 @@ async fn the_worker_runs_an_export_and_an_erasure() {
 /// runs the task again, and the job succeeds once with the host's record written once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_external_finalize_is_retried_until_the_host_reports_done() {
-    let store = Arc::new(MemoryStore::new(MemoryStoreConfig {
-        retry_base: Duration::from_millis(10),
-        retry_max: Duration::from_millis(50),
-        ..MemoryStoreConfig::default()
+    let store = Arc::new(MemoryStore::new({
+        let mut v = MemoryStoreConfig::default();
+        v.retry_base = Duration::from_millis(10);
+        v.retry_max = Duration::from_millis(50);
+        v
     }));
     let blobs = Arc::new(MemoryBlobStore::new());
     let orders = Arc::new(Orders {
@@ -570,12 +565,12 @@ async fn parts_and_volumes_live_in_their_placed_stores() {
 }
 
 fn profile() -> WorkerProfile {
-    WorkerProfile {
-        classes: vec![class("control")],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 10,
-        lease: Duration::from_secs(10),
-    }
+    WorkerProfile::new(
+        vec![class("control")],
+        NonZeroU32::MIN,
+        10,
+        Duration::from_secs(10),
+    )
 }
 
 fn worker() -> WorkerId {
@@ -631,9 +626,10 @@ async fn a_stale_lease_writes_nothing_and_an_expired_one_is_requeued() {
 
 #[tokio::test]
 async fn a_transient_failure_waits_out_its_hint_and_the_last_attempt_fails_the_job() {
-    let store = MemoryStore::new(MemoryStoreConfig {
-        retry_base: Duration::from_secs(1),
-        ..MemoryStoreConfig::default()
+    let store = MemoryStore::new({
+        let mut v = MemoryStoreConfig::default();
+        v.retry_base = Duration::from_secs(1);
+        v
     });
     let mut job = new_job(JobKind::Export);
     job.max_attempts = 2;
@@ -771,11 +767,12 @@ async fn a_restriction_write_based_on_a_changed_row_is_refused() {
 
     let store = MemoryStore::default();
     let now = OffsetDateTime::now_utc();
-    let new = |basis| NewRestriction {
-        subject: subject(),
-        purpose: Purpose::new("recsys.profiling").expect("purpose"),
-        basis,
-        external_ref: None,
+    let new = |basis| {
+        NewRestriction::new(
+            subject(),
+            Purpose::new("recsys.profiling").expect("purpose"),
+            basis,
+        )
     };
     let mut tx = RestrictionStore::begin(&store).await.expect("begin");
     let id = store

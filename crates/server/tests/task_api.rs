@@ -9,8 +9,8 @@ use futures::StreamExt as _;
 use tabula_archive::PartKey;
 use tabula_core::{
     BlobKey, BlobStore, Completion, JobId, JobKind, JobStatus, JobStore, NewJob, NewRestriction,
-    NewTask, Purpose, RestrictionBasis, RestrictionStore, SubjectIdentifiers, SubjectRef,
-    TaskClass, TaskId, TaskPhase, WorkerId, WorkerProfile,
+    NewTask, Purpose, RestrictionBasis, RestrictionStore, SubjectRef, TaskClass, TaskId, TaskPhase,
+    WorkerId, WorkerProfile,
 };
 use tabula_proto::task::v1 as pb;
 use tabula_proto::task::v1::task_service_server::TaskService as _;
@@ -28,30 +28,27 @@ async fn planned_export(f: &Fixture) -> JobId {
     let now = OffsetDateTime::now_utc();
     f.store
         .create_job(
-            NewJob {
-                id: job,
-                kind: JobKind::Export,
-                subject: Some(SubjectRef::new("subject-7").expect("subject")),
-                identifiers: SubjectIdentifiers::new(),
-                region: None,
-                external_ref: "r".to_owned(),
-                priority: 0,
-                deadline: None,
-                as_of: now,
-                options: serde_json::json!({}),
-                max_attempts: 3,
-                singleton_class: control(),
+            {
+                let mut v = NewJob::new(
+                    JobKind::Export,
+                    Some(SubjectRef::new("subject-7").expect("subject")),
+                    "r".to_owned(),
+                    now,
+                    control(),
+                );
+                v.id = job;
+                v
             },
             now,
         )
         .await
         .expect("job");
-    let engine = WorkerProfile {
-        classes: vec![control()],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 10,
-        lease: Duration::from_secs(30),
-    };
+    let engine = WorkerProfile::new(
+        vec![control()],
+        NonZeroU32::MIN,
+        10,
+        Duration::from_secs(30),
+    );
     let plan = f
         .store
         .claim(&WorkerId::new("engine").expect("id"), &engine, now)
@@ -118,12 +115,12 @@ fn complete(task: &pb::Task, rows: u64, partitions: Vec<pb::Partition>) -> pb::C
 
 /// Opens a part with the job's key, which the engine's assemble task carries.
 async fn read_part(f: &Fixture, job: JobId, key: &BlobKey) -> String {
-    let engine = WorkerProfile {
-        classes: vec![control()],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 10,
-        lease: Duration::from_secs(30),
-    };
+    let engine = WorkerProfile::new(
+        vec![control()],
+        NonZeroU32::MIN,
+        10,
+        Duration::from_secs(30),
+    );
     let assemble = f
         .store
         .claim(
@@ -448,12 +445,11 @@ async fn a_failure_message_loses_the_subject() {
 #[tokio::test]
 async fn restrictions_stream_a_snapshot_then_changes() {
     let f = fixture();
-    let new = NewRestriction {
-        subject: SubjectRef::new("subject-7").expect("subject"),
-        purpose: Purpose::new("marketing").expect("purpose"),
-        basis: RestrictionBasis::Objection,
-        external_ref: None,
-    };
+    let new = NewRestriction::new(
+        SubjectRef::new("subject-7").expect("subject"),
+        Purpose::new("marketing").expect("purpose"),
+        RestrictionBasis::Objection,
+    );
     let mut tx = RestrictionStore::begin(f.store.as_ref())
         .await
         .expect("begin");
@@ -533,12 +529,11 @@ async fn a_snapshot_leaves_out_lifted_restrictions_and_its_cursor_resumes() {
         .await
         .expect("the empty snapshot's cursor resumes");
 
-    let new = NewRestriction {
-        subject: SubjectRef::new("subject-7").expect("subject"),
-        purpose: Purpose::new("marketing").expect("purpose"),
-        basis: RestrictionBasis::Objection,
-        external_ref: None,
-    };
+    let new = NewRestriction::new(
+        SubjectRef::new("subject-7").expect("subject"),
+        Purpose::new("marketing").expect("purpose"),
+        RestrictionBasis::Objection,
+    );
     let now = OffsetDateTime::now_utc();
     let mut tx = RestrictionStore::begin(f.store.as_ref())
         .await

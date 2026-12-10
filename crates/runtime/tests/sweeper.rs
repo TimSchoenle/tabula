@@ -215,12 +215,10 @@ async fn expired_and_exhausted_artifacts_are_purged() {
 
     let swept = rig.sweeper(time::Duration::ZERO).sweep_once().await;
     assert_eq!(
-        swept.expect("sweep"),
-        SweepReport {
-            purged: 2,
-            orphans: 0,
-            jobs_pruned: 0
-        }
+        swept
+            .map(|r| (r.purged, r.orphans, r.jobs_pruned))
+            .expect("sweep"),
+        (2, 0, 0)
     );
     assert_eq!(
         rig.audited(),
@@ -303,12 +301,9 @@ async fn orphans_are_deleted_past_the_grace_period_only() {
 
     let old = rig.sweeper(time::Duration::hours(25)).sweep_once().await;
     assert_eq!(
-        old.expect("sweep"),
-        SweepReport {
-            purged: 0,
-            orphans: 1,
-            jobs_pruned: 0
-        }
+        old.map(|r| (r.purged, r.orphans, r.jobs_pruned))
+            .expect("sweep"),
+        (0, 1, 0)
     );
     assert!(!rig.exists("stray").await);
     assert!(rig.exists("v1").await, "a recorded blob is not an orphan");

@@ -18,6 +18,7 @@ use crate::{PgJobStore, abandon, backend, corrupt, expires, to_i64, to_u64};
 
 /// An artifact as a host reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ArtifactSummary {
     /// The artifact's id.
     pub id: ArtifactId,
@@ -43,6 +44,7 @@ pub struct ArtifactSummary {
 
 /// What [`PgJobStore::resume_failed_assembly`] changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ResumeReport {
     /// Jobs whose assemble task is queued again.
     pub resumed: u64,

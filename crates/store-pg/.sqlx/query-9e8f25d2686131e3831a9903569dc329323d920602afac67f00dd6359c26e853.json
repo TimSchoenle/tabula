@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE tabula.processing_restrictions SET lifted_at = lift_due_at, changed_at = lift_due_at WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1 RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at, lift_due_at, lift_note, external_ref",
+  "query": "WITH lifted AS (\n                 UPDATE tabula.processing_restrictions\n                 SET lifted_at = lift_due_at, changed_at = lift_due_at\n                 WHERE id IN (\n                     SELECT id FROM tabula.processing_restrictions\n                     WHERE lifted_at IS NULL AND lift_due_at IS NOT NULL AND lift_due_at <= $1\n                     ORDER BY lift_due_at, id\n                     LIMIT $2\n                     FOR UPDATE SKIP LOCKED\n                 )\n                 RETURNING id, tenant_id, subject_ref, purpose, basis, since, lifted_at,\n                           lift_due_at, lift_note, external_ref\n             )\n             SELECT id AS \"id!\", tenant_id AS \"tenant_id!\", subject_ref AS \"subject_ref!\",\n                    purpose AS \"purpose!\", basis AS \"basis!\", since AS \"since!\", lifted_at,\n                    lift_due_at, lift_note, external_ref\n             FROM lifted ORDER BY lift_due_at, id",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "id!",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "tenant_id",
+        "name": "tenant_id!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "subject_ref",
+        "name": "subject_ref!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "purpose",
+        "name": "purpose!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +49,7 @@
       },
       {
         "ordinal": 4,
-        "name": "basis",
+        "name": "basis!",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +60,7 @@
       },
       {
         "ordinal": 5,
-        "name": "since",
+        "name": "since!",
         "type_info": "Timestamptz",
         "origin": {
           "Table": {
@@ -116,7 +116,8 @@
     ],
     "parameters": {
       "Left": [
-        "Timestamptz"
+        "Timestamptz",
+        "Int8"
       ]
     },
     "nullable": [
@@ -132,5 +133,5 @@
       true
     ]
   },
-  "hash": "5a2fb44879f01bb20ba42a9ac2a6157e47622ae8a7d99eb474c56de0d981c3ce"
+  "hash": "9e8f25d2686131e3831a9903569dc329323d920602afac67f00dd6359c26e853"
 }

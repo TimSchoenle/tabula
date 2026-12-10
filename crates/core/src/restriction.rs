@@ -157,7 +157,10 @@ impl fmt::Display for RestrictionId {
 }
 
 /// A restriction to record. `Debug` leaves out the host's request id.
+///
+/// Built with [`NewRestriction::new`]; set the other fields on the result.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NewRestriction {
     /// Whose data.
     pub subject: SubjectRef,
@@ -167,6 +170,19 @@ pub struct NewRestriction {
     pub basis: RestrictionBasis,
     /// The host's request id, opaque to the engine.
     pub external_ref: Option<String>,
+}
+
+impl NewRestriction {
+    /// A restriction of `subject`'s data for `purpose`, on `basis`, with no external reference.
+    #[must_use]
+    pub const fn new(subject: SubjectRef, purpose: Purpose, basis: RestrictionBasis) -> Self {
+        Self {
+            subject,
+            purpose,
+            basis,
+            external_ref: None,
+        }
+    }
 }
 
 impl fmt::Debug for NewRestriction {
@@ -275,8 +291,18 @@ pub trait RestrictionStore: Send + Sync {
         at: OffsetDateTime,
     ) -> Result<Option<Restriction>, StoreError>;
 
-    /// Lifts every restriction whose scheduled lift is due at `now`, and returns them.
-    async fn lift_due(&self, now: OffsetDateTime) -> Result<Vec<Restriction>, StoreError>;
+    /// Lifts up to `limit` restrictions whose scheduled lift is due at `now`, soonest due
+    /// first, and returns them. Call it again while it returns `limit`. Fewer than `limit`
+    /// ends this pass, not every due lift: a restriction another transaction holds is skipped
+    /// and is lifted by a later pass, so call it on a schedule.
+    ///
+    /// # Errors
+    /// [`StoreError::Corrupt`] for a `limit` of 0 or above [`MAX_RESTRICTION_PAGE`].
+    async fn lift_due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<Restriction>, StoreError>;
 
     /// Lifts a restriction in force at once, recording why. `None` when it does not exist or was
     /// already lifted. A host that must inform the subject first uses [`Self::schedule_lift`].

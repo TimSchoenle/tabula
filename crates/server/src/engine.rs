@@ -398,10 +398,11 @@ impl Engine {
         }
         spawn(&mut workers, engine, stop.clone(), "engine");
         if !registries.gone_classes.is_empty() {
-            let profile = WorkerProfile {
-                classes: registries.gone_classes,
-                max_task_cost: u64::MAX,
-                ..self.config.profile.clone()
+            let profile = {
+                let mut v = self.config.profile.clone();
+                v.classes = registries.gone_classes;
+                v.max_task_cost = u64::MAX;
+                v
             };
             let settler = Worker::new(
                 Arc::clone(&p.jobs),

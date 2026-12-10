@@ -10,6 +10,7 @@ use utoipa::ToSchema;
 /// An error response (`application/problem+json`, RFC 9457). It names no subject, job of
 /// another subject or store detail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
 pub struct Problem {
     /// A stable URI naming the kind of problem, such as `urn:tabula:problem:not-found`.
     #[serde(rename = "type")]

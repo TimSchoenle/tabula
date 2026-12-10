@@ -8,7 +8,7 @@ use std::time::Duration;
 use tabula_archive::{ArchiveConfig, Terms};
 use tabula_core::{
     BlobStores, GonePolicy, JobId, JobKind, JobStatus, JobStore, NewJob, PlanContext,
-    SectionCatalog, SectionErrorKind, SubjectIdentifiers, SubjectRef, TaskClass, WorkerProfile,
+    SectionCatalog, SectionErrorKind, SubjectRef, TaskClass, WorkerProfile,
 };
 use tabula_proto::task::v1 as pb;
 use tabula_proto::task::v1::task_service_server::TaskService as _;
@@ -25,24 +25,22 @@ fn engine(f: &Fixture, gone_after: Duration, gone: GonePolicy) -> Engine {
 
 fn engine_with(f: &Fixture, gone_after: Duration, gone: GonePolicy, refresh: Duration) -> Engine {
     let class = |c: &str| TaskClass::new(c).expect("class");
-    let profile = WorkerProfile {
-        classes: vec![control(), class("light"), class("heavy")],
-        concurrency: NonZeroU32::new(4).expect("nonzero"),
-        max_task_cost: 100,
-        lease: Duration::from_secs(30),
-    };
-    let runtime = RuntimeConfig {
-        poll_max: Duration::from_millis(100),
-        ..RuntimeConfig::new(class("light"), class("heavy"), 50)
+    let profile = WorkerProfile::new(
+        vec![control(), class("light"), class("heavy")],
+        NonZeroU32::new(4).expect("nonzero"),
+        100,
+        Duration::from_secs(30),
+    );
+    let runtime = {
+        let mut v = RuntimeConfig::new(class("light"), class("heavy"), 50);
+        v.poll_max = Duration::from_millis(100);
+        v
     };
     let mut config = EngineConfig::new(
         profile,
         runtime,
         ArchiveConfig::new("export", 64 << 20, 1 << 20).expect("archive"),
-        Terms {
-            ttl: Duration::from_hours(24),
-            max_downloads: 3,
-        },
+        Terms::new(Duration::from_hours(24), 3),
     );
     config.refresh = refresh;
     config.gone_after = gone_after;
@@ -68,19 +66,16 @@ async fn export(f: &Fixture) -> JobId {
     let now = OffsetDateTime::now_utc();
     f.store
         .create_job(
-            NewJob {
-                id: job,
-                kind: JobKind::Export,
-                subject: Some(SubjectRef::new("subject-7").expect("subject")),
-                identifiers: SubjectIdentifiers::new(),
-                region: None,
-                external_ref: "r".to_owned(),
-                priority: 0,
-                deadline: None,
-                as_of: now,
-                options: serde_json::json!({}),
-                max_attempts: 3,
-                singleton_class: control(),
+            {
+                let mut v = NewJob::new(
+                    JobKind::Export,
+                    Some(SubjectRef::new("subject-7").expect("subject")),
+                    "r".to_owned(),
+                    now,
+                    control(),
+                );
+                v.id = job;
+                v
             },
             now,
         )

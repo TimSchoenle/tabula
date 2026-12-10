@@ -18,7 +18,6 @@ use sha2::{Digest as _, Sha256};
 use tabula_archive::{AesKeyRing, PartKey};
 use tabula_blob::FsBlobStore;
 use tabula_core::PlanContext;
-use tabula_core::SubjectIdentifiers;
 use tabula_core::{
     BlobKey, BlobStore, BlobStores, ClaimedTask, ErasePolicy, ExportPolicy, ExtractContext, JobId,
     JobKind, JobPart, JobStatus, JobStore, NewArtifact, NewJob, Partition, RowSink, Section,
@@ -197,18 +196,18 @@ fn sections() -> Vec<MemSection> {
 
 /// A small worker that also runs the control phases, and a large one for heavy extracts.
 fn profiles() -> [WorkerProfile; 2] {
-    let small = WorkerProfile {
-        classes: vec![class("control"), class("extract.light")],
-        concurrency: NonZeroU32::new(2).expect("nonzero"),
-        max_task_cost: 100,
-        lease: Duration::from_secs(3),
-    };
-    let large = WorkerProfile {
-        classes: vec![class("extract.heavy"), class("extract.light")],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 10_000,
-        lease: Duration::from_secs(3),
-    };
+    let small = WorkerProfile::new(
+        vec![class("control"), class("extract.light")],
+        NonZeroU32::new(2).expect("nonzero"),
+        100,
+        Duration::from_secs(3),
+    );
+    let large = WorkerProfile::new(
+        vec![class("extract.heavy"), class("extract.light")],
+        NonZeroU32::MIN,
+        10_000,
+        Duration::from_secs(3),
+    );
     [small, large]
 }
 
@@ -216,19 +215,16 @@ async fn create_export(store: &dyn JobStore) -> JobId {
     let job = JobId::new();
     store
         .create_job(
-            NewJob {
-                id: job,
-                kind: JobKind::Export,
-                subject: Some(SubjectRef::new("subject-7").expect("subject")),
-                identifiers: SubjectIdentifiers::new(),
-                region: None,
-                external_ref: "request-7".to_owned(),
-                priority: 0,
-                deadline: None,
-                as_of: OffsetDateTime::now_utc(),
-                options: serde_json::json!({}),
-                max_attempts: 3,
-                singleton_class: class("control"),
+            {
+                let mut v = NewJob::new(
+                    JobKind::Export,
+                    Some(SubjectRef::new("subject-7").expect("subject")),
+                    "request-7".to_owned(),
+                    OffsetDateTime::now_utc(),
+                    class("control"),
+                );
+                v.id = job;
+                v
             },
             OffsetDateTime::now_utc(),
         )
@@ -260,19 +256,18 @@ fn registry() -> SectionRegistry {
 #[tokio::test]
 async fn two_differently_sized_workers_complete_an_export() {
     let pool = support::fresh_pool().await;
-    let store: Arc<dyn JobStore> = Arc::new(PgJobStore::new(
-        pool,
-        PgStoreConfig {
-            max_in_flight_per_job: NonZeroU32::new(3).expect("nonzero"),
-            ..PgStoreConfig::default()
-        },
-    ));
+    let store: Arc<dyn JobStore> = Arc::new(PgJobStore::new(pool, {
+        let mut v = PgStoreConfig::default();
+        v.max_in_flight_per_job = NonZeroU32::new(3).expect("nonzero");
+        v
+    }));
     let root = std::env::temp_dir().join(format!("tabula-runtime-test-{}", uuid::Uuid::new_v4()));
     let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(&root).expect("blob root"));
     let registry = registry();
-    let config = RuntimeConfig {
-        poll_max: Duration::from_millis(250),
-        ..RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100)
+    let config = {
+        let mut v = RuntimeConfig::new(class("extract.light"), class("extract.heavy"), 100);
+        v.poll_max = Duration::from_millis(250);
+        v
     };
 
     let job = create_export(store.as_ref()).await;

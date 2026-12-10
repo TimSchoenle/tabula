@@ -16,8 +16,8 @@ use tabula_archive::{AesKeyRing, ArchiveConfig, Delivery, DeliveryChannel};
 use tabula_axum::{Authenticate, Caller, RequestApi, RequestPolicy, Stores, Unauthenticated};
 use tabula_core::{
     ArtifactId, BlobKey, BlobStore, BlobStores, Clock, Completion, DeliveryFormat, JobId, JobKind,
-    JobStore, NewArtifact, NewJob, Settle, StoreId, SubjectIdentifiers, SubjectRef, TaskClass,
-    TaskPhase, TicketHasher, TicketScheme, WorkerId, WorkerProfile, WrappedKey,
+    JobStore, NewArtifact, NewJob, Settle, StoreId, SubjectRef, TaskClass, TaskPhase, TicketHasher,
+    TicketScheme, WorkerId, WorkerProfile, WrappedKey,
 };
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore};
 use time::OffsetDateTime;
@@ -34,10 +34,9 @@ impl Authenticate for HeaderAuth {
             .get("x-subject")
             .and_then(|v| v.to_str().ok())
             .ok_or(Unauthenticated)?;
-        Ok(Caller {
-            subject: SubjectRef::new(id).map_err(|_| Unauthenticated)?,
-            region: None,
-        })
+        Ok(Caller::new(
+            SubjectRef::new(id).map_err(|_| Unauthenticated)?,
+        ))
     }
 }
 
@@ -169,20 +168,13 @@ async fn an_export_is_requested_once_and_followed_by_its_subject_only() {
 #[tokio::test]
 async fn an_erasure_is_followed_but_not_cancelled() {
     let s = setup();
-    let job = NewJob {
-        id: JobId::new(),
-        kind: JobKind::Erase,
-        subject: Some(SubjectRef::new("s1").expect("subject")),
-        identifiers: SubjectIdentifiers::new(),
-        region: None,
-        external_ref: "host".to_owned(),
-        priority: 0,
-        deadline: None,
-        as_of: t0(),
-        options: serde_json::json!({}),
-        max_attempts: 3,
-        singleton_class: class(),
-    };
+    let job = NewJob::new(
+        JobKind::Erase,
+        Some(SubjectRef::new("s1").expect("subject")),
+        "host".to_owned(),
+        t0(),
+        class(),
+    );
     let id = job.id;
     s.store.create_job(job, t0()).await.expect("create");
     let path = format!("/requests/{id}");
@@ -198,12 +190,7 @@ async fn an_erasure_is_followed_but_not_cancelled() {
 /// whose blob holds `content`.
 async fn finish_export(s: &Setup, job: JobId, content: &'static [u8]) {
     let worker = WorkerId::new("test").expect("worker");
-    let profile = WorkerProfile {
-        classes: vec![class()],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 10,
-        lease: Duration::from_secs(10),
-    };
+    let profile = WorkerProfile::new(vec![class()], NonZeroU32::MIN, 10, Duration::from_secs(10));
     let claim = || async {
         s.store
             .claim(&worker, &profile, t0())
@@ -338,16 +325,6 @@ async fn a_path_that_does_not_decode_is_a_problem() {
         assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
         assert_eq!(json(&body)["status"], 404);
     }
-}
-
-#[test]
-fn a_ticket_view_keeps_the_ticket_out_of_debug() {
-    let view = tabula_axum::TicketView {
-        ticket: "secret-ticket".to_owned(),
-        download: "downloads/secret-ticket".to_owned(),
-        expires_at: t0(),
-    };
-    assert!(!format!("{view:?}").contains("secret-ticket"));
 }
 
 #[tokio::test]

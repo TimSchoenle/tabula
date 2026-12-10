@@ -205,6 +205,7 @@ impl BlobLedger {
 
 /// What one [`LedgerKeeper`] pass changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LedgerReport {
     /// Table entries copied into objects.
     pub copied: usize,
@@ -307,6 +308,7 @@ impl LedgerKeeper {
 
 /// What [`reapply_erasures`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReapplyReport {
     /// Entries in the blob ledger.
     pub ledger_entries: usize,

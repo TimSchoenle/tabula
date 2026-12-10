@@ -22,6 +22,7 @@ use crate::zip::DEFAULT_LEVEL;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct ArchiveSettings {
     /// Start of every volume's file name: 1 to 32 of `[a-z0-9-]`.
     pub prefix: String,
@@ -70,6 +71,21 @@ impl ArchiveSettings {
     /// The number `parallel_entries` defaults to: one part after the other.
     pub const DEFAULT_PARALLEL_ENTRIES: u32 = 1;
 
+    /// Volumes named from `prefix`, of at most `volume_max_bytes`, with every other setting at
+    /// the default configuration falls back to.
+    #[must_use]
+    pub fn new(prefix: impl Into<String>, volume_max_bytes: u64) -> Self {
+        Self {
+            prefix: prefix.into(),
+            volume_max_bytes,
+            compression_level: default_level(),
+            format: DeliveryFormat::default(),
+            parallel_entries: default_parallel_entries(),
+            compression_memory: default_compression_memory(),
+            encoding: ExportEncoding::default(),
+        }
+    }
+
     /// The archive configuration, for parts of at most `part_max_bytes`.
     ///
     /// # Errors
@@ -104,6 +120,7 @@ pub enum ChannelKind {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct DeliverySettings {
     /// `host_stream`, or `presigned_redirect` for AES ZIP volumes served by the blob store.
     #[serde(default)]
@@ -156,6 +173,7 @@ impl DeliverySettings {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct KeyRingSettings {
     /// Directory holding one file per key and a `current` file, as a mounted Secret lays it out.
     #[serde(default)]
@@ -227,6 +245,7 @@ impl KeyRingSettings {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct ReportKeySettings {
     /// The id the public key is published under: 1 to 64 of `[A-Za-z0-9._-]`.
     pub id: String,
@@ -237,6 +256,15 @@ pub struct ReportKeySettings {
 }
 
 impl ReportKeySettings {
+    /// The key named `id` with the base64 `seed`, checked by [`into_key`](Self::into_key).
+    #[must_use]
+    pub fn new(id: impl Into<String>, seed: SecretString) -> Self {
+        Self {
+            id: id.into(),
+            seed,
+        }
+    }
+
     /// The signing key.
     ///
     /// # Errors

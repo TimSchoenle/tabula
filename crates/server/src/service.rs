@@ -635,12 +635,12 @@ impl TaskService for TaskApi {
         let wait = convert::duration(body.wait.as_ref())?
             .unwrap_or_default()
             .min(self.config.max_wait);
-        let profile = WorkerProfile {
+        let profile = WorkerProfile::new(
             classes,
-            concurrency: NonZeroU32::new(max).unwrap_or(NonZeroU32::MIN),
-            max_task_cost: u64::MAX,
-            lease: self.config.lease,
-        };
+            NonZeroU32::new(max).unwrap_or(NonZeroU32::MIN),
+            u64::MAX,
+            self.config.lease,
+        );
         let worker = worker(&principal)?;
         let deadline = Instant::now() + wait;
         let mut tasks = Vec::new();

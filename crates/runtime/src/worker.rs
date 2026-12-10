@@ -168,6 +168,7 @@ impl Finalizer for MissingFinalizer {
     serde(deny_unknown_fields)
 )]
 #[cfg_attr(feature = "describe", derive(terrace_describe::Describe))]
+#[non_exhaustive]
 pub struct RuntimeConfig {
     /// Class given to partitions costing at most `heavy_cost`.
     #[cfg_attr(

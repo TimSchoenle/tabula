@@ -48,7 +48,10 @@ pub enum StoreError {
 }
 
 /// A job to create. Its `Plan` task is enqueued in the same transaction.
+///
+/// Built with [`NewJob::new`]; set the other fields on the result.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct NewJob {
     /// Identifier chosen by the host.
     pub id: JobId,
@@ -80,6 +83,38 @@ pub struct NewJob {
     pub max_attempts: u32,
     /// Class of the single-task phases (`Plan`, `Assemble`, `Verify`, `Deliver`).
     pub singleton_class: TaskClass,
+}
+
+impl NewJob {
+    /// The default for [`max_attempts`](Self::max_attempts).
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+    /// A job of `kind` about `subject`, requested at `as_of` under the host's `external_ref`,
+    /// with a fresh id, no identifiers, region or deadline, priority 0, empty options (`{}`)
+    /// and [`DEFAULT_MAX_ATTEMPTS`](Self::DEFAULT_MAX_ATTEMPTS).
+    #[must_use]
+    pub fn new(
+        kind: JobKind,
+        subject: Option<SubjectRef>,
+        external_ref: impl Into<String>,
+        as_of: OffsetDateTime,
+        singleton_class: TaskClass,
+    ) -> Self {
+        Self {
+            id: JobId::new(),
+            kind,
+            subject,
+            identifiers: SubjectIdentifiers::new(),
+            region: None,
+            external_ref: external_ref.into(),
+            priority: 0,
+            deadline: None,
+            as_of,
+            options: serde_json::Value::Object(serde_json::Map::new()),
+            max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
+            singleton_class,
+        }
+    }
 }
 
 /// A task a worker enqueues for the next phase.

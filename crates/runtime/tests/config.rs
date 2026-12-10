@@ -13,12 +13,7 @@ fn class(name: &str) -> TaskClass {
 }
 
 fn profile(lease: Duration) -> WorkerProfile {
-    WorkerProfile {
-        classes: vec![class("control")],
-        concurrency: NonZeroU32::MIN,
-        max_task_cost: 1,
-        lease,
-    }
+    WorkerProfile::new(vec![class("control")], NonZeroU32::MIN, 1, lease)
 }
 
 fn runtime() -> RuntimeConfig {

@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 /// One of the caller's requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
 pub struct RequestView {
     /// The request's id.
     pub id: Uuid,
@@ -30,6 +31,7 @@ pub struct RequestView {
 
 /// A volume of an export that can still be downloaded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
 pub struct VolumeView {
     /// The volume's number, from 1.
     pub volume: u32,
@@ -39,6 +41,7 @@ pub struct VolumeView {
 
 /// The answer to an export request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
 pub struct ExportCreated {
     /// The export: the new one, or the one already in progress.
     pub request: RequestView,
@@ -50,6 +53,7 @@ pub struct ExportCreated {
 ///
 /// `Debug` leaves out the ticket and the path that carries it.
 #[derive(Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
 pub struct TicketView {
     /// The ticket: a bearer credential for one download. Shown once; not stored in clear.
     pub ticket: String,
@@ -68,5 +72,20 @@ impl std::fmt::Debug for TicketView {
             .field("download", &"downloads/<redacted>")
             .field("expires_at", &self.expires_at)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TicketView;
+
+    #[test]
+    fn a_ticket_view_keeps_the_ticket_out_of_debug() {
+        let view = TicketView {
+            ticket: "secret-ticket".to_owned(),
+            download: "downloads/secret-ticket".to_owned(),
+            expires_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        assert!(!format!("{view:?}").contains("secret-ticket"));
     }
 }
