@@ -95,7 +95,9 @@ and the database. Either reads everything the process can, by design.
 - Metric labels are fixed sets (outcome, class, phase), never subject ids.
 - Section code is the host's: a section that logs its rows leaks them. The same holds for the
   text of a `SectionError`: the job store keeps the first 1 KiB (`MAX_ERROR_BYTES`) of a failure
-  message with the task and the job, and the audit trail records it, until the job is purged. The conformance kit's
+  message with the task and the job until the job is purged, and the audit trail keeps its own
+  copy until the host sweeps it (`AuditStore::sweep_audit`, [operations.md](operations.md#audit-trail)),
+  which a job purge does not shorten. The conformance kit's
   error messages include the test subject's id on purpose, so give it one that cannot occur by
   chance.
 
