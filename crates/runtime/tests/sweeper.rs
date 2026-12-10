@@ -173,13 +173,26 @@ impl Rig {
     }
 
     fn sweeper_over(&self, blobs: Arc<dyn BlobStore>, ahead: time::Duration) -> Sweeper {
+        self.sweeper_with(blobs, ahead, Self::config())
+    }
+
+    fn config() -> SweeperConfig {
+        SweeperConfig::new(Duration::from_secs(60), Duration::from_hours(24))
+    }
+
+    fn sweeper_with(
+        &self,
+        blobs: Arc<dyn BlobStore>,
+        ahead: time::Duration,
+        config: SweeperConfig,
+    ) -> Sweeper {
         let store = PgJobStore::new(self.pool.clone(), PgStoreConfig::default());
         Sweeper::new(
             Arc::new(store),
             blobs,
             Arc::clone(&self.audit) as Arc<dyn PurgeAudit>,
             Arc::new(FixedClock(self.now + ahead)),
-            SweeperConfig::new(Duration::from_secs(60), Duration::from_hours(24)),
+            config,
         )
     }
 
@@ -205,7 +218,8 @@ async fn expired_and_exhausted_artifacts_are_purged() {
         swept.expect("sweep"),
         SweepReport {
             purged: 2,
-            orphans: 0
+            orphans: 0,
+            jobs_pruned: 0
         }
     );
     assert_eq!(
@@ -223,6 +237,55 @@ async fn expired_and_exhausted_artifacts_are_purged() {
     .await
     .expect("count");
     assert_eq!(unkeyed, 2);
+}
+
+/// A job past its retention goes with its artifacts once its blobs are swept and its volumes
+/// purged, in the same pass that purges the last of them; without a retention it stays.
+#[tokio::test]
+async fn a_job_past_its_retention_is_pruned_once_its_blobs_are_gone() {
+    let rig = Rig::new().await;
+    rig.volume(1, time::Duration::HOUR, 0, time::Duration::ZERO)
+        .await;
+    let retained = Rig::config().with_job_retention(Duration::from_hours(24));
+    let blobs = || Arc::clone(&rig.blobs) as Arc<dyn BlobStore>;
+    let jobs = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tabula.jobs")
+            .fetch_one(&rig.pool)
+            .await
+            .expect("count")
+    };
+
+    let unswept = rig.sweeper_with(blobs(), time::Duration::days(2), retained);
+    let swept = unswept.sweep_once().await.expect("sweep");
+    assert_eq!(
+        (swept.purged, swept.jobs_pruned),
+        (1, 0),
+        "blob sweeps not done"
+    );
+    assert_eq!(jobs().await, 1);
+
+    sqlx::query("UPDATE tabula.jobs SET blob_sweeps = 2")
+        .execute(&rig.pool)
+        .await
+        .expect("sweeps");
+    let kept = rig.sweeper(time::Duration::days(2)).sweep_once().await;
+    assert_eq!(
+        kept.expect("sweep").jobs_pruned,
+        0,
+        "no retention keeps every job"
+    );
+    let early = rig.sweeper_with(blobs(), time::Duration::hours(23), retained);
+    assert_eq!(early.sweep_once().await.expect("sweep").jobs_pruned, 0);
+    assert_eq!(jobs().await, 1);
+
+    let due = rig.sweeper_with(blobs(), time::Duration::days(2), retained);
+    assert_eq!(due.sweep_once().await.expect("sweep").jobs_pruned, 1);
+    assert_eq!(jobs().await, 0);
+    let artifacts: i64 = sqlx::query_scalar("SELECT count(*) FROM tabula.artifacts")
+        .fetch_one(&rig.pool)
+        .await
+        .expect("count");
+    assert_eq!(artifacts, 0, "the artifacts go with their job");
 }
 
 /// Pins a blob deleted while its job could still record it, or left forever after a crash: only
@@ -243,7 +306,8 @@ async fn orphans_are_deleted_past_the_grace_period_only() {
         old.expect("sweep"),
         SweepReport {
             purged: 0,
-            orphans: 1
+            orphans: 1,
+            jobs_pruned: 0
         }
     );
     assert!(!rig.exists("stray").await);

@@ -138,7 +138,12 @@ and the database. Either reads everything the process can, by design.
   Keep that key outside the database: with it, a reader can test whether a known id erased
   their account.
 - Job rows keep the subject reference and identifiers for the life of the job record; the host
-  decides how long finished jobs are kept.
+  decides how long finished jobs are kept, by the sweeper's `job_retention` or on its own.
+  Pruning a job does not remove every link between that request and its person. Until the host
+  sweeps the audit trail, a `task.failed` event keeps the failure text, which can name the
+  subject if a section put it there, and a `section.exempted` event keeps the job id and the
+  hold id, while the hold's own row keeps the subject reference until the host deletes it.
+  An erasure's keyed digest in the ledger stays as well.
 
 ### A remote worker overreaching (server mode)
 

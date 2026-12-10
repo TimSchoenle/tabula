@@ -595,6 +595,16 @@ orphan_grace = "30s"
 # Unset by default: the value below is only the shape.
 # temp_grace = "30s"
 
+# Age after its end at which a job's row is deleted, with its tasks, parts, artifacts and
+# tickets. Unset (the default) keeps every job. A job is only deleted once its blob sweeps
+# ran and none of its volumes can still be downloaded; its audit trail stays.
+# Type: duration
+# Matches: ^[\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\t\n\f\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\t\n\f\r ]*$
+# Also from: TABULA_SWEEPER__JOB_RETENTION, TABULA_SWEEPER__JOB_RETENTION_FILE=/path/to/file,
+#   sweeper__job_retention in the secrets directory
+# Unset by default: the value below is only the shape.
+# job_retention = "30s"
+
 [telemetry]
 # Which records are written, as `tracing` filter directives: a level (`info`), or a level
 # per target (`warn,tabula_server=debug`).

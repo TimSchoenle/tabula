@@ -127,6 +127,8 @@ Releases whose migrations need more than that:
   host records a rectification or asks for a notice through the new release. Older workers'
   erasures do not delete a subject's rectifications when they finish, so drain them (below)
   before the first rectification is recorded.
+- Migration 0036 (job retention) builds its index `CONCURRENTLY` (see the Flyway note above)
+  and changes nothing else; job pruning stays off until `job_retention` is set.
 
 To drain: stop the old workers' claims (scale them to zero or stop their claim loop), wait for
 their leases to expire or their tasks to settle, then start the new release. Running tasks of a
@@ -156,6 +158,26 @@ it first writes a blob; `BlobStores::accepts` rejects the tag before the job is 
 The prefix comes from the key itself, not from a recorded column, so switching it on or off on a
 store that holds blobs hides them. Give the fanned-out store a new id over a new prefix, route
 new blobs to it, and keep the old one configured until it is empty.
+
+## Job retention
+
+Finished jobs stay in the store until the host removes them. Set the sweeper's `job_retention`
+(`SweeperConfig::with_job_retention`, or `sweeper.job_retention` in tabula-server) to delete
+each job that long after it ended, with its tasks, parts, artifacts and tickets. A job is only
+deleted once both of its blob sweeps ran, every volume it delivered was purged and no delivery
+is still pending, so a job whose volumes can still be downloaded or delivered is never deleted,
+whatever its age. A failed erasure is never deleted either: its subject stays frozen until an
+operator retries it, so retry or settle failed erasures rather than wait for retention. Its audit events stay: they have no foreign key to the job, and
+[the audit trail](#audit-trail) has its own retention.
+
+What goes with the job: its status, error text, subject reference and identifiers, and the
+record that an erasure left sections in place for a legal hold. `JobStore::job`, the job
+listings and `tabula-admin jobs show` no longer find it, and a request for the same subject
+starts a new job. Pick a retention no shorter than the host needs to answer questions about a
+request from the job row itself; the audit trail and the erasure ledger cover what has to
+outlive it. The audit trail and a legal hold's row can still tie a pruned request to its
+person (see the [threat model](threat-model.md#linking-a-person-to-a-request)), so sweep the
+audit trail on its own schedule.
 
 ## Audit trail
 

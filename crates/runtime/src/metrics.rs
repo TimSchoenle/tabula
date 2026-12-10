@@ -12,6 +12,8 @@ pub const TASK_FAILURES: &str = "tabula_task_failures_total";
 pub const TASK_DEFERRALS: &str = "tabula_task_deferrals_total";
 /// Export artifacts purged, labelled by `reason`.
 pub const ARTIFACTS_PURGED: &str = "tabula_artifacts_purged_total";
+/// Ended jobs deleted after their retention.
+pub const JOBS_PRUNED: &str = "tabula_jobs_pruned_total";
 
 // The facade when the `metrics` feature is on (the default); otherwise the same calls compile to
 // nothing, with their arguments still evaluated so no label is left unused.
@@ -81,6 +83,10 @@ pub fn describe() {
         ::metrics::describe_counter!(
             ARTIFACTS_PURGED,
             "Export artifacts whose blob was deleted, by reason."
+        );
+        ::metrics::describe_counter!(
+            JOBS_PRUNED,
+            "Ended jobs deleted after their retention, with their tasks, parts and artifacts."
         );
     }
 }

@@ -1019,6 +1019,121 @@ where
     assert_eq!(claims[0].store, store_id("bucket"));
 }
 
+/// An ended job is pruned only once its blob sweeps are done and none of its artifacts still has
+/// its blob, and only when it ended before the cutoff; open jobs stay.
+pub async fn ended_jobs_are_pruned_once_swept_and_purged<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let job = assemble.job_id;
+    let done = Completion {
+        artifacts: vec![volume(job, "bucket")],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    while let Some(task) = store
+        .claim(&worker(), &profile(), t0())
+        .await
+        .expect("claim")
+    {
+        complete(store, &task, Completion::default()).await;
+    }
+    let ended = store.job(job).await.expect("job").expect("the job exists");
+    assert!(ended.status.is_terminal(), "the export ran to its end");
+    let open = new_job(JobKind::Erase, "other", None);
+    let open_id = open.id;
+    store.create_job(open, t0()).await.expect("create");
+    let later = t0() + Duration::from_hours(24);
+    let prune = |before| store.prune_jobs(before, 10);
+    assert_eq!(prune(later).await.expect("prune"), 0, "blobs not swept yet");
+    for _ in 0..tabula_core::BLOB_SWEEPS {
+        let due = store
+            .blob_sweeps_due(Duration::ZERO, later, 10)
+            .await
+            .expect("sweeps due");
+        assert_eq!(due.len(), 1, "only the ended job is swept");
+        let begun = store
+            .begin_blob_sweep(due[0], Duration::from_secs(60), later)
+            .await
+            .expect("begin sweep");
+        assert!(begun);
+        store
+            .record_blob_sweep(due[0], later)
+            .await
+            .expect("record sweep");
+    }
+    assert_eq!(
+        prune(later).await.expect("prune"),
+        0,
+        "the artifact still has its blob"
+    );
+    for claim in store
+        .claim_purges(Duration::ZERO, Duration::from_secs(60), later, 10)
+        .await
+        .expect("claim purges")
+    {
+        assert!(store.finish_purge(&claim, later).await.expect("finish"));
+    }
+    assert_eq!(
+        prune(t0()).await.expect("prune"),
+        0,
+        "a job that ended at the cutoff is kept"
+    );
+    assert_eq!(prune(later).await.expect("prune"), 1);
+    assert!(store.job(job).await.expect("job").is_none());
+    assert_eq!(store.parts(job).await.expect("parts").len(), 0);
+    assert!(
+        store.job(open_id).await.expect("job").is_some(),
+        "an open job is never pruned"
+    );
+    assert_eq!(prune(later).await.expect("prune"), 0);
+}
+
+/// A failed erasure is never pruned, however old: its subject stays frozen until it is retried.
+pub async fn a_failed_erasure_is_never_pruned<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + ?Sized,
+{
+    let new = new_job(JobKind::Erase, "s1", None);
+    let job = new.id;
+    store.create_job(new, t0()).await.expect("create");
+    let plan = claim(store, t0()).await;
+    let settled = store
+        .fail(
+            plan.id,
+            plan.lease,
+            FailureKind::Permanent,
+            "source unavailable",
+            None,
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(settled, Settle::Applied);
+    let later = t0() + Duration::from_hours(24);
+    for _ in 0..tabula_core::BLOB_SWEEPS {
+        let due = store
+            .blob_sweeps_due(Duration::ZERO, later, 10)
+            .await
+            .expect("sweeps due");
+        assert_eq!(due.len(), 1, "the failed erasure is swept");
+        assert_eq!(due[0].job, job);
+        assert!(
+            store
+                .begin_blob_sweep(due[0], Duration::from_secs(60), later)
+                .await
+                .expect("begin sweep")
+        );
+        store
+            .record_blob_sweep(due[0], later)
+            .await
+            .expect("record sweep");
+    }
+    assert_eq!(store.prune_jobs(later, 10).await.expect("prune"), 0);
+    assert!(store.job(job).await.expect("job").is_some());
+}
+
 /// An artifact's format comes back on its download grant, and its wrapped key is offered to its
 /// own subject while the volume can still be downloaded, without counting a download.
 pub async fn an_artifact_keeps_its_format_and_offers_its_key<S>(store: &S)
@@ -2558,6 +2673,8 @@ macro_rules! blob_record_conformance {
             a_part_keeps_its_store,
             an_artifact_keeps_its_store,
             an_artifact_keeps_its_format_and_offers_its_key,
+            ended_jobs_are_pruned_once_swept_and_purged,
+            a_failed_erasure_is_never_pruned,
             orphans_are_judged_per_store
         );
     };

@@ -787,6 +787,17 @@
           "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
           "type": "string"
         },
+        "job_retention": {
+          "description": "Age after its end at which a job's row is deleted, with its tasks, parts, artifacts and\ntickets. Unset (the default) keeps every job. A job is only deleted once its blob sweeps\nran and none of its volumes can still be downloaded; its audit trail stays.",
+          "examples": [
+            "30s",
+            "15m",
+            "1h 30m",
+            "90d"
+          ],
+          "pattern": "^[\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d)([\\t\\n\\f\\r ]*[0-9]+(ns|us|ms|s|m|h|d))*[\\t\\n\\f\\r ]*$",
+          "type": "string"
+        },
         "orphan_grace": {
           "description": "Age at which a blob nothing refers to is deleted. At least an hour: a blob is written\nbefore the row that refers to it.",
           "examples": [

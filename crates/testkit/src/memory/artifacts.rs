@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tabula_core::{
-    ArtifactId, ArtifactStore, Deliverable, DeliveryFormat, DownloadGrant, JobId, JobStatus,
-    MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId, SubjectRef,
-    TaskPhase, TaskStatus, TenantId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
+    ArtifactId, ArtifactStore, BLOB_SWEEPS, Deliverable, DeliveryFormat, DownloadGrant, JobId,
+    JobStatus, MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId,
+    SubjectRef, TaskPhase, TaskStatus, TenantId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -389,6 +389,71 @@ impl ArtifactStore for MemoryStore {
             state: Arc::clone(&self.state),
             held: Arc::clone(&self.orphans),
         })))
+    }
+
+    async fn prune_jobs(
+        &self,
+        ended_before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<u64, StoreError> {
+        // Deleting rows changes no audited state: the trail of a pruned job stays as it is.
+        let mut state = self.lock()?;
+        let holding: std::collections::HashSet<JobId> = state
+            .artifacts
+            .values()
+            .filter(|a| a.blob_deleted_at.is_none())
+            .map(|a| a.job)
+            .chain(
+                state
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        t.phase == TaskPhase::Deliver
+                            && matches!(t.status, TaskStatus::Queued | TaskStatus::Leased)
+                    })
+                    .map(|t| t.job),
+            )
+            .collect();
+        let mut due: Vec<(OffsetDateTime, JobId)> = state
+            .jobs
+            .iter()
+            .filter_map(|(id, job)| {
+                let finished = job.finished_at?;
+                // A failed erasure keeps its subject frozen until an operator retries it.
+                let retryable_erasure =
+                    job.kind == tabula_core::JobKind::Erase && job.status == JobStatus::Failed;
+                (job.status.is_terminal()
+                    && !retryable_erasure
+                    && finished < ended_before
+                    && job.blob_sweeps >= BLOB_SWEEPS
+                    && !holding.contains(id))
+                .then_some((finished, *id))
+            })
+            .collect();
+        due.sort();
+        due.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        let pruned: std::collections::HashSet<JobId> = due.into_iter().map(|(_, id)| id).collect();
+        state.jobs.retain(|id, _| !pruned.contains(id));
+        let tasks: std::collections::HashSet<_> = state
+            .tasks
+            .iter()
+            .filter(|(_, task)| pruned.contains(&task.job))
+            .map(|(id, _)| *id)
+            .collect();
+        state.tasks.retain(|id, _| !tasks.contains(id));
+        state.parts.retain(|id, _| !tasks.contains(id));
+        let artifacts: std::collections::HashSet<ArtifactId> = state
+            .artifacts
+            .iter()
+            .filter(|(_, a)| pruned.contains(&a.job))
+            .map(|(id, _)| *id)
+            .collect();
+        state.artifacts.retain(|id, _| !artifacts.contains(id));
+        state
+            .tickets
+            .retain(|_, ticket| !artifacts.contains(&ticket.artifact));
+        state.exemptions.retain(|id, _| !pruned.contains(id));
+        Ok(u64::try_from(pruned.len()).unwrap_or(u64::MAX))
     }
 }
 

@@ -190,4 +190,15 @@ pub trait ArtifactStore: Send + Sync {
 
     /// Takes the orphan sweep's lock, or `None` while another process holds it.
     async fn lock_orphans(&self) -> Result<Option<Box<dyn OrphanLock>>, StoreError>;
+
+    /// Deletes up to `limit` jobs that ended before `ended_before`, oldest first, and returns
+    /// how many it deleted. Only a job whose blob sweeps are done (see
+    /// [`BLOB_SWEEPS`](crate::BLOB_SWEEPS)), none of whose artifacts still has its blob and none
+    /// of whose deliveries is still queued or leased is deleted, so nothing it removes can still
+    /// be downloaded, delivered or resumed. A failed erasure is never deleted: its subject stays
+    /// frozen until an operator retries it. Its tasks,
+    /// parts, artifacts, tickets and erasure exemptions go with it; its audit trail stays. A job
+    /// another process is changing is skipped.
+    async fn prune_jobs(&self, ended_before: OffsetDateTime, limit: u32)
+    -> Result<u64, StoreError>;
 }
