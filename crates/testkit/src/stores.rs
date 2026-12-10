@@ -1090,6 +1090,50 @@ where
     assert_eq!(prune(later).await.expect("prune"), 0);
 }
 
+/// A failed erasure is never pruned, however old: its subject stays frozen until it is retried.
+pub async fn a_failed_erasure_is_never_pruned<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + ?Sized,
+{
+    let new = new_job(JobKind::Erase, "s1", None);
+    let job = new.id;
+    store.create_job(new, t0()).await.expect("create");
+    let plan = claim(store, t0()).await;
+    let settled = store
+        .fail(
+            plan.id,
+            plan.lease,
+            FailureKind::Permanent,
+            "source unavailable",
+            None,
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(settled, Settle::Applied);
+    let later = t0() + Duration::from_hours(24);
+    for _ in 0..tabula_core::BLOB_SWEEPS {
+        let due = store
+            .blob_sweeps_due(Duration::ZERO, later, 10)
+            .await
+            .expect("sweeps due");
+        assert_eq!(due.len(), 1, "the failed erasure is swept");
+        assert_eq!(due[0].job, job);
+        assert!(
+            store
+                .begin_blob_sweep(due[0], Duration::from_secs(60), later)
+                .await
+                .expect("begin sweep")
+        );
+        store
+            .record_blob_sweep(due[0], later)
+            .await
+            .expect("record sweep");
+    }
+    assert_eq!(store.prune_jobs(later, 10).await.expect("prune"), 0);
+    assert!(store.job(job).await.expect("job").is_some());
+}
+
 /// An artifact's format comes back on its download grant, and its wrapped key is offered to its
 /// own subject while the volume can still be downloaded, without counting a download.
 pub async fn an_artifact_keeps_its_format_and_offers_its_key<S>(store: &S)
@@ -2630,6 +2674,7 @@ macro_rules! blob_record_conformance {
             an_artifact_keeps_its_store,
             an_artifact_keeps_its_format_and_offers_its_key,
             ended_jobs_are_pruned_once_swept_and_purged,
+            a_failed_erasure_is_never_pruned,
             orphans_are_judged_per_store
         );
     };

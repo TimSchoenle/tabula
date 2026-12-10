@@ -758,7 +758,8 @@ impl ArtifactStore for PgJobStore {
         limit: u32,
     ) -> Result<u64, StoreError> {
         // Child rows go by ON DELETE CASCADE; `job_events` has no foreign key, so the trail stays.
-        // The sweep count is written out so the query matches `jobs_prune_idx`.
+        // The sweep count is written out so the query matches `jobs_prune_idx`. A failed erasure
+        // stays for its retry (its subject is frozen); a pending delivery stays until it settles.
         const _: () = assert!(
             BLOB_SWEEPS == 2,
             "jobs_prune_idx and prune_jobs assume 2 sweeps"
@@ -772,6 +773,11 @@ impl ArtifactStore for PgJobStore {
                    AND NOT EXISTS (
                        SELECT 1 FROM tabula.artifacts a
                        WHERE a.job_id = j.id AND a.blob_deleted_at IS NULL)
+                   AND NOT (j.kind = 'erase' AND j.status = 'failed')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tabula.tasks t
+                       WHERE t.job_id = j.id AND t.phase = 'deliver'
+                         AND t.status IN ('queued', 'leased'))
                  ORDER BY j.finished_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
