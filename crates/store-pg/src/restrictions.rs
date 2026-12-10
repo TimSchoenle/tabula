@@ -147,6 +147,7 @@ impl RestrictionStore for PgJobStore {
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<Restriction>, StoreError> {
+        let limit = check_restriction_page(limit)?;
         // Takes effect at the time announced, not at the time this pass happened to run.
         let rows = sqlx::query_as!(
             Row,

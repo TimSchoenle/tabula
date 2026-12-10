@@ -331,6 +331,7 @@ impl RestrictionStore for MemoryStore {
         now: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<Restriction>, StoreError> {
+        let limit = check_restriction_page(limit)?;
         let mut state = self.lock()?;
         let mut due: Vec<(OffsetDateTime, RestrictionId)> = state
             .restrictions

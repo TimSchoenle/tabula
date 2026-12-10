@@ -672,6 +672,10 @@ pub async fn due_lifts_come_in_batches<S: RestrictionStore + ?Sized>(store: &S) 
     }
     scheduled.sort();
     let later = t0() + time::Duration::days(7);
+    assert!(
+        store.lift_due(later, 0).await.is_err(),
+        "an empty batch would never end the loop"
+    );
     let first = store.lift_due(later, 2).await.expect("lift due");
     let ids = |lifted: &[Restriction]| lifted.iter().map(|r| r.id).collect::<Vec<_>>();
     assert_eq!(ids(&first), [scheduled[0].1, scheduled[1].1]);
