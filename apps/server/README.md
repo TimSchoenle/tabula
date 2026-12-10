@@ -80,5 +80,6 @@ kubectl exec deploy/tabula-server -- tabula-admin jobs list --kind erase --statu
 No health endpoint yet: probe the ports with a TCP check. The image is built by
 [`Dockerfile`](Dockerfile) and published with every release as `timschoenle/tabula-server` on
 Docker Hub and `ghcr.io/timschoenle/tabula-server`, signed with cosign, with the configuration
-contract attached to its digest as a signed OCI referrer. The Helm chart lives in the separate
-Helm chart repository.
+contract attached to its digest as a signed OCI referrer. The Helm chart lives in
+[TimSchoenle/helm-charts](https://github.com/TimSchoenle/helm-charts/tree/main/charts/tabula);
+every release opens a pull request there that pins it to the new image.

@@ -10,7 +10,8 @@ name: release-please
 # GitHub Container Registry under the release tag. Both registries are named in one build per
 # architecture and receive the same manifests, so a digest quoted from one resolves in the other.
 # The image's configuration contract is checked against the pushed image, attached to its digest
-# as an OCI referrer, and both are signed with cosign.
+# as an OCI referrer, and both are signed with cosign. Once the image is out, `helm-release` opens
+# a pull request in TimSchoenle/helm-charts that pins the chart to the new tag and digest.
 #
 # The README and `Cargo.lock` are not maintained here. `generate.yaml` re-renders the README from
 # the version in `Cargo.toml` and re-resolves the lockfile on every pull request, so the release
@@ -32,6 +33,8 @@ permissions: {}
 env:
   DOCKERHUB_REPO: docker.io/timschoenle/tabula-server
   GHCR_REPO: ghcr.io/timschoenle/tabula-server
+  HELM_REPO: TimSchoenle/helm-charts
+  CHART_PATH: charts/tabula
 
 jobs:
   release-please:
@@ -48,6 +51,9 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      # `tag_name` carries the `v` and `version` does not: image tags are `vX.Y.Z`, appVersion is `X.Y.Z`.
+      version: ${{ steps.release.outputs.version }}
+      body: ${{ steps.release.outputs.body }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -210,6 +216,8 @@ jobs:
     name: Docker Release
     needs: [ release-please, docker-build ]
     if: ${{ needs.release-please.outputs.release_created }}
+    outputs:
+      image_digest: ${{ steps.manifest.outputs.digest }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -410,3 +418,42 @@ jobs:
             fi
             cosign sign --yes "${repo}@${referrer}"
           done
+
+  helm-release:
+    environment:
+      name: release
+      deployment: false
+    name: Helm Release
+    needs: [ release-please, docker-release ]
+    if: ${{ needs.release-please.outputs.release_created }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Every write to the charts repository goes through the App token the action mints from the
+    # secrets below; `GITHUB_TOKEN` only reads.
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: TimSchoenle/actions/actions/helm/update-chart-version@29c5a7ffacf228e45dd0320c9d83ce776fc08123 # tag=actions-helm-update-chart-version-v1.8.7
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          helm-repo: ${{ env.HELM_REPO }}
+          chart-path: ${{ env.CHART_PATH }}
+          images: |
+            {
+              "image.tag": {
+                "tag": "${{ needs.release-please.outputs.tag_name }}",
+                "digest": "${{ needs.docker-release.outputs.image_digest }}"
+              }
+            }
+          # `Chart.yaml` records `appVersion` without the `v` its image tag carries.
+          app-version: ${{ needs.release-please.outputs.version }}
+          # Carried into the chart pull request as its release notes. The action neutralizes
+          # mentions and issue-closing keywords, so the chart pull request notifies nobody and
+          # closes nothing here; issue links in the notes still show up as references on them.
+          changelog: ${{ needs.release-please.outputs.body }}
