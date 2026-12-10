@@ -351,12 +351,13 @@ impl Sweeper {
         while !shutdown.is_cancelled() {
             let batch = self.store.prune_jobs(cutoff, self.config.batch).await?;
             pruned += batch;
+            // Counted per batch, so a later failing batch does not lose the earlier ones.
+            if batch > 0 {
+                crate::metrics::counter!(JOBS_PRUNED).increment(batch);
+            }
             if batch < u64::from(self.config.batch) {
                 break;
             }
-        }
-        if pruned > 0 {
-            crate::metrics::counter!(JOBS_PRUNED).increment(pruned);
         }
         Ok(pruned)
     }
