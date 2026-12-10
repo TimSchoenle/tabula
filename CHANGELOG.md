@@ -1,0 +1,96 @@
+# Changelog
+
+## 1.0.0 (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* mark host-facing structs non_exhaustive and page lift_due ([#69](https://github.com/TimSchoenle/tabula/issues/69))
+* delete finished jobs after a configurable retention ([#67](https://github.com/TimSchoenle/tabula/issues/67))
+* **axum:** request API router with its OpenAPI description ([#48](https://github.com/TimSchoenle/tabula/issues/48))
+* **restrictions:** add restriction lookups, change feed and cache ([#47](https://github.com/TimSchoenle/tabula/issues/47))
+* **archive:** ArchiveSettings has a new public field `encoding`; manifest.json is now schema_version 2.
+* **archive:** `ArchiveSettings` gains `parallel_entries` and `compression_memory`, so struct literals must set them; `InvalidArchiveConfig` and `ArchiveError` gain variants.
+* **placement:** `Placement::place` returns `Result<Location, Unplaceable>`, so implementations must change; `PlaceRequest` gains a lifetime and a `region`; `NewJob`, `ClaimedTask` and `ArchiveJob` gain a `region` field, so struct literals must set it.
+* check erasure per section, keep singletons engine-owned ([#22](https://github.com/TimSchoenle/tabula/issues/22))
+* plan each section in a task of its own ([#21](https://github.com/TimSchoenle/tabula/issues/21))
+* honour retry hints and defer tasks whose source is not ready ([#15](https://github.com/TimSchoenle/tabula/issues/15))
+* pass sections an extract and erase context, with an optional timeout ([#14](https://github.com/TimSchoenle/tabula/issues/14))
+* scope every subject and table to a tenant ([#13](https://github.com/TimSchoenle/tabula/issues/13))
+* lift tickets and guarded job creation into store traits ([#11](https://github.com/TimSchoenle/tabula/issues/11))
+* seal extract parts at rest under a per-job key ([#10](https://github.com/TimSchoenle/tabula/issues/10))
+* **archive:** version the sealed volume format ([#9](https://github.com/TimSchoenle/tabula/issues/9))
+* stand the engine up as the tabula workspace ([#3](https://github.com/TimSchoenle/tabula/issues/3))
+
+### Features
+
+* **archive:** AES ZIP volumes and presigned-redirect delivery ([#37](https://github.com/TimSchoenle/tabula/issues/37)) ([6dd8b8c](https://github.com/TimSchoenle/tabula/commit/6dd8b8cade928478b1bdfb6a04ac11a9f4037e05))
+* **archive:** compress a volume's parts in parallel within a memory ceiling ([#43](https://github.com/TimSchoenle/tabula/issues/43)) ([fe6a9b7](https://github.com/TimSchoenle/tabula/commit/fe6a9b73fb8100f111b567d3e4a896885f373983))
+* **archive:** version the sealed volume format ([#9](https://github.com/TimSchoenle/tabula/issues/9)) ([ef8e7b5](https://github.com/TimSchoenle/tabula/commit/ef8e7b57ea47888010e28586efb1dd9082588f20))
+* **archive:** write export entries as NDJSON, JSON or CSV ([#44](https://github.com/TimSchoenle/tabula/issues/44)) ([6d47181](https://github.com/TimSchoenle/tabula/commit/6d471814a877f5c9652ac42eae9c2a1792668bfa))
+* **audit:** audit trail per request and Ed25519-signed reports ([#45](https://github.com/TimSchoenle/tabula/issues/45)) ([db2a26d](https://github.com/TimSchoenle/tabula/commit/db2a26dc432aa7af19d9d289ceb3dd25854c09a9))
+* **axum:** request API router with its OpenAPI description ([#48](https://github.com/TimSchoenle/tabula/issues/48)) ([f54cacc](https://github.com/TimSchoenle/tabula/commit/f54cacc5cf74fba693b3907a6b83612155ca23d0))
+* **bench:** instruction-count gate and wall-clock benchmarks ([#20](https://github.com/TimSchoenle/tabula/issues/20)) ([c870f00](https://github.com/TimSchoenle/tabula/commit/c870f001eb0ec18f8e42885565bbd94d43f4bc1a))
+* check erasure per section, keep singletons engine-owned ([#22](https://github.com/TimSchoenle/tabula/issues/22)) ([27c3531](https://github.com/TimSchoenle/tabula/commit/27c3531a5dc29cb81cf82a5b4725f7e74cc401dd))
+* configuration support through serde and terrace-describe ([#33](https://github.com/TimSchoenle/tabula/issues/33)) ([f8884e1](https://github.com/TimSchoenle/tabula/commit/f8884e1717b7474f53885a69469398c4f361e6ca))
+* **core:** add legal holds and erasure exemptions ([#56](https://github.com/TimSchoenle/tabula/issues/56)) ([0503520](https://github.com/TimSchoenle/tabula/commit/050352035cf6912ad0bc9af3fe76b0a65719bd5b))
+* **core:** add rectification records and recipient notices ([#57](https://github.com/TimSchoenle/tabula/issues/57)) ([2a61107](https://github.com/TimSchoenle/tabula/commit/2a6110754c9786c067f7de75afd58bd3852c625b))
+* **core:** add the persisted section catalog with version rules ([#51](https://github.com/TimSchoenle/tabula/issues/51)) ([85e0303](https://github.com/TimSchoenle/tabula/commit/85e0303a322ae4d740c2e6a95583735d040bd74f))
+* **core:** let a section choose its task class ([#16](https://github.com/TimSchoenle/tabula/issues/16)) ([4453b19](https://github.com/TimSchoenle/tabula/commit/4453b199843701c5b32eff8c2992e6e5a0640e8e))
+* delete finished jobs after a configurable retention ([#67](https://github.com/TimSchoenle/tabula/issues/67)) ([94482fc](https://github.com/TimSchoenle/tabula/commit/94482fca1b1aee6446a7d05688d594b940ec9230))
+* **events:** job event outbox and signed webhooks ([#46](https://github.com/TimSchoenle/tabula/issues/46)) ([28676e1](https://github.com/TimSchoenle/tabula/commit/28676e1fd1ca5903c17b562a50b87b8358d740a8))
+* harden failure text, key unwrapping and metrics for 1.0 ([#66](https://github.com/TimSchoenle/tabula/issues/66)) ([7bf294c](https://github.com/TimSchoenle/tabula/commit/7bf294cee8fa2acc539ce11398e12bfb43af758a))
+* honour retry hints and defer tasks whose source is not ready ([#15](https://github.com/TimSchoenle/tabula/issues/15)) ([4790f26](https://github.com/TimSchoenle/tabula/commit/4790f26174c32e3446d89dd83e523fce681ffcea))
+* **http:** reqwest transport, an example, and fuzz targets for the HTTP parsers ([#36](https://github.com/TimSchoenle/tabula/issues/36)) ([1cd96fd](https://github.com/TimSchoenle/tabula/commit/1cd96fda62eba380f5fe1adef1a831cdbdf5523d))
+* **http:** tabula-http, helpers for sections backed by processor APIs ([#35](https://github.com/TimSchoenle/tabula/issues/35)) ([aa2d1a9](https://github.com/TimSchoenle/tabula/commit/aa2d1a9f1a450391abc646a362126039ff353e81))
+* key ring reload, migration export, operations docs and threat model ([#30](https://github.com/TimSchoenle/tabula/issues/30)) ([1a34ccf](https://github.com/TimSchoenle/tabula/commit/1a34ccfc8cf8cded1aa672d908fca108271f6522))
+* lift tickets and guarded job creation into store traits ([#11](https://github.com/TimSchoenle/tabula/issues/11)) ([9325eef](https://github.com/TimSchoenle/tabula/commit/9325eeff70c522ea8ef86d8bcc31e2110d26d095))
+* mark host-facing structs non_exhaustive and page lift_due ([#69](https://github.com/TimSchoenle/tabula/issues/69)) ([91a21f9](https://github.com/TimSchoenle/tabula/commit/91a21f920ca869590e2616954110929788cc8dff))
+* pass sections an extract and erase context, with an optional timeout ([#14](https://github.com/TimSchoenle/tabula/issues/14)) ([39ada14](https://github.com/TimSchoenle/tabula/commit/39ada14eb7a0630487038cc57150426d1a06fffe))
+* per-namespace subject identifiers on the job ([#24](https://github.com/TimSchoenle/tabula/issues/24)) ([21b0bc1](https://github.com/TimSchoenle/tabula/commit/21b0bc1e41af035ac10998639744d7cb7d7dc95c))
+* **placement:** residency by job region, key fan-out, and placement settings ([#38](https://github.com/TimSchoenle/tabula/issues/38)) ([12336c0](https://github.com/TimSchoenle/tabula/commit/12336c0825739de8931517a526df0218244d5e30))
+* plan each section in a task of its own ([#21](https://github.com/TimSchoenle/tabula/issues/21)) ([7920339](https://github.com/TimSchoenle/tabula/commit/7920339f192abe7ddbf7e276ec1b20b94dc1337e))
+* **proto:** add the task API contract and its generated code ([#50](https://github.com/TimSchoenle/tabula/issues/50)) ([2d44567](https://github.com/TimSchoenle/tabula/commit/2d44567e4783a3d1ae64fcec2f00b2606d432627))
+* **proto:** freeze the task API and document the stability policy ([#70](https://github.com/TimSchoenle/tabula/issues/70)) ([60c891f](https://github.com/TimSchoenle/tabula/commit/60c891fb895d1e819ce9da3e93a811baf4ec70da))
+* **remote,server:** carry W3C trace context over the task API ([#59](https://github.com/TimSchoenle/tabula/issues/59)) ([75f7694](https://github.com/TimSchoenle/tabula/commit/75f76942a16e6f5300425618832e36f23423558a))
+* **remote:** serve sections from another service ([#54](https://github.com/TimSchoenle/tabula/issues/54)) ([32d4de2](https://github.com/TimSchoenle/tabula/commit/32d4de2c78e1d76602a714e7b535c6afb13bfa73))
+* **restrictions:** add restriction lookups, change feed and cache ([#47](https://github.com/TimSchoenle/tabula/issues/47)) ([e4221b0](https://github.com/TimSchoenle/tabula/commit/e4221b0b914ccc025123a6a126fd2bdfe93116d3))
+* **runtime:** finalize an erasure whose host data is elsewhere ([#32](https://github.com/TimSchoenle/tabula/issues/32)) ([ae5993d](https://github.com/TimSchoenle/tabula/commit/ae5993dc60d3ba24812c378e9d6bad990b4b9321))
+* scope every subject and table to a tenant ([#13](https://github.com/TimSchoenle/tabula/issues/13)) ([3716170](https://github.com/TimSchoenle/tabula/commit/3716170a068d531bc85d6d0a1095b5df40d4465b))
+* seal extract parts at rest under a per-job key ([#10](https://github.com/TimSchoenle/tabula/issues/10)) ([705905c](https://github.com/TimSchoenle/tabula/commit/705905cb6bca0f959f7fa39526c5a22fd1e66e6a))
+* **server:** add the admin CLI, metrics endpoint, Grafana dashboard and runbook ([#58](https://github.com/TimSchoenle/tabula/issues/58)) ([aa28633](https://github.com/TimSchoenle/tabula/commit/aa286335bc950a10c30faba52b9481b678976b54))
+* **server:** add the engine over the section catalog and the tabula-server binary ([#53](https://github.com/TimSchoenle/tabula/issues/53)) ([2f908b3](https://github.com/TimSchoenle/tabula/commit/2f908b32ff307326f0bc2b948bac21c34d5e19f7))
+* **server:** publish the configuration contract like the other terrace-config services ([#62](https://github.com/TimSchoenle/tabula/issues/62)) ([87c5d70](https://github.com/TimSchoenle/tabula/commit/87c5d70b5e6cb4ec6acc0c0dbb9b6e8100ec7ee4))
+* **server:** serve the task API to remote workers ([#52](https://github.com/TimSchoenle/tabula/issues/52)) ([cbfb13b](https://github.com/TimSchoenle/tabula/commit/cbfb13bb99276e8128f8702a225c0d78222b0467))
+* **sql:** add declarative sections over host tables and a coverage check ([#55](https://github.com/TimSchoenle/tabula/issues/55)) ([91f04dc](https://github.com/TimSchoenle/tabula/commit/91f04dc86b44f33d02bc7f8ff3c342c2026487a0))
+* storage layers with recorded placement and object-store backends ([#29](https://github.com/TimSchoenle/tabula/issues/29)) ([3ef99f0](https://github.com/TimSchoenle/tabula/commit/3ef99f0bda98f098cd20793a336d26cf0d03b6e1))
+* subject resolution, erasure ledger and Art. 12(3) deadlines ([#27](https://github.com/TimSchoenle/tabula/issues/27)) ([56b9d95](https://github.com/TimSchoenle/tabula/commit/56b9d95b1a4e229dcf99d0b2dc1c1e43b583d479))
+* **testkit:** add a conformance kit for sections ([#17](https://github.com/TimSchoenle/tabula/issues/17)) ([19fde70](https://github.com/TimSchoenle/tabula/commit/19fde70c308dc808bf29b85c65bb3d9ed7a2f1a7))
+* **testkit:** add in-memory job, artifact, ticket and blob stores ([#18](https://github.com/TimSchoenle/tabula/issues/18)) ([cbb0a2b](https://github.com/TimSchoenle/tabula/commit/cbb0a2bed011ff2cb56c05c50a3b472e2e42754b))
+
+
+### Bug Fixes
+
+* **store-pg:** roll back transactions that end without a commit ([#23](https://github.com/TimSchoenle/tabula/issues/23)) ([3b3353a](https://github.com/TimSchoenle/tabula/commit/3b3353ab9f10e041f18f74f5e17accdb6c9492e9))
+
+
+### Performance Improvements
+
+* **archive:** compress on zlib-rs, off the runtime workers, at a set level ([#8](https://github.com/TimSchoenle/tabula/issues/8)) ([9256076](https://github.com/TimSchoenle/tabula/commit/9256076b7ede234548c89ea9ec630431786ce3e7))
+
+
+### Code Refactoring
+
+* stand the engine up as the tabula workspace ([#3](https://github.com/TimSchoenle/tabula/issues/3)) ([1778df7](https://github.com/TimSchoenle/tabula/commit/1778df788f21fb9d5b7c62a084840c9a2e23e820))
+
+
+### Build System
+
+* commit the sqlx offline query data ([#4](https://github.com/TimSchoenle/tabula/issues/4)) ([a819177](https://github.com/TimSchoenle/tabula/commit/a81917748455e93c6decfec44462b3334540fc00))
+
+
+### Dependencies
+
+* **deps:** pin dependencies ([#60](https://github.com/TimSchoenle/tabula/issues/60)) ([f4a0977](https://github.com/TimSchoenle/tabula/commit/f4a097767069acea571b68b4e1615a14049ebf5b))
+* **deps:** pin rust crate regex to =1.13.2 ([#39](https://github.com/TimSchoenle/tabula/issues/39)) ([4c49c82](https://github.com/TimSchoenle/tabula/commit/4c49c82e7e06307c79056e51fd4e01d4bdb556fa))
+* **deps:** update rust crate serde_json to v1.0.157 [security] ([#34](https://github.com/TimSchoenle/tabula/issues/34)) ([87a7356](https://github.com/TimSchoenle/tabula/commit/87a735690c318a360ed22048f40fb3770030d7ee))
