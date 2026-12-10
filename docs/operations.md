@@ -165,9 +165,10 @@ new blobs to it, and keep the old one configured until it is empty.
 Finished jobs stay in the store until the host removes them. Set the sweeper's `job_retention`
 (`SweeperConfig::with_job_retention`, or `sweeper.job_retention` in tabula-server) to delete
 each job that long after it ended, with its tasks, parts, artifacts and tickets. A job is only
-deleted once both of its blob sweeps ran and every volume it delivered was purged, so a job
-whose volumes can still be downloaded, or that could still be resumed or retried, is never
-deleted, whatever its age. Its audit events stay: they have no foreign key to the job, and
+deleted once both of its blob sweeps ran, every volume it delivered was purged and no delivery
+is still pending, so a job whose volumes can still be downloaded or delivered is never deleted,
+whatever its age. A failed erasure is never deleted either: its subject stays frozen until an
+operator retries it, so retry or settle failed erasures rather than wait for retention. Its audit events stay: they have no foreign key to the job, and
 [the audit trail](#audit-trail) has its own retention.
 
 What goes with the job: its status, error text, subject reference and identifiers, and the
@@ -175,7 +176,9 @@ record that an erasure left sections in place for a legal hold. `JobStore::job`,
 listings and `tabula-admin jobs show` no longer find it, and a request for the same subject
 starts a new job. Pick a retention no shorter than the host needs to answer questions about a
 request from the job row itself; the audit trail and the erasure ledger cover what has to
-outlive it.
+outlive it. The audit trail and a legal hold's row can still tie a pruned request to its
+person (see the [threat model](threat-model.md#linking-a-person-to-a-request)), so sweep the
+audit trail on its own schedule.
 
 ## Audit trail
 

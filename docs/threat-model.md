@@ -95,7 +95,9 @@ and the database. Either reads everything the process can, by design.
 - Metric labels are fixed sets (outcome, class, phase), never subject ids.
 - Section code is the host's: a section that logs its rows leaks them. The same holds for the
   text of a `SectionError`: the job store keeps the first 1 KiB (`MAX_ERROR_BYTES`) of a failure
-  message with the task and the job, and the audit trail records it, until the job is purged. The conformance kit's
+  message with the task and the job until the job is purged, and the audit trail keeps its own
+  copy until the host sweeps it (`AuditStore::sweep_audit`, [operations.md](operations.md#audit-trail)),
+  which a job purge does not shorten. The conformance kit's
   error messages include the test subject's id on purpose, so give it one that cannot occur by
   chance.
 
@@ -136,9 +138,12 @@ and the database. Either reads everything the process can, by design.
   Keep that key outside the database: with it, a reader can test whether a known id erased
   their account.
 - Job rows keep the subject reference and identifiers for the life of the job record; the host
-  decides how long finished jobs are kept, by the sweeper's `job_retention` or on its own. The
-  audit trail keeps no subject reference, so pruning a job removes the engine's link between
-  that request and its person, apart from an erasure's keyed digest in the ledger.
+  decides how long finished jobs are kept, by the sweeper's `job_retention` or on its own.
+  Pruning a job does not remove every link between that request and its person. Until the host
+  sweeps the audit trail, a `task.failed` event keeps the failure text, which can name the
+  subject if a section put it there, and a `section.exempted` event keeps the job id and the
+  hold id, while the hold's own row keeps the subject reference until the host deletes it.
+  An erasure's keyed digest in the ledger stays as well.
 
 ### A remote worker overreaching (server mode)
 

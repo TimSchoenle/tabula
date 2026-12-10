@@ -403,13 +403,27 @@ impl ArtifactStore for MemoryStore {
             .values()
             .filter(|a| a.blob_deleted_at.is_none())
             .map(|a| a.job)
+            .chain(
+                state
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        t.phase == TaskPhase::Deliver
+                            && matches!(t.status, TaskStatus::Queued | TaskStatus::Leased)
+                    })
+                    .map(|t| t.job),
+            )
             .collect();
         let mut due: Vec<(OffsetDateTime, JobId)> = state
             .jobs
             .iter()
             .filter_map(|(id, job)| {
                 let finished = job.finished_at?;
+                // A failed erasure keeps its subject frozen until an operator retries it.
+                let retryable_erasure =
+                    job.kind == tabula_core::JobKind::Erase && job.status == JobStatus::Failed;
                 (job.status.is_terminal()
+                    && !retryable_erasure
                     && finished < ended_before
                     && job.blob_sweeps >= BLOB_SWEEPS
                     && !holding.contains(id))
