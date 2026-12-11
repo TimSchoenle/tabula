@@ -451,13 +451,15 @@ deferred until the processor reports it done), and the export README names the p
 
 `tabula-axum` is an axum router for the subject's side of an export, for a host that does not
 want to write those handlers itself: `POST /exports` requests one (or returns the export in
-progress), `GET /requests/{job}` follows any of the caller's requests with the volumes still
-downloadable, `DELETE /requests/{job}` cancels an export, `POST
+progress), `GET /requests` lists the caller's requests, `GET /requests/{job}` follows one of
+them with the volumes still downloadable, `DELETE /requests/{job}` cancels an export, `POST
 /requests/{job}/volumes/{volume}/tickets` mints a ticket, and `GET /downloads/{ticket}` redeems
 it through `Delivery`, streaming the volume or redirecting to a presigned URL. The host nests the
 router under its own prefix, runs the server, and authenticates callers with its own
 `Authenticate`, which maps a request's head to the subject (and region) it acts for; the router
-checks every job against that subject and answers another subject's job as not found. Errors
+checks every job against that subject and answers another subject's job as not found. An
+optional `Authorize` can refuse an operation with the host's own answer (step-up, a feature
+that is off), and an optional `Audit` hears of every change. Errors
 are RFC 9457 problem details that name no subject. `GET /openapi.json` (or
 `RequestApi::openapi()`) is the OpenAPI 3.1 description, derived from the handlers. Erasures are
 not requested here: they are created in the host's own transaction that freezes the subject. See
