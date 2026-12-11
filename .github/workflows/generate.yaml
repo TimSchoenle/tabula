@@ -104,12 +104,22 @@ jobs:
         run: cargo fetch
         working-directory: apps/server
 
+      # `examples/terrace` and `bench` are workspaces of their own too, and CI builds both with
+      # `--locked`.
+      - name: Resolve the example lockfile
+        run: cargo fetch
+        working-directory: examples/terrace
+
+      - name: Resolve the bench lockfile
+        run: cargo fetch
+        working-directory: bench
+
       - name: Create Patch
         id: patch
         uses: TimSchoenle/actions/actions/common/create-patch@cd3324e1dab3231c14d0f6d40fff4036ec63aca2 # tag=actions-common-create-patch-v2.1.3
         with:
           artifact_name: update-files-lockfiles
-          paths: 'Cargo.lock apps/server/Cargo.lock'
+          paths: 'Cargo.lock apps/server/Cargo.lock examples/terrace/Cargo.lock bench/Cargo.lock'
 
   # Deletes the [bans] skip entries cargo-deny reports as unnecessary, which `-D unnecessary-skip`
   # in ci.yml would otherwise fail on, so a dependency update that resolves a duplicate does not need a
