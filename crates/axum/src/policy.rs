@@ -1,5 +1,7 @@
 //! The host's say over what a caller may do, and its record of what was done.
 
+use std::fmt;
+
 use async_trait::async_trait;
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
@@ -33,8 +35,14 @@ pub enum Operation {
 ///
 /// The host decides the status and body: `403` with its own problem document for a missing
 /// step-up, `404` for a feature that is off, `429` for a rate limit.
-#[derive(Debug)]
 pub struct Denied(pub(crate) Response);
+
+/// Shows the status only: a host's refusal may carry a session cookie or other secret header.
+impl fmt::Debug for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Denied").field(&self.0.status()).finish()
+    }
+}
 
 impl Denied {
     /// A refusal answered with `response`.

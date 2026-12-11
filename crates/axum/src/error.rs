@@ -35,7 +35,7 @@ pub(crate) enum ApiError {
     /// The store failed; logged where it happened.
     Unavailable,
     /// The host's [`crate::Authorize`] refused, with its own answer.
-    Denied(Response),
+    Denied(crate::Denied),
     /// A query parameter is out of range.
     BadRequest(&'static str),
 }
@@ -92,7 +92,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let Some((status, kind, title, detail)) = self.parts() else {
             let mut response = match self {
-                Self::Denied(response) => response,
+                Self::Denied(denied) => denied.0,
                 _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
             response

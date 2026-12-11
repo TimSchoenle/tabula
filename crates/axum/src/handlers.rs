@@ -64,17 +64,32 @@ fn path<T>(extracted: Result<Path<T>, PathRejection>) -> Result<T, ApiError> {
         .map_err(|_| ApiError::NotFound)
 }
 
-/// The authenticated caller, once the host's [`crate::Authorize`] let it perform `operation`.
-async fn caller(api: &RequestApi, parts: &Parts, operation: Operation) -> Result<Caller, ApiError> {
-    let caller = api
-        .auth
+/// The authenticated caller. Runs before any query or path is validated, so an anonymous
+/// request is answered `401` whatever else is wrong with it.
+async fn authenticate(api: &RequestApi, parts: &Parts) -> Result<Caller, ApiError> {
+    api.auth
         .caller(parts)
         .await
-        .map_err(|_| ApiError::Unauthenticated)?;
+        .map_err(|_| ApiError::Unauthenticated)
+}
+
+/// Asks the host's [`crate::Authorize`] whether `caller` may perform `operation`.
+async fn authorize(
+    api: &RequestApi,
+    caller: &Caller,
+    operation: Operation,
+    parts: &Parts,
+) -> Result<(), ApiError> {
     api.authorize
-        .authorize(&caller, operation, parts)
+        .authorize(caller, operation, parts)
         .await
-        .map_err(|denied| ApiError::Denied(denied.0))?;
+        .map_err(ApiError::Denied)
+}
+
+/// The authenticated caller, once the host let it perform `operation`.
+async fn caller(api: &RequestApi, parts: &Parts, operation: Operation) -> Result<Caller, ApiError> {
+    let caller = authenticate(api, parts).await?;
+    authorize(api, &caller, operation, parts).await?;
     Ok(caller)
 }
 
@@ -245,12 +260,12 @@ pub(crate) async fn list_requests(
     parts: Parts,
 ) -> Result<Response, ApiError> {
     const OUT_OF_RANGE: &str = "limit is 1 to 100";
+    let caller = caller(&api, &parts, Operation::ListRequests).await?;
     let Query(params) = params.map_err(|_| ApiError::BadRequest(OUT_OF_RANGE))?;
     let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT);
     if !(1..=MAX_LIST_LIMIT).contains(&limit) {
         return Err(ApiError::BadRequest(OUT_OF_RANGE));
     }
-    let caller = caller(&api, &parts, Operation::ListRequests).await?;
     let jobs = api
         .jobs
         .subject_jobs(&caller.subject, limit)
@@ -289,8 +304,9 @@ pub(crate) async fn request_status(
     job: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let caller = authenticate(&api, &parts).await?;
     let job = job_id(&path(job)?)?;
-    let caller = caller(&api, &parts, Operation::ReadRequest(job)).await?;
+    authorize(&api, &caller, Operation::ReadRequest(job), &parts).await?;
     let record = owned_job(&api, job, &caller.subject).await?;
     let request = view(&api, record, &caller.subject).await?;
     Ok(no_store(Json(request).into_response()))
@@ -319,8 +335,9 @@ pub(crate) async fn cancel_request(
     job: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let caller = authenticate(&api, &parts).await?;
     let job = job_id(&path(job)?)?;
-    let caller = caller(&api, &parts, Operation::CancelRequest(job)).await?;
+    authorize(&api, &caller, Operation::CancelRequest(job), &parts).await?;
     let record = owned_job(&api, job, &caller.subject).await?;
     if record.kind == JobKind::Erase {
         return Err(ApiError::NotCancellable);
@@ -371,10 +388,11 @@ pub(crate) async fn mint_ticket(
     params: Result<Path<(String, String)>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let caller = authenticate(&api, &parts).await?;
     let (job, volume) = path(params)?;
     let job = job_id(&job)?;
     let volume: u32 = volume.parse().map_err(|_| ApiError::NotFound)?;
-    let caller = caller(&api, &parts, Operation::MintTicket { job, volume }).await?;
+    authorize(&api, &caller, Operation::MintTicket { job, volume }, &parts).await?;
     let now = api.clock.now();
     let ttl = api.policy.ticket_ttl;
     let minted = api

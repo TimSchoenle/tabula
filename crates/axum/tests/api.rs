@@ -470,19 +470,24 @@ async fn the_hosts_authorization_refuses_with_its_own_answer() {
         .expect("id")
         .to_owned();
     let job = JobId::from_uuid(id.parse().expect("uuid"));
+    // While queued, so a cancel that slipped past the refusal would show.
+    let (status, _, _) = call(&s.router, "DELETE", &format!("/requests/{id}"), Some("s1")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, body) = call(&s.router, "GET", &format!("/requests/{id}"), Some("s1")).await;
+    assert_eq!(
+        json(&body)["status"],
+        "queued",
+        "the refused cancel changed nothing"
+    );
     finish_export(&s, job, b"PK").await;
 
     let (status, _, _) = call(&s.router, "GET", "/requests", Some("s1")).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = call(&s.router, "GET", &format!("/requests/{id}"), Some("s1")).await;
     assert_eq!(status, StatusCode::OK);
     let tickets = format!("/requests/{id}/volumes/1/tickets");
     let (status, headers, body) = call(&s.router, "POST", &tickets, Some("s1")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(json(&body)["type"], "step_up_required");
-    let (status, _, _) = call(&s.router, "DELETE", &format!("/requests/{id}"), Some("s1")).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = call(&s.router, "POST", &tickets, None).await;
     assert_eq!(
         status,
@@ -494,18 +499,46 @@ async fn the_hosts_authorization_refuses_with_its_own_answer() {
         *policy.asked.lock().expect("lock"),
         [
             Operation::RequestExport,
-            Operation::ListRequests,
-            Operation::ReadRequest(job),
-            Operation::MintTicket { job, volume: 1 },
             Operation::CancelRequest(job),
+            Operation::ReadRequest(job),
+            Operation::ListRequests,
+            Operation::MintTicket { job, volume: 1 },
         ]
     );
-    let (_, _, body) = call(&s.router, "GET", &format!("/requests/{id}"), Some("s1")).await;
-    assert_eq!(
-        json(&body)["status"],
-        "succeeded",
-        "the refused cancel changed nothing"
-    );
+}
+
+/// Pins the order: an anonymous request is answered `401` before its query or path is read, so
+/// a malformed one learns nothing and a host's refusal is never skipped for a well-formed one.
+#[tokio::test]
+async fn authentication_comes_before_any_validation() {
+    let s = setup();
+    for (method, uri) in [
+        ("GET", "/requests?limit=0"),
+        ("GET", "/requests?limit=x"),
+        ("GET", "/requests/not-a-uuid"),
+        ("DELETE", "/requests/not-a-uuid"),
+        ("POST", "/requests/not-a-uuid/volumes/1/tickets"),
+        (
+            "POST",
+            "/requests/00000000-0000-0000-0000-000000000000/volumes/x/tickets",
+        ),
+    ] {
+        let (status, _, _) = call(&s.router, method, uri, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+/// Pins the redaction: a host's refusal may set a cookie, and `Denied`'s `Debug` must not print it.
+#[test]
+fn a_refusal_debugs_without_its_headers() {
+    let denied = Denied::new((
+        StatusCode::FORBIDDEN,
+        [(header::SET_COOKIE, "session=secret-token")],
+        "refused",
+    ));
+    let shown = format!("{denied:?}");
+    assert!(shown.contains("403"), "{shown}");
+    assert!(!shown.contains("secret-token"), "{shown}");
 }
 
 #[derive(Default)]
