@@ -25,7 +25,7 @@ path = "src/bin/admin.rs"
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "http2"] }
-base64 = "0.22"
+base64 = "0.23"
 # The recorder behind `GET /metrics`, for the `metrics` facade the libraries already record to.
 # Without its own listener or push gateway: the route is served by the binary's axum.
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
