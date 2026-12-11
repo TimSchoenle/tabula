@@ -16,8 +16,8 @@ use std::sync::Mutex;
 use tabula_archive::{AesKeyRing, ArchiveConfig, Delivery, DeliveryChannel};
 
 use tabula_axum::{
-    Audit, Authenticate, Authorize, Caller, Denied, Operation, RequestApi, RequestEvent,
-    RequestPolicy, Stores, Unauthenticated,
+    Audit, Authenticate, Authorize, Caller, Denied, InvalidPolicy, Operation, RequestApi,
+    RequestEvent, RequestPolicy, Stores, Unauthenticated,
 };
 use tabula_core::{
     ArtifactId, BlobKey, BlobStore, BlobStores, Clock, Completion, DeliveryFormat, JobId, JobKind,
@@ -72,6 +72,10 @@ fn setup() -> Setup {
 }
 
 fn setup_with(extend: impl FnOnce(RequestApi) -> RequestApi) -> Setup {
+    setup_using(RequestPolicy::new(class()), extend)
+}
+
+fn setup_using(policy: RequestPolicy, extend: impl FnOnce(RequestApi) -> RequestApi) -> Setup {
     let store = Arc::new(MemoryStore::default());
     let blobs = Arc::new(MemoryBlobStore::new());
     let stores = BlobStores::single(blobs.clone());
@@ -90,7 +94,7 @@ fn setup_with(extend: impl FnOnce(RequestApi) -> RequestApi) -> Setup {
         delivery,
         Arc::new(HeaderAuth),
         Arc::new(FixedClock),
-        RequestPolicy::new(class()),
+        policy,
     )
     .expect("api");
     Setup {
@@ -749,6 +753,10 @@ impl Authorize for SuspendedPolicy {
             _ => Ok(()),
         }
     }
+
+    fn asks_about_downloads(&self) -> bool {
+        true
+    }
 }
 
 /// Pins the download-time check: a ticket minted before the account was suspended used to stay
@@ -782,4 +790,119 @@ async fn the_host_can_refuse_a_ticket_at_download_time() {
             Operation::MintTicket { job, volume: 1 },
         ]
     );
+}
+
+/// Refuses every operation it does not know, as a policy written for 1.1 may.
+struct OldPolicy;
+
+#[async_trait]
+impl Authorize for OldPolicy {
+    async fn authorize(&self, _: &Caller, operation: Operation, _: &Parts) -> Result<(), Denied> {
+        match operation {
+            Operation::RequestExport | Operation::MintTicket { .. } => Ok(()),
+            _ => Err(Denied::new(StatusCode::FORBIDDEN)),
+        }
+    }
+}
+
+/// Pins the 1.1 contract: downloads were not asked about, so a policy that refuses what it does
+/// not know must not start refusing every download after a minor upgrade.
+#[tokio::test]
+async fn a_policy_that_does_not_ask_about_downloads_is_not_asked() {
+    let s = setup_with(|api| api.with_authorize(Arc::new(OldPolicy)));
+    let (_, tickets) = finished(&s, b"PK").await;
+    let download = ticket(&s, &tickets).await;
+    let (status, _, body) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"PK");
+}
+
+/// Never answers about a download, and says when it was asked.
+#[derive(Default)]
+struct StuckPolicy {
+    asked: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Authorize for StuckPolicy {
+    async fn authorize(&self, _: &Caller, operation: Operation, _: &Parts) -> Result<(), Denied> {
+        if matches!(operation, Operation::Download { .. }) {
+            self.asked.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    fn asks_about_downloads(&self) -> bool {
+        true
+    }
+}
+
+/// Pins the bound on the host's check: a download waiting on a host that never answers kept the
+/// volume's only download counted, and the sweeper could purge the volume meanwhile.
+#[tokio::test]
+async fn a_host_that_does_not_answer_in_time_costs_no_download() {
+    let mut policy = RequestPolicy::new(class());
+    policy.download_check_timeout = Duration::from_millis(20);
+    let s = setup_using(policy, |api| {
+        api.with_authorize(Arc::new(StuckPolicy::default()))
+    });
+    let (_, tickets) = finished(&s, b"PK").await;
+    let download = ticket(&s, &tickets).await;
+    let (status, headers, _) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let (status, _, _) = call(&s.router, "POST", &tickets, Some("s1")).await;
+    assert_eq!(status, StatusCode::CREATED, "the download was given back");
+}
+
+/// Pins the refund on cancellation: a client that hung up while the host was asked left the
+/// download counted, because the refund only ran on an answer.
+#[tokio::test]
+async fn a_download_dropped_while_the_host_is_asked_costs_no_download() {
+    let policy = Arc::new(StuckPolicy::default());
+    let s = setup_with(|api| api.with_authorize(policy.clone()));
+    let (_, tickets) = finished(&s, b"PK").await;
+    let download = ticket(&s, &tickets).await;
+    tokio::select! {
+        _ = call(&s.router, "GET", &download, None) => panic!("the host never answers"),
+        () = policy.asked.notified() => {}
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let (status, _, _) = call(&s.router, "POST", &tickets, Some("s1")).await;
+    assert_eq!(status, StatusCode::CREATED, "the download was given back");
+}
+
+#[test]
+fn a_download_check_timeout_is_bounded() {
+    for timeout in [Duration::ZERO, Duration::from_secs(31)] {
+        let mut policy = RequestPolicy::new(class());
+        policy.download_check_timeout = timeout;
+        let store = Arc::new(MemoryStore::default());
+        let stores = BlobStores::single(Arc::new(MemoryBlobStore::new()));
+        let key = SecretString::from("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        let keys = Arc::new(AesKeyRing::from_base64("test", [("test", &key)]).expect("ring"));
+        let config = ArchiveConfig::new("export", 1 << 20, 1 << 10).expect("config");
+        let delivery =
+            Delivery::new(DeliveryChannel::HostStream, &config, &stores).expect("delivery");
+        let refused = RequestApi::new(
+            Stores {
+                jobs: store.clone(),
+                tickets: store,
+                blobs: Arc::new(stores),
+                keys,
+            },
+            TicketHasher::new(TicketScheme::Sha256, None),
+            delivery,
+            Arc::new(HeaderAuth),
+            Arc::new(FixedClock),
+            policy,
+        );
+        assert_eq!(
+            refused.map(|_| ()).unwrap_err(),
+            InvalidPolicy::DownloadCheckTimeout(timeout)
+        );
+    }
 }

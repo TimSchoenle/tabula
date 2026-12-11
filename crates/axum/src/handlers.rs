@@ -1,5 +1,7 @@
 //! The handlers, each with its OpenAPI operation.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
@@ -12,8 +14,8 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use tabula_archive::Download;
 use tabula_core::{
-    CreateOutcome, DownloadGrant, JobId, JobKind, JobRecord, JobStatus, Minted, NewJob, StoreError,
-    SubjectRef, Ticket, VolumeRef, statutory_deadline,
+    ArtifactId, CreateOutcome, DownloadGrant, JobId, JobKind, JobRecord, JobStatus, Minted, NewJob,
+    StoreError, SubjectRef, Ticket, TicketStore, VolumeRef, statutory_deadline,
 };
 use utoipa::OpenApi;
 use uuid::Uuid;
@@ -33,7 +35,7 @@ use crate::views::{
         description = "A data subject's side of GDPR requests: request an export, follow it, \
                        mint download tickets and download. Every operation but the download \
                        acts for the caller the host authenticated; the download is authorised \
-                       by its ticket, and the host may still refuse the ticket's subject. The \
+                       by its ticket, and a host that asks may still refuse the ticket's subject. The \
                        host may refuse any operation with an answer of its own, such as 403 \
                        when it wants a fresh sign-in."
     ),
@@ -460,7 +462,8 @@ pub(crate) async fn mint_ticket(
         (status = 416, description = "The range starts past the end of the volume; the download \
                                       is not counted.", body = Problem,
          content_type = "application/problem+json"),
-        (status = 503, description = "The volume could not be opened; the download is not \
+        (status = 503, description = "The volume could not be opened, or the host did not \
+                                      answer about the download in time; the download is not \
                                       counted.", body = Problem,
          content_type = "application/problem+json"),
     )
@@ -491,21 +494,18 @@ pub(crate) async fn download(
         .await
         .map_err(|err| ApiError::store(&err))?
         .ok_or(ApiError::NotFound)?;
-    // The redemption counted one download; every answer below that delivers nothing gives it back.
-    let operation = Operation::Download {
-        job: grant.job,
-        volume: grant.volume,
-    };
-    let subject = Caller::new(grant.subject.clone());
-    if let Err(refused) = api.authorize.authorize(&subject, operation, &parts).await {
-        refund(&api, &grant).await;
-        return Err(ApiError::Denied(refused));
+    // The redemption counted one download; every answer below that delivers nothing gives it
+    // back, and so does a request dropped before it answers.
+    let pending = Undelivered::new(&api, &grant);
+    if let Err(err) = check_download(&api, &grant, &parts).await {
+        pending.refund().await;
+        return Err(err);
     }
     let span = match range.map(|r| r.resolve(grant.bytes)) {
         None => None,
         Some(Some(span)) => Some(span),
         Some(None) => {
-            refund(&api, &grant).await;
+            pending.refund().await;
             return Err(ApiError::RangeNotSatisfiable { size: grant.bytes });
         }
     };
@@ -525,10 +525,11 @@ pub(crate) async fn download(
         Ok(download) => download,
         Err(err) => {
             tracing::error!(error = %err, artifact = %grant.artifact, "a volume could not be opened");
-            refund(&api, &grant).await;
+            pending.refund().await;
             return Err(ApiError::Unavailable);
         }
     };
+    pending.delivered();
     api.audit
         .record(
             RequestEvent::Downloaded {
@@ -562,6 +563,29 @@ pub(crate) async fn download(
         HeaderValue::from_static("no-referrer"),
     );
     Ok(no_store(response))
+}
+
+/// Asks the host about a redeemed download, when it asks about downloads, within the policy's
+/// timeout.
+async fn check_download(
+    api: &RequestApi,
+    grant: &DownloadGrant,
+    parts: &Parts,
+) -> Result<(), ApiError> {
+    if !api.authorize.asks_about_downloads() {
+        return Ok(());
+    }
+    let operation = Operation::Download {
+        job: grant.job,
+        volume: grant.volume,
+    };
+    let subject = Caller::new(grant.subject.clone());
+    let check = api.authorize.authorize(&subject, operation, parts);
+    let Ok(answer) = tokio::time::timeout(api.policy.download_check_timeout, check).await else {
+        tracing::warn!(artifact = %grant.artifact, "the host did not answer about a download in time");
+        return Err(ApiError::Unavailable);
+    };
+    answer.map_err(ApiError::Denied)
 }
 
 /// The response for a streamed volume, or the `span` of it, `bytes` long.
@@ -611,8 +635,54 @@ const CONTENT_DIGEST: header::HeaderName = header::HeaderName::from_static("cont
 const REPR_DIGEST: header::HeaderName = header::HeaderName::from_static("repr-digest");
 
 /// Gives back the download a redemption counted, for an answer that delivers nothing.
-async fn refund(api: &RequestApi, grant: &DownloadGrant) {
-    if let Err(err) = api.tickets.refund_download(grant.artifact).await {
+/// A download a redemption counted and nothing has delivered yet: given back unless
+/// [`delivered`](Self::delivered), also when the request is dropped mid-way.
+struct Undelivered {
+    tickets: Arc<dyn TicketStore>,
+    artifact: ArtifactId,
+    armed: bool,
+}
+
+impl Undelivered {
+    fn new(api: &RequestApi, grant: &DownloadGrant) -> Self {
+        Self {
+            tickets: Arc::clone(&api.tickets),
+            artifact: grant.artifact,
+            armed: true,
+        }
+    }
+
+    /// Gives the download back before answering.
+    async fn refund(mut self) {
+        self.armed = false;
+        refund(self.tickets.as_ref(), self.artifact).await;
+    }
+
+    /// The volume was opened: the download stays counted.
+    fn delivered(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Undelivered {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // A dropped request cannot await, so the refund runs on its own task.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(artifact = %self.artifact, "a dropped download could not be refunded outside a runtime");
+            return;
+        };
+        let tickets = Arc::clone(&self.tickets);
+        let artifact = self.artifact;
+        drop(runtime.spawn(async move { refund(tickets.as_ref(), artifact).await }));
+    }
+}
+
+/// Gives back the download a redemption of `artifact` counted.
+async fn refund(tickets: &dyn TicketStore, artifact: ArtifactId) {
+    if let Err(err) = tickets.refund_download(artifact).await {
         tracing::error!(error = %err, "the download could not be refunded");
     }
 }

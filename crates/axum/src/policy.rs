@@ -29,9 +29,10 @@ pub enum Operation {
         /// The volume's number.
         volume: u32,
     },
-    /// `GET /downloads/{ticket}`, asked once the ticket is redeemed and before the volume is
-    /// opened. The caller is the ticket's subject, with no region: no [`crate::Authenticate`]
-    /// runs for a download. A refusal gives the download back and answers the host's response.
+    /// `GET /downloads/{ticket}`, asked only when [`Authorize::asks_about_downloads`], once the
+    /// ticket is redeemed and before the volume is opened. The caller is the ticket's subject,
+    /// with no region: no [`crate::Authenticate`] runs for a download. A refusal gives the
+    /// download back, though not the ticket, and answers the host's response.
     Download {
         /// The export.
         job: JobId,
@@ -64,9 +65,9 @@ impl Denied {
 /// changes anything.
 ///
 /// A job named in the operation is the one in the path: it may not exist or belong to another
-/// subject, which the router checks afterwards and answers with `404`. A download is asked about
-/// as [`Operation::Download`] once its ticket is redeemed, so a host can refuse a subject whose
-/// account was suspended after the ticket was minted.
+/// subject, which the router checks afterwards and answers with `404`. A host that turns on
+/// [`asks_about_downloads`](Self::asks_about_downloads) is also asked [`Operation::Download`]
+/// once a ticket is redeemed, so it can refuse a subject suspended after the ticket was minted.
 #[async_trait]
 pub trait Authorize: Send + Sync {
     /// Lets `caller` perform `operation`, or refuses it.
@@ -79,6 +80,15 @@ pub trait Authorize: Send + Sync {
         operation: Operation,
         parts: &Parts,
     ) -> Result<(), Denied>;
+
+    /// Whether downloads are asked about as [`Operation::Download`].
+    ///
+    /// Off by default, as in 1.1, where the ticket alone authorised a download: a policy written
+    /// for 1.1 may refuse operations it does not know, and a download carries no session. The
+    /// answer must come within [`crate::RequestPolicy::download_check_timeout`].
+    fn asks_about_downloads(&self) -> bool {
+        false
+    }
 }
 
 /// Something the router did for a caller, reported to the host's [`Audit`].

@@ -22,6 +22,8 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# No server: `rt` refunds a download whose request was dropped, `time` bounds the host's check.
+tokio = { workspace = true, features = ["rt", "time"] }
 tabula-archive = { path = "../archive" }
 tabula-core = { path = "../core" }
 time = { workspace = true }
@@ -40,7 +42,7 @@ serde_json = { workspace = true }
 tabula-core = { path = "../core" }
 time = { workspace = true }
 tabula-testkit = { path = "../testkit" }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 
 [lints]

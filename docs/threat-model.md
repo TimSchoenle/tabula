@@ -76,9 +76,15 @@ and the database. Either reads everything the process can, by design.
 
 - Tickets are single-use, short-lived, random, and stored only as a digest (optionally an HMAC
   under a server secret, so a database reader cannot test guesses offline).
-- `tabula-axum` asks the host's `Authorize` about the ticket's subject after redemption, so an
-  account suspended after minting cannot spend its ticket. A host without `Authorize` allows
+- `tabula-axum` asks the host's `Authorize` about the ticket's subject after redemption when it
+  asks about downloads (`Authorize::asks_about_downloads`, off by default). The protection is
+  the host's: an account suspended after minting cannot spend its ticket only if that policy
+  refuses suspended subjects for `Operation::Download`. A refusal spends the ticket and gives
+  the download back, so a restored account needs a new ticket. A host that does not ask allows
   every download; one that ends sessions should also call `TicketStore::void_tickets`.
+- The host's answer is bounded by `RequestPolicy::download_check_timeout` (10 s, at most 30) and
+  a dropped request gives its download back, so neither a slow host nor a client that hangs up
+  keeps a volume's last download counted until the sweeper purges it.
 - A presigned URL cannot be made single-use. It is minted per authorised download, returned as a
   `SecretString`, and lives minutes (`DeliveryChannel::PresignedRedirect`, 5 by default, at most
   an hour). Anyone who sees it in that window can fetch the blob as often as they like. Only AES
