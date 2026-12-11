@@ -12,8 +12,13 @@ use http::request::Parts;
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt as _;
 use secrecy::SecretString;
+use std::sync::Mutex;
 use tabula_archive::{AesKeyRing, ArchiveConfig, Delivery, DeliveryChannel};
-use tabula_axum::{Authenticate, Caller, RequestApi, RequestPolicy, Stores, Unauthenticated};
+
+use tabula_axum::{
+    Audit, Authenticate, Authorize, Caller, Denied, Operation, RequestApi, RequestEvent,
+    RequestPolicy, Stores, Unauthenticated,
+};
 use tabula_core::{
     ArtifactId, BlobKey, BlobStore, BlobStores, Clock, Completion, DeliveryFormat, JobId, JobKind,
     JobStore, NewArtifact, NewJob, Settle, StoreId, SubjectRef, TaskClass, TaskPhase, TicketHasher,
@@ -63,6 +68,10 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_with(|api| api)
+}
+
+fn setup_with(extend: impl FnOnce(RequestApi) -> RequestApi) -> Setup {
     let store = Arc::new(MemoryStore::default());
     let blobs = Arc::new(MemoryBlobStore::new());
     let stores = BlobStores::single(blobs.clone());
@@ -87,7 +96,7 @@ fn setup() -> Setup {
     Setup {
         store,
         blobs,
-        router: api.router(),
+        router: extend(api).router(),
     }
 }
 
@@ -355,6 +364,7 @@ async fn the_openapi_document_describes_every_route() {
             "delete /requests/{job}",
             "get /downloads/{ticket}",
             "get /openapi.json",
+            "get /requests",
             "get /requests/{job}",
             "post /exports",
             "post /requests/{job}/volumes/{volume}/tickets",
@@ -363,5 +373,239 @@ async fn the_openapi_document_describes_every_route() {
     assert_eq!(
         doc,
         serde_json::to_value(RequestApi::openapi()).expect("json")
+    );
+}
+
+#[tokio::test]
+async fn the_caller_lists_its_own_requests_newest_first() {
+    let s = setup();
+    let (_, _, body) = call(&s.router, "POST", "/exports", Some("s1")).await;
+    let export = json(&body)["request"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let erase = NewJob::new(
+        JobKind::Erase,
+        Some(SubjectRef::new("s1").expect("subject")),
+        "host".to_owned(),
+        t0(),
+        class(),
+    );
+    let erase_id = erase.id;
+    s.store
+        .create_job(erase, t0() + Duration::from_secs(60))
+        .await
+        .expect("create");
+    call(&s.router, "POST", "/exports", Some("s2")).await;
+
+    let (status, headers, body) = call(&s.router, "GET", "/requests", Some("s1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let listed = json(&body);
+    let requests = listed["requests"].as_array().expect("requests");
+    let ids: Vec<_> = requests
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, [erase_id.to_string().as_str(), export.as_str()]);
+    assert_eq!(requests[1]["kind"], "export");
+    assert_eq!(requests[1]["created_at"], "2027-01-15T08:00:00Z");
+    assert_eq!(requests[1]["finished_at"], serde_json::Value::Null);
+    assert_eq!(requests[1]["volumes"], serde_json::json!([]));
+
+    let (_, _, body) = call(&s.router, "GET", "/requests?limit=1", Some("s1")).await;
+    assert_eq!(
+        json(&body)["requests"].as_array().expect("requests").len(),
+        1
+    );
+    for uri in [
+        "/requests?limit=0",
+        "/requests?limit=101",
+        "/requests?limit=x",
+    ] {
+        let (status, _, body) = call(&s.router, "GET", uri, Some("s1")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(json(&body)["type"], "urn:tabula:problem:bad-request");
+    }
+    let (status, _, _) = call(&s.router, "GET", "/requests", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Refuses ticket minting and cancelling with the host's own answer, and records every
+/// operation it was asked about.
+#[derive(Default)]
+struct StepUpPolicy {
+    asked: Mutex<Vec<Operation>>,
+}
+
+#[async_trait]
+impl Authorize for StepUpPolicy {
+    async fn authorize(
+        &self,
+        caller: &Caller,
+        operation: Operation,
+        _: &Parts,
+    ) -> Result<(), Denied> {
+        assert_eq!(caller.subject.id(), "s1");
+        self.asked.lock().expect("lock").push(operation);
+        match operation {
+            Operation::MintTicket { .. } | Operation::CancelRequest(_) => Err(Denied::new((
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "application/problem+json")],
+                r#"{"type":"step_up_required"}"#,
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_hosts_authorization_refuses_with_its_own_answer() {
+    let policy = Arc::new(StepUpPolicy::default());
+    let s = setup_with(|api| api.with_authorize(policy.clone()));
+    let (status, _, body) = call(&s.router, "POST", "/exports", Some("s1")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = json(&body)["request"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let job = JobId::from_uuid(id.parse().expect("uuid"));
+    // While queued, so a cancel that slipped past the refusal would show.
+    let (status, _, _) = call(&s.router, "DELETE", &format!("/requests/{id}"), Some("s1")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, body) = call(&s.router, "GET", &format!("/requests/{id}"), Some("s1")).await;
+    assert_eq!(
+        json(&body)["status"],
+        "queued",
+        "the refused cancel changed nothing"
+    );
+    finish_export(&s, job, b"PK").await;
+
+    let (status, _, _) = call(&s.router, "GET", "/requests", Some("s1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let tickets = format!("/requests/{id}/volumes/1/tickets");
+    let (status, headers, body) = call(&s.router, "POST", &tickets, Some("s1")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(json(&body)["type"], "step_up_required");
+    let (status, _, _) = call(&s.router, "POST", &tickets, None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "authentication comes first"
+    );
+
+    assert_eq!(
+        *policy.asked.lock().expect("lock"),
+        [
+            Operation::RequestExport,
+            Operation::CancelRequest(job),
+            Operation::ReadRequest(job),
+            Operation::ListRequests,
+            Operation::MintTicket { job, volume: 1 },
+        ]
+    );
+}
+
+/// Pins the order: an anonymous request is answered `401` before its query or path is read, so
+/// a malformed one learns nothing and a host's refusal is never skipped for a well-formed one.
+#[tokio::test]
+async fn authentication_comes_before_any_validation() {
+    let s = setup();
+    for (method, uri) in [
+        ("GET", "/requests?limit=0"),
+        ("GET", "/requests?limit=x"),
+        ("GET", "/requests/not-a-uuid"),
+        ("DELETE", "/requests/not-a-uuid"),
+        ("POST", "/requests/not-a-uuid/volumes/1/tickets"),
+        (
+            "POST",
+            "/requests/00000000-0000-0000-0000-000000000000/volumes/x/tickets",
+        ),
+    ] {
+        let (status, _, _) = call(&s.router, method, uri, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+/// Pins the redaction: a host's refusal may set a cookie, and `Denied`'s `Debug` must not print it.
+#[test]
+fn a_refusal_debugs_without_its_headers() {
+    let denied = Denied::new((
+        StatusCode::FORBIDDEN,
+        [(header::SET_COOKIE, "session=secret-token")],
+        "refused",
+    ));
+    let shown = format!("{denied:?}");
+    assert!(shown.contains("403"), "{shown}");
+    assert!(!shown.contains("secret-token"), "{shown}");
+}
+
+#[derive(Default)]
+struct Recorder {
+    events: Mutex<Vec<RequestEvent>>,
+}
+
+#[async_trait]
+impl Audit for Recorder {
+    async fn record(&self, event: RequestEvent, _: &Parts) {
+        self.events.lock().expect("lock").push(event);
+    }
+}
+
+#[tokio::test]
+async fn every_change_is_reported_to_the_hosts_audit() {
+    let audit = Arc::new(Recorder::default());
+    let s = setup_with(|api| api.with_audit(audit.clone()));
+    let subject = SubjectRef::new("s1").expect("subject");
+    let (_, _, body) = call(&s.router, "POST", "/exports", Some("s1")).await;
+    let id = json(&body)["request"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let job = JobId::from_uuid(id.parse().expect("uuid"));
+    call(&s.router, "POST", "/exports", Some("s1")).await;
+    finish_export(&s, job, b"PK").await;
+    call(&s.router, "GET", &format!("/requests/{id}"), Some("s1")).await;
+    let (_, _, body) = call(
+        &s.router,
+        "POST",
+        &format!("/requests/{id}/volumes/1/tickets"),
+        Some("s1"),
+    )
+    .await;
+    let download = format!("/{}", json(&body)["download"].as_str().expect("download"));
+    let (status, _, _) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::OK);
+    call(&s.router, "GET", &download, None).await;
+    call(&s.router, "DELETE", &format!("/requests/{id}"), Some("s1")).await;
+
+    assert_eq!(
+        *audit.events.lock().expect("lock"),
+        [
+            RequestEvent::ExportRequested {
+                subject: subject.clone(),
+                job,
+                created: true,
+            },
+            RequestEvent::ExportRequested {
+                subject: subject.clone(),
+                job,
+                created: false,
+            },
+            RequestEvent::TicketMinted {
+                subject: subject.clone(),
+                job,
+                volume: 1,
+                expires_at: t0() + Duration::from_secs(300),
+            },
+            RequestEvent::Downloaded {
+                subject: subject.clone(),
+                job,
+                volume: 1,
+            },
+            RequestEvent::ExportCancelled { subject, job },
+        ],
+        "reads, a spent ticket and failures are not reported"
     );
 }

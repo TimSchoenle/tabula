@@ -100,7 +100,7 @@ pub use state::{TransitionError, job_transition, next_phase, task_transition};
 pub use store::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, FailureKind, Heartbeat,
     JobPart, JobRecord, JobStore, MAX_ERROR_BYTES, NewJob, NewTask, PartRecord, ReapReport, Settle,
-    StoreError, StoreTx, error_text,
+    StoreError, StoreTx, SubjectJob, error_text,
 };
 pub use ticket::{
     Deliverable, DownloadGrant, InvalidTicket, InvalidTicketDigest, MintOutcome, Minted,

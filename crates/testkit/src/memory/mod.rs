@@ -33,8 +33,9 @@ use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, DeadlineExtension,
     ExtendOutcome, ExtensionReason, FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord,
     JobStatus, JobStore, LeaseId, LedgerEntry, NewJob, PartRecord, Partition, ReapReport, Region,
-    Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase,
-    TaskStatus, TenantId, WorkerId, WorkerProfile, WrappedKey, check_extension, next_phase,
+    Settle, StoreError, StoreTx, SubjectIdentifiers, SubjectJob, SubjectRef, TaskClass, TaskId,
+    TaskPhase, TaskStatus, TenantId, WorkerId, WorkerProfile, WrappedKey, check_extension,
+    next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -1360,6 +1361,25 @@ impl JobStore for MemoryStore {
             .into_iter()
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .map(|(id, j)| j.record(*id))
+            .collect())
+    }
+
+    async fn subject_jobs(
+        &self,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<SubjectJob>, StoreError> {
+        let state = self.lock()?;
+        let mut jobs: Vec<_> = state.jobs.iter().filter(|(_, j)| j.is(subject)).collect();
+        jobs.sort_by_key(|(id, j)| std::cmp::Reverse((j.created_at, **id)));
+        Ok(jobs
+            .into_iter()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|(id, j)| SubjectJob {
+                record: j.record(*id),
+                created_at: j.created_at,
+                finished_at: j.finished_at,
+            })
             .collect())
     }
 }

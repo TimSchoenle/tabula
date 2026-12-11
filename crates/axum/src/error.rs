@@ -34,6 +34,10 @@ pub(crate) enum ApiError {
     NotCancellable,
     /// The store failed; logged where it happened.
     Unavailable,
+    /// The host's [`crate::Authorize`] refused, with its own answer.
+    Denied(crate::Denied),
+    /// A query parameter is out of range.
+    BadRequest(&'static str),
 }
 
 impl ApiError {
@@ -43,8 +47,11 @@ impl ApiError {
         Self::Unavailable
     }
 
-    const fn parts(&self) -> (StatusCode, &'static str, &'static str, Option<&'static str>) {
-        match self {
+    /// Status, kind, title and detail; `None` for a refusal, which carries its own response.
+    const fn parts(
+        &self,
+    ) -> Option<(StatusCode, &'static str, &'static str, Option<&'static str>)> {
+        Some(match self {
             Self::Unauthenticated => (
                 StatusCode::UNAUTHORIZED,
                 "unauthenticated",
@@ -70,13 +77,29 @@ impl ApiError {
                 "Temporarily unavailable",
                 Some("try again later"),
             ),
-        }
+            Self::BadRequest(detail) => (
+                StatusCode::BAD_REQUEST,
+                "bad-request",
+                "Bad request",
+                Some(*detail),
+            ),
+            Self::Denied(_) => return None,
+        })
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, kind, title, detail) = self.parts();
+        let Some((status, kind, title, detail)) = self.parts() else {
+            let mut response = match self {
+                Self::Denied(denied) => denied.0,
+                _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return response;
+        };
         let problem = Problem {
             kind: format!("urn:tabula:problem:{kind}"),
             title: title.to_owned(),

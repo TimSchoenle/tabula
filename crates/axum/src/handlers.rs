@@ -2,12 +2,13 @@
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
 use http::{HeaderValue, Method, StatusCode, header};
 use secrecy::ExposeSecret;
+use serde::Deserialize;
 use tabula_archive::Download;
 use tabula_core::{
     CreateOutcome, JobId, JobKind, JobRecord, JobStatus, Minted, NewJob, StoreError, SubjectRef,
@@ -19,7 +20,10 @@ use uuid::Uuid;
 use crate::RequestApi;
 use crate::auth::Caller;
 use crate::error::{ApiError, Problem};
-use crate::views::{ExportCreated, RequestView, TicketView, VolumeView};
+use crate::policy::{Operation, RequestEvent};
+use crate::views::{
+    ExportCreated, RequestList, RequestSummary, RequestView, TicketView, VolumeView,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -28,17 +32,27 @@ use crate::views::{ExportCreated, RequestView, TicketView, VolumeView};
         description = "A data subject's side of GDPR requests: request an export, follow it, \
                        mint download tickets and download. Every operation but the download \
                        acts for the caller the host authenticated; the download is authorised \
-                       by its ticket alone."
+                       by its ticket alone. The host may refuse any other operation with an \
+                       answer of its own, such as 403 when it wants a fresh sign-in."
     ),
     paths(
         request_export,
+        list_requests,
         request_status,
         cancel_request,
         mint_ticket,
         download,
         openapi_document
     ),
-    components(schemas(RequestView, VolumeView, ExportCreated, TicketView, Problem))
+    components(schemas(
+        RequestView,
+        RequestSummary,
+        RequestList,
+        VolumeView,
+        ExportCreated,
+        TicketView,
+        Problem
+    ))
 )]
 pub(crate) struct ApiDoc;
 
@@ -50,11 +64,33 @@ fn path<T>(extracted: Result<Path<T>, PathRejection>) -> Result<T, ApiError> {
         .map_err(|_| ApiError::NotFound)
 }
 
-async fn caller(api: &RequestApi, parts: &Parts) -> Result<Caller, ApiError> {
+/// The authenticated caller. Runs before any query or path is validated, so an anonymous
+/// request is answered `401` whatever else is wrong with it.
+async fn authenticate(api: &RequestApi, parts: &Parts) -> Result<Caller, ApiError> {
     api.auth
         .caller(parts)
         .await
         .map_err(|_| ApiError::Unauthenticated)
+}
+
+/// Asks the host's [`crate::Authorize`] whether `caller` may perform `operation`.
+async fn authorize(
+    api: &RequestApi,
+    caller: &Caller,
+    operation: Operation,
+    parts: &Parts,
+) -> Result<(), ApiError> {
+    api.authorize
+        .authorize(caller, operation, parts)
+        .await
+        .map_err(ApiError::Denied)
+}
+
+/// The authenticated caller, once the host let it perform `operation`.
+async fn caller(api: &RequestApi, parts: &Parts, operation: Operation) -> Result<Caller, ApiError> {
+    let caller = authenticate(api, parts).await?;
+    authorize(api, &caller, operation, parts).await?;
+    Ok(caller)
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -139,7 +175,7 @@ pub(crate) async fn request_export(
     State(api): State<RequestApi>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
-    let caller = caller(&api, &parts).await?;
+    let caller = caller(&api, &parts, Operation::RequestExport).await?;
     let now = api.clock.now();
     let id = JobId::new();
     let mut job = NewJob::new(
@@ -166,6 +202,16 @@ pub(crate) async fn request_export(
         CreateOutcome::Created => (id, true),
         CreateOutcome::Active(active) => (active, false),
     };
+    api.audit
+        .record(
+            RequestEvent::ExportRequested {
+                subject: caller.subject.clone(),
+                job,
+                created,
+            },
+            &parts,
+        )
+        .await;
     let record = owned_job(&api, job, &caller.subject).await?;
     let request = view(&api, record, &caller.subject).await?;
     let status = if created {
@@ -176,6 +222,64 @@ pub(crate) async fn request_export(
     Ok(no_store(
         (status, Json(ExportCreated { request, created })).into_response(),
     ))
+}
+
+/// Requests a listing returns when the query names no `limit`.
+const DEFAULT_LIST_LIMIT: u32 = 20;
+/// Most requests one listing returns.
+const MAX_LIST_LIMIT: u32 = 100;
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct ListParams {
+    /// How many requests to return: 1 to 100, 20 by default.
+    limit: Option<u32>,
+}
+
+/// The caller's requests, exports and erasures, newest first, with the volumes of finished
+/// exports that can still be downloaded. An erasure that finished has forgotten its subject and
+/// is no longer listed.
+#[utoipa::path(
+    get,
+    path = "/requests",
+    tag = "requests",
+    params(ListParams),
+    responses(
+        (status = 200, description = "The caller's requests.", body = RequestList),
+        (status = 400, description = "`limit` is not 1 to 100.", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 401, description = "Not authenticated.", body = Problem,
+         content_type = "application/problem+json"),
+        (status = 503, description = "The store is unavailable.", body = Problem,
+         content_type = "application/problem+json"),
+    )
+)]
+pub(crate) async fn list_requests(
+    State(api): State<RequestApi>,
+    params: Result<Query<ListParams>, QueryRejection>,
+    parts: Parts,
+) -> Result<Response, ApiError> {
+    const OUT_OF_RANGE: &str = "limit is 1 to 100";
+    let caller = caller(&api, &parts, Operation::ListRequests).await?;
+    let Query(params) = params.map_err(|_| ApiError::BadRequest(OUT_OF_RANGE))?;
+    let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT);
+    if !(1..=MAX_LIST_LIMIT).contains(&limit) {
+        return Err(ApiError::BadRequest(OUT_OF_RANGE));
+    }
+    let jobs = api
+        .jobs
+        .subject_jobs(&caller.subject, limit)
+        .await
+        .map_err(|err| ApiError::store(&err))?;
+    let mut requests = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        requests.push(RequestSummary {
+            request: view(&api, job.record, &caller.subject).await?,
+            created_at: job.created_at,
+            finished_at: job.finished_at,
+        });
+    }
+    Ok(no_store(Json(RequestList { requests }).into_response()))
 }
 
 /// One of the caller's requests, export or erasure, with the volumes of a finished export that
@@ -200,9 +304,10 @@ pub(crate) async fn request_status(
     job: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
-    let job = path(job)?;
-    let caller = caller(&api, &parts).await?;
-    let record = owned_job(&api, job_id(&job)?, &caller.subject).await?;
+    let caller = authenticate(&api, &parts).await?;
+    let job = job_id(&path(job)?)?;
+    authorize(&api, &caller, Operation::ReadRequest(job), &parts).await?;
+    let record = owned_job(&api, job, &caller.subject).await?;
     let request = view(&api, record, &caller.subject).await?;
     Ok(no_store(Json(request).into_response()))
 }
@@ -230,14 +335,26 @@ pub(crate) async fn cancel_request(
     job: Result<Path<String>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
-    let job = path(job)?;
-    let caller = caller(&api, &parts).await?;
-    let record = owned_job(&api, job_id(&job)?, &caller.subject).await?;
+    let caller = authenticate(&api, &parts).await?;
+    let job = job_id(&path(job)?)?;
+    authorize(&api, &caller, Operation::CancelRequest(job), &parts).await?;
+    let record = owned_job(&api, job, &caller.subject).await?;
     if record.kind == JobKind::Erase {
         return Err(ApiError::NotCancellable);
     }
     match api.jobs.cancel_job(record.id, api.clock.now()).await {
-        Ok(()) => Ok(no_store(StatusCode::NO_CONTENT.into_response())),
+        Ok(()) => {
+            api.audit
+                .record(
+                    RequestEvent::ExportCancelled {
+                        subject: caller.subject,
+                        job,
+                    },
+                    &parts,
+                )
+                .await;
+            Ok(no_store(StatusCode::NO_CONTENT.into_response()))
+        }
         Err(StoreError::NotCancellable(_)) => Err(ApiError::NotCancellable),
         Err(StoreError::JobNotFound(_)) => Err(ApiError::NotFound),
         Err(err) => Err(ApiError::store(&err)),
@@ -271,10 +388,11 @@ pub(crate) async fn mint_ticket(
     params: Result<Path<(String, String)>, PathRejection>,
     parts: Parts,
 ) -> Result<Response, ApiError> {
+    let caller = authenticate(&api, &parts).await?;
     let (job, volume) = path(params)?;
-    let caller = caller(&api, &parts).await?;
     let job = job_id(&job)?;
     let volume: u32 = volume.parse().map_err(|_| ApiError::NotFound)?;
+    authorize(&api, &caller, Operation::MintTicket { job, volume }, &parts).await?;
     let now = api.clock.now();
     let ttl = api.policy.ticket_ttl;
     let minted = api
@@ -301,6 +419,17 @@ pub(crate) async fn mint_ticket(
         ticket: ticket.expose().to_owned(),
         expires_at: now + ttl,
     };
+    api.audit
+        .record(
+            RequestEvent::TicketMinted {
+                subject: caller.subject,
+                job,
+                volume,
+                expires_at: view.expires_at,
+            },
+            &parts,
+        )
+        .await;
     Ok(no_store((StatusCode::CREATED, Json(view)).into_response()))
 }
 
@@ -327,6 +456,7 @@ pub(crate) async fn download(
     State(api): State<RequestApi>,
     method: Method,
     ticket: Result<Path<String>, PathRejection>,
+    parts: Parts,
 ) -> Result<Response, ApiError> {
     if method == Method::HEAD {
         let mut refused = StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -357,6 +487,16 @@ pub(crate) async fn download(
             return Err(ApiError::Unavailable);
         }
     };
+    api.audit
+        .record(
+            RequestEvent::Downloaded {
+                subject: grant.subject.clone(),
+                job: grant.job,
+                volume: grant.volume,
+            },
+            &parts,
+        )
+        .await;
     let mut response = match download {
         Download::Redirect { url } => {
             let location = HeaderValue::from_str(url.expose_secret()).map_err(|_| {
