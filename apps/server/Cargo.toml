@@ -55,7 +55,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 uuid = "1"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = "=3.27.0"
 terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.0", default-features = false, features = ["loader", "schema-cli", "testing"] }
 
 [lints.rust]
