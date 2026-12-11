@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.0](https://github.com/TimSchoenle/tabula/compare/v1.0.0...v1.1.0) (2026-12-11)
+
+
+### Features
+
+* **axum:** list a caller's requests and add authorize and audit hooks ([#79](https://github.com/TimSchoenle/tabula/issues/79)) ([54132fe](https://github.com/TimSchoenle/tabula/commit/54132fe2fc5d0af45734bf4c7a64c29aca9f3024))
+
+
+### Dependencies
+
+* **deps:** pin dependencies ([#74](https://github.com/TimSchoenle/tabula/issues/74)) ([bbc4ccb](https://github.com/TimSchoenle/tabula/commit/bbc4ccbd4e9a431d9540f28a545085e5114ef90a))
+* **deps:** update rust crate base64 to 0.23 ([#76](https://github.com/TimSchoenle/tabula/issues/76)) ([9ffd03a](https://github.com/TimSchoenle/tabula/commit/9ffd03aa5d7f050015aeac3633627e06d91a1cde))
+
 ## 1.0.0 (2026-12-10)
 
 
