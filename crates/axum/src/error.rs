@@ -38,6 +38,11 @@ pub(crate) enum ApiError {
     Denied(crate::Denied),
     /// A query parameter is out of range.
     BadRequest(&'static str),
+    /// A `Range` that starts past the end of a volume of `size` bytes.
+    RangeNotSatisfiable {
+        /// The volume's size.
+        size: u64,
+    },
 }
 
 impl ApiError {
@@ -83,6 +88,12 @@ impl ApiError {
                 "Bad request",
                 Some(*detail),
             ),
+            Self::RangeNotSatisfiable { .. } => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "range-not-satisfiable",
+                "Range not satisfiable",
+                Some("the range starts past the end of the volume"),
+            ),
             Self::Denied(_) => return None,
         })
     }
@@ -100,6 +111,10 @@ impl IntoResponse for ApiError {
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return response;
         };
+        let range_size = match self {
+            Self::RangeNotSatisfiable { size } => Some(size),
+            _ => None,
+        };
         let problem = Problem {
             kind: format!("urn:tabula:problem:{kind}"),
             title: title.to_owned(),
@@ -113,6 +128,12 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("application/problem+json"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(size) = range_size {
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(range) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                headers.insert(header::CONTENT_RANGE, range);
+            }
+        }
         response
     }
 }

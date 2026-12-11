@@ -76,6 +76,9 @@ and the database. Either reads everything the process can, by design.
 
 - Tickets are single-use, short-lived, random, and stored only as a digest (optionally an HMAC
   under a server secret, so a database reader cannot test guesses offline).
+- `tabula-axum` asks the host's `Authorize` about the ticket's subject after redemption, so an
+  account suspended after minting cannot spend its ticket. A host without `Authorize` allows
+  every download; one that ends sessions should also call `TicketStore::void_tickets`.
 - A presigned URL cannot be made single-use. It is minted per authorised download, returned as a
   `SecretString`, and lives minutes (`DeliveryChannel::PresignedRedirect`, 5 by default, at most
   an hour). Anyone who sees it in that window can fetch the blob as often as they like. Only AES

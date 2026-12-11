@@ -29,6 +29,15 @@ pub enum Operation {
         /// The volume's number.
         volume: u32,
     },
+    /// `GET /downloads/{ticket}`, asked once the ticket is redeemed and before the volume is
+    /// opened. The caller is the ticket's subject, with no region: no [`crate::Authenticate`]
+    /// runs for a download. A refusal gives the download back and answers the host's response.
+    Download {
+        /// The export.
+        job: JobId,
+        /// The volume's number.
+        volume: u32,
+    },
 }
 
 /// The host's refusal of an operation, answered as it is with `Cache-Control: no-store` added.
@@ -55,8 +64,9 @@ impl Denied {
 /// changes anything.
 ///
 /// A job named in the operation is the one in the path: it may not exist or belong to another
-/// subject, which the router checks afterwards and answers with `404`. Downloads are not asked
-/// about: the ticket alone authorises them, and it was minted under this check.
+/// subject, which the router checks afterwards and answers with `404`. A download is asked about
+/// as [`Operation::Download`] once its ticket is redeemed, so a host can refuse a subject whose
+/// account was suspended after the ticket was minted.
 #[async_trait]
 pub trait Authorize: Send + Sync {
     /// Lets `caller` perform `operation`, or refuses it.

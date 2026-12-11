@@ -12,7 +12,7 @@ use tabula_core::{
 
 use crate::assemble::{ArchiveConfig, volume_file_name};
 use crate::metrics::DOWNLOADS;
-use crate::seal::{OpenError, SealedVolume, open_volume};
+use crate::seal::{OpenError, SealedVolume, open_volume, open_volume_range};
 
 /// How long a redirect URL stays valid unless configured otherwise.
 pub const DEFAULT_REDIRECT_TTL: Duration = Duration::from_mins(5);
@@ -231,6 +231,67 @@ impl Delivery {
         Ok(Download::Stream {
             body: checked_len(body, grant.bytes),
             bytes: grant.bytes,
+            file_name,
+        })
+    }
+
+    /// Hands over bytes `start..end` of the volume `grant` names, for a resumed download: the
+    /// same redirect as [`open`](Self::open) for a volume it would redirect, where the subject's
+    /// client asks the store for the range itself, and a stream of just those bytes otherwise.
+    /// `end` past the volume is clamped to it.
+    ///
+    /// The redemption already counted the download. When this fails, give it back with
+    /// [`TicketStore::refund_download`](tabula_core::TicketStore::refund_download).
+    ///
+    /// # Errors
+    /// As [`open`](Self::open); also [`OpenError::Tampered`] for an empty range.
+    pub async fn open_range(
+        &self,
+        blobs: &BlobStores,
+        keys: &dyn KeyProvider,
+        grant: &DownloadGrant,
+        start: u64,
+        end: u64,
+    ) -> Result<Download, OpenError> {
+        let end = end.min(grant.bytes);
+        if start >= end {
+            return Err(OpenError::Tampered);
+        }
+        let store = blobs.get(&grant.store)?;
+        let file_name = volume_file_name(&self.prefix, grant.job, grant.volume);
+        if grant.format != DeliveryFormat::AesZip {
+            let sealed = SealedVolume {
+                artifact: grant.artifact,
+                volume: grant.volume,
+                blob_key: grant.blob_key.clone(),
+                wrapped_key: grant.wrapped_key.clone(),
+                bytes: grant.bytes,
+            };
+            let body = open_volume_range(store, keys, &sealed, start, end).await?;
+            return Ok(Download::Stream {
+                body,
+                bytes: end - start,
+                file_name,
+            });
+        }
+        if matches!(self.channel, DeliveryChannel::PresignedRedirect { .. })
+            && store.presigner().is_some()
+        {
+            return self.open(blobs, keys, grant).await;
+        }
+        let key = BlobKey::new(grant.blob_key.clone()).map_err(BlobError::from)?;
+        let meta = store
+            .head(&key)
+            .await?
+            .ok_or_else(|| BlobError::NotFound(grant.blob_key.clone()))?;
+        if meta.bytes != grant.bytes {
+            return Err(OpenError::Tampered);
+        }
+        let body = store.get_range(&key, start, end).await?;
+        crate::metrics::counter!(DOWNLOADS, "kind" => "range").increment(1);
+        Ok(Download::Stream {
+            body: checked_len(body, end - start),
+            bytes: end - start,
             file_name,
         })
     }
@@ -582,6 +643,96 @@ mod tests {
             panic!("a stream expected");
         };
         assert_eq!(collect(body).await.expect("body"), b"plain archive");
+    }
+
+    /// A range of a streamed AES ZIP or a sealed volume is just those bytes; a volume that would
+    /// be redirected still is, and the subject's client asks the store for the range.
+    #[tokio::test]
+    async fn a_range_streams_only_its_bytes_unless_redirected() {
+        let dir = Dir::new();
+        let blobs = stores(&dir);
+        let keys = ring("k1", &[("k1", 1)]);
+        let data = b"PK-zip-bytes".to_vec();
+        let bytes = put(&blobs, "plain", "old/volume-001.zip", data.clone()).await;
+        put(&blobs, "bucket", "new/volume-001.zip", data.clone()).await;
+        let redirect =
+            Delivery::new(REDIRECT, &config(DeliveryFormat::AesZip), &blobs).expect("delivery");
+        let stream = Delivery::new(
+            DeliveryChannel::HostStream,
+            &config(DeliveryFormat::AesZip),
+            &blobs,
+        )
+        .expect("delivery");
+
+        let plain = grant("plain", "old/volume-001.zip", DeliveryFormat::AesZip, bytes);
+        let Download::Stream {
+            body, bytes: size, ..
+        } = redirect
+            .open_range(&blobs, &keys, &plain, 3, 6)
+            .await
+            .expect("open")
+        else {
+            panic!("a stream expected from a store that cannot presign");
+        };
+        assert_eq!(size, 3);
+        assert_eq!(collect(body).await.expect("body"), b"zip");
+        let Download::Stream {
+            body, bytes: size, ..
+        } = stream
+            .open_range(&blobs, &keys, &plain, 9, 500)
+            .await
+            .expect("open")
+        else {
+            panic!("a stream expected");
+        };
+        assert_eq!(size, 3, "the end is clamped to the volume");
+        assert_eq!(collect(body).await.expect("body"), b"tes");
+        assert!(matches!(
+            stream
+                .open_range(&blobs, &keys, &plain, bytes, bytes + 1)
+                .await,
+            Err(OpenError::Tampered)
+        ));
+
+        let signed = grant(
+            "bucket",
+            "new/volume-001.zip",
+            DeliveryFormat::AesZip,
+            bytes,
+        );
+        assert!(matches!(
+            redirect.open_range(&blobs, &keys, &signed, 3, 6).await,
+            Ok(Download::Redirect { .. })
+        ));
+
+        let artifact = ArtifactId::new();
+        let data_key = generate_data_key();
+        let mut cipher = Sealer::new(&data_key, artifact, 1).expect("sealer");
+        let mut sealed_body = Vec::new();
+        cipher
+            .push(b"plain archive", &mut sealed_body)
+            .expect("push");
+        cipher.finish(&mut sealed_body).expect("finish");
+        put(&blobs, "bucket", "jobs/j/volume-001.zip.enc", sealed_body).await;
+        let mut sealed = grant(
+            "bucket",
+            "jobs/j/volume-001.zip.enc",
+            DeliveryFormat::Sealed,
+            13,
+        );
+        sealed.artifact = artifact;
+        sealed.wrapped_key = keys.wrap(&data_key, &context(artifact, 1)).expect("wrap");
+        let Download::Stream {
+            body, bytes: size, ..
+        } = redirect
+            .open_range(&blobs, &keys, &sealed, 6, 13)
+            .await
+            .expect("open")
+        else {
+            panic!("a sealed volume is streamed");
+        };
+        assert_eq!(size, 7);
+        assert_eq!(collect(body).await.expect("body"), b"archive");
     }
 
     #[tokio::test]

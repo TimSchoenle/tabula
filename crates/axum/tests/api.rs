@@ -106,9 +106,22 @@ async fn call(
     uri: &str,
     subject: Option<&str>,
 ) -> (StatusCode, http::HeaderMap, Bytes) {
+    call_with(router, method, uri, subject, &[]).await
+}
+
+async fn call_with(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    subject: Option<&str>,
+    extra: &[(header::HeaderName, &str)],
+) -> (StatusCode, http::HeaderMap, Bytes) {
     let mut request = Request::builder().method(method).uri(uri);
     if let Some(subject) = subject {
         request = request.header("x-subject", subject);
+    }
+    for (name, value) in extra {
+        request = request.header(name, *value);
     }
     let response = router
         .clone()
@@ -303,6 +316,9 @@ async fn a_ticket_downloads_a_volume_once() {
     assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
     assert_eq!(headers[header::CONTENT_LENGTH], "19");
     assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(headers["content-digest"], ZERO_DIGEST);
+    assert_eq!(headers["repr-digest"], ZERO_DIGEST);
     assert!(
         headers[header::CONTENT_DISPOSITION]
             .to_str()
@@ -607,5 +623,163 @@ async fn every_change_is_reported_to_the_hosts_audit() {
             RequestEvent::ExportCancelled { subject, job },
         ],
         "reads, a spent ticket and failures are not reported"
+    );
+}
+
+/// The RFC 9530 field for the sha256 `finish_export` records: 32 zero bytes.
+const ZERO_DIGEST: &str = "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:";
+
+/// Requests an export for `s1`, finishes it with `content`, and returns the export's id and the
+/// path its tickets are minted at.
+async fn finished(s: &Setup, content: &'static [u8]) -> (JobId, String) {
+    let (_, _, body) = call(&s.router, "POST", "/exports", Some("s1")).await;
+    let id = json(&body)["request"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let job = JobId::from_uuid(id.parse().expect("uuid"));
+    finish_export(s, job, content).await;
+    (job, format!("/requests/{id}/volumes/1/tickets"))
+}
+
+/// A fresh ticket's download path.
+async fn ticket(s: &Setup, tickets: &str) -> String {
+    let (status, _, body) = call(&s.router, "POST", tickets, Some("s1")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    format!("/{}", json(&body)["download"].as_str().expect("download"))
+}
+
+#[tokio::test]
+async fn a_range_resumes_a_download_with_206() {
+    let s = setup();
+    let (_, tickets) = finished(&s, b"PK-not-really-a-zip").await;
+    let download = ticket(&s, &tickets).await;
+    let (status, headers, body) = call_with(
+        &s.router,
+        "GET",
+        &download,
+        None,
+        &[(header::RANGE, "bytes=3-6")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&body[..], b"not-");
+    assert_eq!(headers[header::CONTENT_LENGTH], "4");
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 3-6/19");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(headers["repr-digest"], ZERO_DIGEST);
+    assert!(
+        headers.get("content-digest").is_none(),
+        "a range is not the whole volume"
+    );
+    let (status, _, _) = call(&s.router, "POST", &tickets, Some("s1")).await;
+    assert_eq!(status, StatusCode::GONE, "the range counted the download");
+}
+
+#[tokio::test]
+async fn several_ranges_get_the_whole_volume() {
+    let s = setup();
+    let (_, tickets) = finished(&s, b"PK-not-really-a-zip").await;
+    let download = ticket(&s, &tickets).await;
+    let (status, headers, body) = call_with(
+        &s.router,
+        "GET",
+        &download,
+        None,
+        &[(header::RANGE, "bytes=0-1,5-9")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"PK-not-really-a-zip");
+    assert!(headers.get(header::CONTENT_RANGE).is_none());
+}
+
+/// Pins the refund: a range past the end delivers nothing, so it must not use up the volume's
+/// only download.
+#[tokio::test]
+async fn a_range_past_the_end_answers_416_and_costs_no_download() {
+    let s = setup();
+    let (_, tickets) = finished(&s, b"PK-not-really-a-zip").await;
+    let download = ticket(&s, &tickets).await;
+    let (status, headers, body) = call_with(
+        &s.router,
+        "GET",
+        &download,
+        None,
+        &[(header::RANGE, "bytes=19-")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes */19");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        json(&body)["type"],
+        "urn:tabula:problem:range-not-satisfiable"
+    );
+    let (status, _, _) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the ticket is spent");
+    let download = ticket(&s, &tickets).await;
+    let (status, _, body) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"PK-not-really-a-zip");
+}
+
+/// Refuses every download, and records what it was asked about.
+#[derive(Default)]
+struct SuspendedPolicy {
+    asked: Mutex<Vec<Operation>>,
+}
+
+#[async_trait]
+impl Authorize for SuspendedPolicy {
+    async fn authorize(
+        &self,
+        caller: &Caller,
+        operation: Operation,
+        _: &Parts,
+    ) -> Result<(), Denied> {
+        assert_eq!(caller.subject.id(), "s1");
+        self.asked.lock().expect("lock").push(operation);
+        match operation {
+            Operation::Download { .. } => Err(Denied::new((
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "application/problem+json")],
+                r#"{"type":"account_suspended"}"#,
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Pins the download-time check: a ticket minted before the account was suspended used to stay
+/// spendable, because the download asked the host nothing. The refusal also gives the download
+/// back, and an unknown ticket is refused before the host is asked.
+#[tokio::test]
+async fn the_host_can_refuse_a_ticket_at_download_time() {
+    let policy = Arc::new(SuspendedPolicy::default());
+    let s = setup_with(|api| api.with_authorize(policy.clone()));
+    let (job, tickets) = finished(&s, b"PK").await;
+    let (status, _, _) = call(&s.router, "GET", "/downloads/garbage", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    policy.asked.lock().expect("lock").clear();
+
+    let download = ticket(&s, &tickets).await;
+    let (status, headers, body) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(json(&body)["type"], "account_suspended");
+    let (status, _, _) = call(&s.router, "POST", &tickets, Some("s1")).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the refused download was given back"
+    );
+    assert_eq!(
+        *policy.asked.lock().expect("lock"),
+        [
+            Operation::MintTicket { job, volume: 1 },
+            Operation::Download { job, volume: 1 },
+            Operation::MintTicket { job, volume: 1 },
+        ]
     );
 }
