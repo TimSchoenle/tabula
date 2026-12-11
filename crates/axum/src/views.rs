@@ -27,6 +27,9 @@ pub struct RequestView {
     pub tasks_total: u64,
     /// The volumes of a finished export that can still be downloaded.
     pub volumes: Vec<VolumeView>,
+    /// Why a failed request failed, when the host shows it (`RequestPolicy::expose_failure_reason`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One of the caller's requests in a listing: the request, and when it started and ended.
@@ -62,6 +65,22 @@ pub struct VolumeView {
     pub volume: u32,
     /// `sealed`, opened by this service only, or `aes_zip`, a password-protected ZIP.
     pub format: &'static str,
+    /// Size of the archive, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Lowercase hex sha256 of the archive, as the download's `Repr-Digest` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// When it stops being downloadable.
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<OffsetDateTime>,
+    /// Downloads left before it is used up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads_left: Option<u32>,
 }
 
 /// The answer to an export request.

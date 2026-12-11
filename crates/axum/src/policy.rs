@@ -20,7 +20,7 @@ pub enum Operation {
     ListRequests,
     /// `GET /requests/{job}`.
     ReadRequest(JobId),
-    /// `DELETE /requests/{job}`.
+    /// `DELETE /requests/{job}`: cancels an export, or purges the volumes of one that ended.
     CancelRequest(JobId),
     /// `POST /requests/{job}/volumes/{volume}/tickets`.
     MintTicket {
@@ -130,6 +130,16 @@ pub enum RequestEvent {
         job: JobId,
         /// The volume's number.
         volume: u32,
+    },
+    /// The volumes of an ended export were purged at the subject's request, after its
+    /// [`ExportCancelled`](Self::ExportCancelled).
+    VolumesPurged {
+        /// The subject.
+        subject: SubjectRef,
+        /// The export.
+        job: JobId,
+        /// How many volumes were purged; at least one.
+        volumes: u64,
     },
 }
 

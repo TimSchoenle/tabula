@@ -20,9 +20,9 @@ use tabula_axum::{
     RequestEvent, RequestPolicy, Stores, Unauthenticated,
 };
 use tabula_core::{
-    ArtifactId, BlobKey, BlobStore, BlobStores, Clock, Completion, DeliveryFormat, JobId, JobKind,
-    JobStore, NewArtifact, NewJob, Settle, StoreId, SubjectRef, TaskClass, TaskPhase, TicketHasher,
-    TicketScheme, WorkerId, WorkerProfile, WrappedKey,
+    ArtifactId, BlobKey, BlobStore, BlobStores, Clock, Completion, DeliveryFormat, FailureKind,
+    JobId, JobKind, JobStore, NewArtifact, NewJob, Settle, StoreId, SubjectRef, TaskClass,
+    TaskPhase, TicketHasher, TicketScheme, WorkerId, WorkerProfile, WrappedKey,
 };
 use tabula_testkit::memory::{MemoryBlobStore, MemoryStore};
 use time::OffsetDateTime;
@@ -282,8 +282,16 @@ async fn a_ticket_downloads_a_volume_once() {
     assert_eq!(request["status"], "succeeded");
     assert_eq!(
         request["volumes"],
-        serde_json::json!([{ "volume": 1, "format": "aes_zip" }])
+        serde_json::json!([{
+            "volume": 1,
+            "format": "aes_zip",
+            "bytes": 19,
+            "sha256": "0".repeat(64),
+            "expires_at": "2027-01-15T09:00:00Z",
+            "downloads_left": 1,
+        }])
     );
+    assert!(request.get("error").is_none());
 
     let tickets = format!("/requests/{id}/volumes/1/tickets");
     let (status, _, _) = call(&s.router, "POST", &tickets, Some("s2")).await;
@@ -624,7 +632,15 @@ async fn every_change_is_reported_to_the_hosts_audit() {
                 job,
                 volume: 1,
             },
-            RequestEvent::ExportCancelled { subject, job },
+            RequestEvent::ExportCancelled {
+                subject: subject.clone(),
+                job,
+            },
+            RequestEvent::VolumesPurged {
+                subject,
+                job,
+                volumes: 1,
+            },
         ],
         "reads, a spent ticket and failures are not reported"
     );
@@ -790,6 +806,75 @@ async fn the_host_can_refuse_a_ticket_at_download_time() {
             Operation::MintTicket { job, volume: 1 },
         ]
     );
+}
+
+/// Pins the early purge: cancelling an export that already ended used to change nothing, so a
+/// subject could not withdraw an archive before it expired.
+#[tokio::test]
+async fn cancelling_an_ended_export_purges_its_volumes() {
+    let s = setup();
+    let (job, tickets) = finished(&s, b"PK-not-really-a-zip").await;
+    let download = ticket(&s, &tickets).await;
+    let request = format!("/requests/{}", job.as_uuid());
+    let (status, headers, _) = call(&s.router, "DELETE", &request, Some("s1")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let (_, _, body) = call(&s.router, "GET", &request, Some("s1")).await;
+    let view = json(&body);
+    assert_eq!(view["status"], "succeeded");
+    assert_eq!(view["volumes"], serde_json::json!([]));
+    let (status, _, _) = call(&s.router, "GET", &download, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the purge spent the ticket");
+    let (status, _, _) = call(&s.router, "POST", &tickets, Some("s1")).await;
+    assert_eq!(status, StatusCode::GONE);
+}
+
+/// Fails `job`'s plan task permanently with `message`.
+async fn fail_export(s: &Setup, message: &str) {
+    let worker = WorkerId::new("test").expect("worker");
+    let profile = WorkerProfile::new(vec![class()], NonZeroU32::MIN, 10, Duration::from_secs(10));
+    let plan = s
+        .store
+        .claim(&worker, &profile, t0())
+        .await
+        .expect("claim")
+        .expect("a task");
+    let settled = s
+        .store
+        .fail(
+            plan.id,
+            plan.lease,
+            FailureKind::Permanent,
+            message,
+            None,
+            t0(),
+        )
+        .await
+        .expect("fail");
+    assert_eq!(settled, Settle::Applied);
+}
+
+#[tokio::test]
+async fn a_failure_reason_is_shown_only_when_the_policy_says_so() {
+    for expose in [false, true] {
+        let mut policy = RequestPolicy::new(class());
+        policy.expose_failure_reason = expose;
+        let s = setup_using(policy, |api| api);
+        let (_, _, body) = call(&s.router, "POST", "/exports", Some("s1")).await;
+        let id = json(&body)["request"]["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        fail_export(&s, "section reading: timed out").await;
+        let (_, _, body) = call(&s.router, "GET", &format!("/requests/{id}"), Some("s1")).await;
+        let view = json(&body);
+        assert_eq!(view["status"], "failed");
+        if expose {
+            assert_eq!(view["error"], "section reading: timed out");
+        } else {
+            assert!(view.get("error").is_none(), "the reason leaked: {view}");
+        }
+    }
 }
 
 /// Refuses every operation it does not know, as a policy written for 1.1 may.

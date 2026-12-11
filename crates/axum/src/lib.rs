@@ -61,6 +61,9 @@ pub struct RequestPolicy {
     pub statutory_deadline: bool,
     /// How long a minted ticket can be redeemed: 5 minutes by default, at most an hour.
     pub ticket_ttl: Duration,
+    /// Show a failed request's error text to its subject, as `error`. Off by default: the text
+    /// is whatever a section or the host recorded (up to 1 KiB) and may name internals.
+    pub expose_failure_reason: bool,
     /// How long the host's [`Authorize`] may take to answer about a download before the download
     /// is given back and answered `503`: 10 seconds by default, at most
     /// [`MAX_DOWNLOAD_CHECK_TIMEOUT`].
@@ -72,7 +75,8 @@ pub struct RequestPolicy {
 
 impl RequestPolicy {
     /// A policy running singleton tasks in `singleton_class`, with 5 attempts, priority 0, the
-    /// statutory deadline, 5-minute tickets and 10 seconds for the host's download check.
+    /// statutory deadline, 5-minute tickets, failure reasons kept from the subject and 10
+    /// seconds for the host's download check.
     #[must_use]
     pub const fn new(singleton_class: TaskClass) -> Self {
         Self {
@@ -81,6 +85,7 @@ impl RequestPolicy {
             priority: 0,
             statutory_deadline: true,
             ticket_ttl: Duration::from_mins(5),
+            expose_failure_reason: false,
             download_check_timeout: Duration::from_secs(10),
         }
     }

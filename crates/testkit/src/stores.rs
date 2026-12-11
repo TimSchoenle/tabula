@@ -39,7 +39,7 @@ use tabula_core::{
 };
 use tabula_core::{
     Deliverable, DeliveryFormat, MintOutcome, NewArtifact, NewTask, PartRecord, Partition, StoreId,
-    TaskId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
+    TaskId, TicketDigest, TicketStore, VolumeDetails, VolumeRef, WrappedKey,
 };
 use tabula_core::{EndpointCursor, EndpointId, EventOutbox, FailureKind, OutboxEvent, PurgeReason};
 use tabula_core::{Exemption, HoldBasis, HoldId, LeaseId, LegalHoldStore, NewHold};
@@ -1082,6 +1082,90 @@ where
         .expect("claim purges");
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].store, store_id("bucket"));
+}
+
+/// A downloadable volume's details are the recorded ones, with the downloads a redemption used
+/// taken off; another subject sees none.
+pub async fn a_volume_shows_its_details<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + TicketStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let job = assemble.job_id;
+    let done = Completion {
+        artifacts: vec![volume(job, "bucket")],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    let mut expected = VolumeDetails::new(1, DeliveryFormat::Sealed);
+    expected.bytes = Some(1);
+    expected.sha256 = Some("0".repeat(64));
+    expected.expires_at = Some(t0() + Duration::from_secs(3600));
+    expected.downloads_left = Some(3);
+    let details = store
+        .volume_details(job, &subject("s"), t0())
+        .await
+        .expect("details");
+    assert_eq!(details, [expected.clone()]);
+    download(store, job, '3', t0()).await;
+    expected.downloads_left = Some(2);
+    let details = store
+        .volume_details(job, &subject("s"), t0())
+        .await
+        .expect("details");
+    assert_eq!(details, [expected]);
+    let others = store
+        .volume_details(job, &subject("other"), t0())
+        .await
+        .expect("details");
+    assert_eq!(
+        others,
+        Vec::<VolumeDetails>::new(),
+        "another subject's volumes were listed"
+    );
+}
+
+/// Purging an ended export's volumes drops them from the downloadable list, spends their
+/// tickets, and counts each once.
+pub async fn purged_volumes_are_no_longer_offered<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + TicketStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "fast-disk").await;
+    let job = assemble.job_id;
+    let done = Completion {
+        artifacts: vec![volume(job, "bucket")],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    let digest = TicketDigest::new("2".repeat(64)).expect("a valid digest");
+    let minted = store
+        .mint_ticket(
+            job,
+            1,
+            &subject("s"),
+            &digest,
+            Duration::from_secs(60),
+            t0(),
+        )
+        .await
+        .expect("mint");
+    assert_eq!(minted, MintOutcome::Minted);
+    assert_eq!(store.purge_volumes(job, t0()).await.expect("purge"), 1);
+    assert_eq!(store.purge_volumes(job, t0()).await.expect("purge"), 0);
+    let left = store
+        .volume_details(job, &subject("s"), t0())
+        .await
+        .expect("details");
+    assert_eq!(left, Vec::<VolumeDetails>::new());
+    assert!(
+        store
+            .redeem_ticket(&digest, t0())
+            .await
+            .expect("redeem")
+            .is_none(),
+        "a ticket outlived the purge"
+    );
 }
 
 /// An ended job is pruned only once its blob sweeps are done and none of its artifacts still has
@@ -2747,7 +2831,9 @@ macro_rules! blob_record_conformance {
             an_artifact_keeps_its_format_and_offers_its_key,
             ended_jobs_are_pruned_once_swept_and_purged,
             a_failed_erasure_is_never_pruned,
-            orphans_are_judged_per_store
+            orphans_are_judged_per_store,
+            a_volume_shows_its_details,
+            purged_volumes_are_no_longer_offered
         );
     };
 }

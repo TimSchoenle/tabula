@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use tabula_core::{
     ArtifactId, ArtifactStore, BLOB_SWEEPS, Deliverable, DeliveryFormat, DownloadGrant, JobId,
     JobStatus, MintOutcome, NewArtifact, OrphanLock, PurgeClaim, PurgeReason, StoreError, StoreId,
-    SubjectRef, TaskPhase, TaskStatus, TenantId, TicketDigest, TicketStore, VolumeRef, WrappedKey,
+    SubjectRef, TaskPhase, TaskStatus, TenantId, TicketDigest, TicketStore, VolumeDetails,
+    VolumeRef, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -297,6 +298,37 @@ impl TicketStore for MemoryStore {
             artifact.downloads -= 1;
         }
         Ok(())
+    }
+
+    async fn volume_details(
+        &self,
+        job: JobId,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<VolumeDetails>, StoreError> {
+        let state = self.lock()?;
+        if !state.jobs.get(&job).is_some_and(|j| j.is(subject)) {
+            return Ok(Vec::new());
+        }
+        let mut volumes: Vec<VolumeDetails> = state
+            .artifacts
+            .values()
+            .filter(|a| a.job == job && a.available(now))
+            .map(|a| {
+                let mut details = VolumeDetails::new(a.volume, a.format);
+                details.bytes = Some(a.bytes);
+                details.sha256 = Some(a.sha256.clone());
+                details.expires_at = Some(a.expires_at);
+                details.downloads_left = Some(a.max_downloads.saturating_sub(a.downloads));
+                details
+            })
+            .collect();
+        volumes.sort_by_key(|d| d.volume);
+        Ok(volumes)
+    }
+
+    async fn purge_volumes(&self, job: JobId, now: OffsetDateTime) -> Result<u64, StoreError> {
+        Ok(self.lock()?.purge_artifacts(job, now))
     }
 }
 

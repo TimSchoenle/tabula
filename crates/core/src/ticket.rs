@@ -325,6 +325,40 @@ pub struct Deliverable {
     pub wrapped_key: WrappedKey,
 }
 
+/// What a subject is told about a volume they can still download. The fields a store cannot
+/// fill are `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VolumeDetails {
+    /// Its volume number.
+    pub volume: u32,
+    /// How it is packaged.
+    pub format: DeliveryFormat,
+    /// Size of the archive the subject receives, in bytes.
+    pub bytes: Option<u64>,
+    /// Lowercase hex sha256 of that archive.
+    pub sha256: Option<String>,
+    /// When it stops being downloadable.
+    pub expires_at: Option<OffsetDateTime>,
+    /// Downloads left before it is used up.
+    pub downloads_left: Option<u32>,
+}
+
+impl VolumeDetails {
+    /// Volume `volume` in `format`, with nothing else known.
+    #[must_use]
+    pub const fn new(volume: u32, format: DeliveryFormat) -> Self {
+        Self {
+            volume,
+            format,
+            bytes: None,
+            sha256: None,
+            expires_at: None,
+            downloads_left: None,
+        }
+    }
+}
+
 /// Where download tickets are kept, by digest. [`TicketHasher`] is the usual way to call it.
 ///
 /// # Errors
@@ -382,11 +416,123 @@ pub trait TicketStore: Send + Sync {
     /// Gives back the download a redemption counted, for a volume that then could not be opened.
     /// The ticket stays spent.
     async fn refund_download(&self, artifact: ArtifactId) -> Result<(), StoreError>;
+
+    /// Every volume of `job` that can still be downloaded, by volume number, as
+    /// [`deliverables`](Self::deliverables) lists them, with what the subject is told about each.
+    ///
+    /// Provided so that stores written against 1.1 keep compiling; the default fills only the
+    /// volume and format. The stores in this repository fill every field.
+    async fn volume_details(
+        &self,
+        job: JobId,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<VolumeDetails>, StoreError> {
+        Ok(self
+            .deliverables(job, subject, now)
+            .await?
+            .into_iter()
+            .map(|d| VolumeDetails::new(d.volume, d.format))
+            .collect())
+    }
+
+    /// Purges the volumes of `job`, an export that has ended, at the subject's request: its
+    /// tickets are deleted, its keys dropped so no grant opens it, and its delivery withdrawn; the
+    /// sweeper deletes the blobs. Returns how many volumes were purged.
+    ///
+    /// Provided so that stores written against 1.1 keep compiling; the default purges nothing
+    /// and returns 0. The stores in this repository implement it.
+    async fn purge_volumes(&self, job: JobId, now: OffsetDateTime) -> Result<u64, StoreError> {
+        let _ = (job, now);
+        Ok(0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store written against 1.1: it lists deliverables and relies on the provided methods.
+    struct OldStore;
+
+    #[async_trait]
+    impl TicketStore for OldStore {
+        async fn mint_ticket(
+            &self,
+            _: JobId,
+            _: u32,
+            _: &SubjectRef,
+            _: &TicketDigest,
+            _: Duration,
+            _: OffsetDateTime,
+        ) -> Result<MintOutcome, StoreError> {
+            unreachable!("not called")
+        }
+
+        async fn redeem_ticket(
+            &self,
+            _: &TicketDigest,
+            _: OffsetDateTime,
+        ) -> Result<Option<DownloadGrant>, StoreError> {
+            unreachable!("not called")
+        }
+
+        async fn deliverable(
+            &self,
+            _: VolumeRef<'_>,
+            _: OffsetDateTime,
+        ) -> Result<Option<Deliverable>, StoreError> {
+            unreachable!("not called")
+        }
+
+        async fn deliverables(
+            &self,
+            _: JobId,
+            _: &SubjectRef,
+            _: OffsetDateTime,
+        ) -> Result<Vec<Deliverable>, StoreError> {
+            Ok(vec![Deliverable {
+                artifact: ArtifactId::new(),
+                volume: 2,
+                format: DeliveryFormat::AesZip,
+                wrapped_key: WrappedKey {
+                    key_id: "k".to_owned(),
+                    bytes: Vec::new(),
+                },
+            }])
+        }
+
+        async fn void_tickets(&self, _: &SubjectRef) -> Result<(), StoreError> {
+            unreachable!("not called")
+        }
+
+        async fn refund_download(&self, _: ArtifactId) -> Result<(), StoreError> {
+            unreachable!("not called")
+        }
+    }
+
+    /// Polls a future that never waits, as the provided methods over `OldStore` do.
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("the future waited"),
+        }
+    }
+
+    #[test]
+    fn an_older_store_offers_volumes_without_details_and_purges_nothing() {
+        let subject = SubjectRef::new("s").expect("subject");
+        let details =
+            ready(OldStore.volume_details(JobId::new(), &subject, OffsetDateTime::UNIX_EPOCH))
+                .expect("details");
+        assert_eq!(details, [VolumeDetails::new(2, DeliveryFormat::AesZip)]);
+        assert_eq!(
+            ready(OldStore.purge_volumes(JobId::new(), OffsetDateTime::UNIX_EPOCH)).expect("purge"),
+            0
+        );
+    }
 
     fn key(byte: u8) -> SecretBox<[u8]> {
         SecretBox::new(vec![byte; 32].into_boxed_slice())

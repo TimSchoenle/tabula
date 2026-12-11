@@ -104,5 +104,6 @@ pub use store::{
 };
 pub use ticket::{
     Deliverable, DownloadGrant, InvalidTicket, InvalidTicketDigest, MintOutcome, Minted,
-    ShortTicketKey, Ticket, TicketDigest, TicketHasher, TicketScheme, TicketStore, VolumeRef,
+    ShortTicketKey, Ticket, TicketDigest, TicketHasher, TicketScheme, TicketStore, VolumeDetails,
+    VolumeRef,
 };
