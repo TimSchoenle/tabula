@@ -460,7 +460,7 @@ router under its own prefix, runs the server, and authenticates callers with its
 `Authenticate`, which maps a request's head to the subject (and region) it acts for; the router
 checks every job against that subject and answers another subject's job as not found. An
 optional `Authorize` can refuse an operation with the host's own answer (step-up, a feature
-that is off, a ticket whose subject was suspended after it was minted), and an optional `Audit` hears of every change. Errors
+that is off, a ticket whose subject was suspended after it was minted, once it asks about downloads), and an optional `Audit` hears of every change. Errors
 are RFC 9457 problem details that name no subject. `GET /openapi.json` (or
 `RequestApi::openapi()`) is the OpenAPI 3.1 description, derived from the handlers. Erasures are
 not requested here: they are created in the host's own transaction that freezes the subject. See
