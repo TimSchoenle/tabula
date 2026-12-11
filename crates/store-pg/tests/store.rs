@@ -13,7 +13,7 @@ use tabula_core::{
     JobKind, JobStatus, JobStore, NewJob, NewTask, Partition, ReapReport, Settle, StoreError,
     SubjectRef, TaskClass, TaskId, TaskPhase, TenantId, WorkerId, WorkerProfile, WrappedKey,
 };
-use tabula_core::{Namespace, SubjectIdentifiers};
+use tabula_core::{Namespace, SubjectIdentifiers, TicketStore};
 use tabula_store_pg::{PgJobStore, PgStoreConfig};
 use time::OffsetDateTime;
 
@@ -1756,6 +1756,29 @@ async fn failed_at_assembly(store: &PgJobStore, error: &str) -> JobId {
         .await
         .expect("fail");
     job
+}
+
+/// Pins the purge on a failed export: it once withdrew the delivery of a job with no volumes,
+/// which `retry_job` does not undo, so a retried export that succeeded was never delivered.
+#[tokio::test]
+async fn purging_a_failed_export_leaves_its_retry_deliverable() {
+    let pool = support::fresh_pool().await;
+    let store = store(pool.clone(), 8);
+    let job = failed_at_assembly(&store, "boom").await;
+    assert_eq!(
+        TicketStore::purge_volumes(&store, job, t0())
+            .await
+            .expect("purge"),
+        0
+    );
+    let withdrawn: bool =
+        sqlx::query_scalar("SELECT delivery_withdrawn FROM tabula.jobs WHERE id = $1")
+            .bind(job.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("read");
+    assert!(!withdrawn, "a failed export's delivery was withdrawn");
+    assert!(store.retry_job(job, t0()).await.expect("retry"));
 }
 
 /// Pins the retry after the blob sweep began: the parts may be gone, so the export starts

@@ -9,7 +9,7 @@ the server; the router calls the stores and `Delivery`.
 | `POST` | `/exports` | Requests an export for the caller (`201`), or returns the one in progress (`200`). |
 | `GET` | `/requests` | The caller's requests, newest first (`?limit=`, 1 to 100, 20 by default). |
 | `GET` | `/requests/{job}` | One of the caller's requests, with the volumes it can still download (size, sha256, expiry, downloads left). |
-| `DELETE` | `/requests/{job}` | Cancels one of the caller's exports, or purges the volumes of one that ended (`409` for an erasure). |
+| `DELETE` | `/requests/{job}` | Cancels one of the caller's exports, or purges the volumes of one that succeeded (`409` for an erasure). |
 | `POST` | `/requests/{job}/volumes/{volume}/tickets` | Mints a single-use download ticket (`410` once the volume is gone). |
 | `GET` | `/downloads/{ticket}` | Redeems a ticket: the volume (or a `Range` of it), or a `302` to a presigned URL. Needs no caller; an `Authorize` that asks about downloads is asked about the ticket's subject. |
 | `GET` | `/openapi.json` | The OpenAPI document. |

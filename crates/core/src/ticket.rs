@@ -436,9 +436,10 @@ pub trait TicketStore: Send + Sync {
             .collect())
     }
 
-    /// Purges the volumes of `job`, an export that has ended, at the subject's request: its
-    /// tickets are deleted, its keys dropped so no grant opens it, and its delivery withdrawn; the
-    /// sweeper deletes the blobs. Returns how many volumes were purged.
+    /// Purges the volumes of `job`, a succeeded export, at the subject's request: its tickets are
+    /// deleted, its keys dropped so no grant opens it, and its delivery withdrawn; the sweeper
+    /// deletes the blobs. Any other job is left alone, so a failed export can still be retried
+    /// and delivered. Returns how many volumes were purged.
     ///
     /// Provided so that stores written against 1.1 keep compiling; the default purges nothing
     /// and returns 0. The stores in this repository implement it.

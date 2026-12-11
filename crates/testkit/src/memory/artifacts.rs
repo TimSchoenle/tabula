@@ -328,7 +328,15 @@ impl TicketStore for MemoryStore {
     }
 
     async fn purge_volumes(&self, job: JobId, now: OffsetDateTime) -> Result<u64, StoreError> {
-        Ok(self.lock_at(now)?.purge_artifacts(job, now))
+        let mut state = self.lock_at(now)?;
+        let succeeded = state.jobs.get(&job).is_some_and(|j| {
+            j.kind == tabula_core::JobKind::Export && j.status == JobStatus::Succeeded
+        });
+        Ok(if succeeded {
+            state.purge_artifacts(job, now)
+        } else {
+            0
+        })
     }
 }
 

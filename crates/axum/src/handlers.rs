@@ -333,7 +333,7 @@ pub(crate) async fn request_status(
     tag = "requests",
     params(("job" = Uuid, Path, description = "The request's id.")),
     responses(
-        (status = 204, description = "The export is cancelled. If it had ended, its volumes are \
+        (status = 204, description = "The export is cancelled. If it had succeeded, its volumes are \
                                       purged, unless the store does not implement purging."),
         (status = 401, description = "Not authenticated.", body = Problem,
          content_type = "application/problem+json"),
@@ -374,7 +374,7 @@ pub(crate) async fn cancel_request(
         .await;
     // After the cancel, and whatever status was read before it: an export that succeeded in
     // between is left alone by the cancel and purged here, so neither order leaves it
-    // downloadable. A running export has no volumes yet.
+    // downloadable. Only a succeeded export is purged; a failed one stays retryable.
     let purged = api
         .tickets
         .purge_volumes(job, api.clock.now())

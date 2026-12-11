@@ -703,6 +703,15 @@ impl TicketStore for PgJobStore {
     }
 
     async fn purge_volumes(&self, job: JobId, now: OffsetDateTime) -> Result<u64, StoreError> {
+        // Only a succeeded export has volumes; withdrawing a failed one's delivery would outlive
+        // an operator's retry and leave the retried export undelivered.
+        let succeeded = self
+            .job(job)
+            .await?
+            .is_some_and(|j| j.kind == JobKind::Export && j.status == JobStatus::Succeeded);
+        if !succeeded {
+            return Ok(0);
+        }
         self.purge_artifacts(job, now).await
     }
 }
