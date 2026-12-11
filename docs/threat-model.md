@@ -106,7 +106,8 @@ and the database. Either reads everything the process can, by design.
   text of a `SectionError`: the job store keeps the first 1 KiB (`MAX_ERROR_BYTES`) of a failure
   message with the task and the job until the job is purged, and the audit trail keeps its own
   copy until the host sweeps it (`AuditStore::sweep_audit`, [operations.md](operations.md#audit-trail)),
-  which a job purge does not shorten. The conformance kit's
+  which a job purge does not shorten. `tabula-axum` shows that text to the subject only when the
+  host sets `RequestPolicy::expose_failure_reason`. The conformance kit's
   error messages include the test subject's id on purpose, so give it one that cannot occur by
   chance.
 

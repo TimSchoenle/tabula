@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// One of the caller's requests.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[non_exhaustive]
 pub struct RequestView {
     /// The request's id.
@@ -27,6 +27,26 @@ pub struct RequestView {
     pub tasks_total: u64,
     /// The volumes of a finished export that can still be downloaded.
     pub volumes: Vec<VolumeView>,
+    /// Why a failed request failed, when the host shows it (`RequestPolicy::expose_failure_reason`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// The failure text can name the subject (threat model), so Debug never prints it.
+impl std::fmt::Debug for RequestView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestView")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .field("deadline", &self.deadline)
+            .field("deadline_extended", &self.deadline_extended)
+            .field("tasks_done", &self.tasks_done)
+            .field("tasks_total", &self.tasks_total)
+            .field("volumes", &self.volumes)
+            .field("error", &self.error.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// One of the caller's requests in a listing: the request, and when it started and ended.
@@ -62,6 +82,22 @@ pub struct VolumeView {
     pub volume: u32,
     /// `sealed`, opened by this service only, or `aes_zip`, a password-protected ZIP.
     pub format: &'static str,
+    /// Size of the archive, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Lowercase hex sha256 of the archive, as the download's `Repr-Digest` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// When it stops being downloadable.
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<OffsetDateTime>,
+    /// Downloads left before it is used up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads_left: Option<u32>,
 }
 
 /// The answer to an export request.
@@ -102,7 +138,7 @@ impl std::fmt::Debug for TicketView {
 
 #[cfg(test)]
 mod tests {
-    use super::TicketView;
+    use super::{RequestView, TicketView};
 
     #[test]
     fn a_ticket_view_keeps_the_ticket_out_of_debug() {
@@ -112,5 +148,22 @@ mod tests {
             expires_at: time::OffsetDateTime::UNIX_EPOCH,
         };
         assert!(!format!("{view:?}").contains("secret-ticket"));
+    }
+
+    /// A shown failure reason can name the subject; the derived Debug once printed it.
+    #[test]
+    fn a_request_view_keeps_the_failure_reason_out_of_debug() {
+        let view = RequestView {
+            id: uuid::Uuid::nil(),
+            kind: "export",
+            status: "failed",
+            deadline: None,
+            deadline_extended: false,
+            tasks_done: 0,
+            tasks_total: 0,
+            volumes: Vec::new(),
+            error: Some("row of subject-42".to_owned()),
+        };
+        assert!(!format!("{view:?}").contains("subject-42"));
     }
 }

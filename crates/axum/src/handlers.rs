@@ -136,13 +136,17 @@ async fn view(
 ) -> Result<RequestView, ApiError> {
     let volumes = if record.kind == JobKind::Export && record.status == JobStatus::Succeeded {
         api.tickets
-            .deliverables(record.id, subject, api.clock.now())
+            .volume_details(record.id, subject, api.clock.now())
             .await
             .map_err(|err| ApiError::store(&err))?
             .into_iter()
             .map(|d| VolumeView {
                 volume: d.volume,
                 format: d.format.as_str(),
+                bytes: d.bytes,
+                sha256: d.sha256,
+                expires_at: d.expires_at,
+                downloads_left: d.downloads_left,
             })
             .collect()
     } else {
@@ -157,6 +161,11 @@ async fn view(
         tasks_done: record.tasks_done,
         tasks_total: record.tasks_total,
         volumes,
+        error: if api.policy.expose_failure_reason && record.status == JobStatus::Failed {
+            record.error
+        } else {
+            None
+        },
     })
 }
 
@@ -316,14 +325,16 @@ pub(crate) async fn request_status(
     Ok(no_store(Json(request).into_response()))
 }
 
-/// Cancels one of the caller's exports. Cancelling one that already ended changes nothing.
+/// Cancels one of the caller's exports, and purges its volumes if it already ended, so the
+/// subject can withdraw an archive before it expires.
 #[utoipa::path(
     delete,
     path = "/requests/{job}",
     tag = "requests",
     params(("job" = Uuid, Path, description = "The request's id.")),
     responses(
-        (status = 204, description = "The export is cancelled, or had already ended."),
+        (status = 204, description = "The export is cancelled. If it had succeeded, its volumes are \
+                                      purged, unless the store does not implement purging."),
         (status = 401, description = "Not authenticated.", body = Problem,
          content_type = "application/problem+json"),
         (status = 404, description = "The caller has no such request.", body = Problem,
@@ -347,22 +358,41 @@ pub(crate) async fn cancel_request(
         return Err(ApiError::NotCancellable);
     }
     match api.jobs.cancel_job(record.id, api.clock.now()).await {
-        Ok(()) => {
-            api.audit
-                .record(
-                    RequestEvent::ExportCancelled {
-                        subject: caller.subject,
-                        job,
-                    },
-                    &parts,
-                )
-                .await;
-            Ok(no_store(StatusCode::NO_CONTENT.into_response()))
-        }
-        Err(StoreError::NotCancellable(_)) => Err(ApiError::NotCancellable),
-        Err(StoreError::JobNotFound(_)) => Err(ApiError::NotFound),
-        Err(err) => Err(ApiError::store(&err)),
+        Ok(()) => {}
+        Err(StoreError::NotCancellable(_)) => return Err(ApiError::NotCancellable),
+        Err(StoreError::JobNotFound(_)) => return Err(ApiError::NotFound),
+        Err(err) => return Err(ApiError::store(&err)),
     }
+    api.audit
+        .record(
+            RequestEvent::ExportCancelled {
+                subject: caller.subject.clone(),
+                job,
+            },
+            &parts,
+        )
+        .await;
+    // After the cancel, and whatever status was read before it: an export that succeeded in
+    // between is left alone by the cancel and purged here, so neither order leaves it
+    // downloadable. Only a succeeded export is purged; a failed one stays retryable.
+    let purged = api
+        .tickets
+        .purge_volumes(job, api.clock.now())
+        .await
+        .map_err(|err| ApiError::store(&err))?;
+    if purged > 0 {
+        api.audit
+            .record(
+                RequestEvent::VolumesPurged {
+                    subject: caller.subject,
+                    job,
+                    volumes: purged,
+                },
+                &parts,
+            )
+            .await;
+    }
+    Ok(no_store(StatusCode::NO_CONTENT.into_response()))
 }
 
 /// Mints a single-use ticket for one download of one volume of the caller's export.

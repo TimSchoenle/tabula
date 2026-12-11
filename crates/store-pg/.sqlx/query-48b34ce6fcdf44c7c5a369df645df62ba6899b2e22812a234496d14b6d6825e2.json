@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.volume, a.format, a.bytes, a.sha256, a.expires_at,\n                      a.max_downloads - a.downloads AS \"downloads_left!\"\n               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id\n               WHERE a.job_id = $1 AND j.tenant_id = $2 AND j.subject_ref = $3\n                 AND a.purged_at IS NULL AND a.expires_at > $4\n                 AND a.downloads < a.max_downloads\n               ORDER BY a.volume",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "volume",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "volume"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "format",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tabula.artifacts",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "downloads_left!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "48b34ce6fcdf44c7c5a369df645df62ba6899b2e22812a234496d14b6d6825e2"
+}

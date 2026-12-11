@@ -8,8 +8,8 @@ the server; the router calls the stores and `Delivery`.
 |---|---|---|
 | `POST` | `/exports` | Requests an export for the caller (`201`), or returns the one in progress (`200`). |
 | `GET` | `/requests` | The caller's requests, newest first (`?limit=`, 1 to 100, 20 by default). |
-| `GET` | `/requests/{job}` | One of the caller's requests, with the volumes it can still download. |
-| `DELETE` | `/requests/{job}` | Cancels one of the caller's exports (`409` for an erasure). |
+| `GET` | `/requests/{job}` | One of the caller's requests, with the volumes it can still download (size, sha256, expiry, downloads left). |
+| `DELETE` | `/requests/{job}` | Cancels one of the caller's exports, or purges the volumes of one that succeeded (`409` for an erasure). |
 | `POST` | `/requests/{job}/volumes/{volume}/tickets` | Mints a single-use download ticket (`410` once the volume is gone). |
 | `GET` | `/downloads/{ticket}` | Redeems a ticket: the volume (or a `Range` of it), or a `302` to a presigned URL. Needs no caller; an `Authorize` that asks about downloads is asked about the ticket's subject. |
 | `GET` | `/openapi.json` | The OpenAPI document. |
@@ -43,8 +43,14 @@ let app = axum::Router::new().nest("/privacy", api.router());
   volume downloaded. It runs after the change is stored and cannot fail the request.
 - The listing needs `JobStore::subject_jobs`, which the Postgres and in-memory stores implement;
   a store written against 1.0 answers it with `StoreError::Backend` until it does.
+- Volume details and the early purge use `TicketStore::volume_details` and
+  `TicketStore::purge_volumes`, which the Postgres and in-memory stores implement; a store written
+  against 1.1 shows the volume number and format only, and purges nothing.
 - `RequestPolicy` sets the singleton task class, attempts, priority, the statutory one-month
   deadline (on by default) and the ticket lifetime (5 minutes by default, at most an hour).
+  `expose_failure_reason` (off by default) shows a failed request's error text as `error`: it is
+  whatever a section or the host recorded, so turn it on only when that text is fit for the
+  subject.
 - Responses carry `Cache-Control: no-store`; downloads also `Referrer-Policy: no-referrer`. A
   volume that cannot be opened gives its counted download back and answers `503`.
 - A streamed download takes one `Range: bytes=` range and answers `206` with `Content-Range`;

@@ -8,8 +8,8 @@ use sqlx::{Postgres, Transaction};
 use tabula_core::{
     ArtifactId, ArtifactStore, BLOB_SWEEPS, Deliverable, DeliveryFormat, DownloadGrant, JobId,
     JobKind, JobStatus, JobStore as _, MintOutcome, NewArtifact, OrphanLock, PurgeClaim,
-    PurgeReason, StoreError, StoreId, SubjectRef, TenantId, TicketDigest, TicketStore, VolumeRef,
-    WrappedKey,
+    PurgeReason, StoreError, StoreId, SubjectRef, TenantId, TicketDigest, TicketStore,
+    VolumeDetails, VolumeRef, WrappedKey,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -663,6 +663,56 @@ impl TicketStore for PgJobStore {
         .await
         .map_err(backend)?;
         Ok(())
+    }
+
+    async fn volume_details(
+        &self,
+        job: JobId,
+        subject: &SubjectRef,
+        now: OffsetDateTime,
+    ) -> Result<Vec<VolumeDetails>, StoreError> {
+        let rows = sqlx::query!(
+            r#"SELECT a.volume, a.format, a.bytes, a.sha256, a.expires_at,
+                      a.max_downloads - a.downloads AS "downloads_left!"
+               FROM tabula.artifacts a JOIN tabula.jobs j ON j.id = a.job_id
+               WHERE a.job_id = $1 AND j.tenant_id = $2 AND j.subject_ref = $3
+                 AND a.purged_at IS NULL AND a.expires_at > $4
+                 AND a.downloads < a.max_downloads
+               ORDER BY a.volume"#,
+            job.as_uuid(),
+            subject.tenant().as_str(),
+            subject.id(),
+            now,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        rows.into_iter()
+            .map(|row| {
+                let mut details = VolumeDetails::new(
+                    u32::try_from(row.volume).map_err(corrupt)?,
+                    DeliveryFormat::parse(&row.format).ok_or_else(|| corrupt(&row.format))?,
+                );
+                details.bytes = Some(u64::try_from(row.bytes).map_err(corrupt)?);
+                details.sha256 = Some(row.sha256);
+                details.expires_at = Some(row.expires_at);
+                details.downloads_left = Some(u32::try_from(row.downloads_left).map_err(corrupt)?);
+                Ok(details)
+            })
+            .collect()
+    }
+
+    async fn purge_volumes(&self, job: JobId, now: OffsetDateTime) -> Result<u64, StoreError> {
+        // Only a succeeded export has volumes; withdrawing a failed one's delivery would outlive
+        // an operator's retry and leave the retried export undelivered.
+        let succeeded = self
+            .job(job)
+            .await?
+            .is_some_and(|j| j.kind == JobKind::Export && j.status == JobStatus::Succeeded);
+        if !succeeded {
+            return Ok(0);
+        }
+        self.purge_artifacts(job, now).await
     }
 }
 
