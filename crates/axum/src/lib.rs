@@ -44,6 +44,9 @@ pub use views::{ExportCreated, RequestList, RequestSummary, RequestView, TicketV
 /// Longest ticket lifetime [`RequestPolicy::ticket_ttl`] accepts.
 pub const MAX_TICKET_TTL: Duration = Duration::from_hours(1);
 
+/// The longest [`RequestPolicy::download_check_timeout`].
+pub const MAX_DOWNLOAD_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How requests made through the router are created.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -58,11 +61,18 @@ pub struct RequestPolicy {
     pub statutory_deadline: bool,
     /// How long a minted ticket can be redeemed: 5 minutes by default, at most an hour.
     pub ticket_ttl: Duration,
+    /// How long the host's [`Authorize`] may take to answer about a download before the download
+    /// is given back and answered `503`: 10 seconds by default, at most
+    /// [`MAX_DOWNLOAD_CHECK_TIMEOUT`].
+    ///
+    /// Keep it well inside the sweeper's drain: a volume whose last download is pending this
+    /// answer can be purged once the drain passes, and a refund after that gives nothing back.
+    pub download_check_timeout: Duration,
 }
 
 impl RequestPolicy {
     /// A policy running singleton tasks in `singleton_class`, with 5 attempts, priority 0, the
-    /// statutory deadline and 5-minute tickets.
+    /// statutory deadline, 5-minute tickets and 10 seconds for the host's download check.
     #[must_use]
     pub const fn new(singleton_class: TaskClass) -> Self {
         Self {
@@ -71,6 +81,7 @@ impl RequestPolicy {
             priority: 0,
             statutory_deadline: true,
             ticket_ttl: Duration::from_mins(5),
+            download_check_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -85,6 +96,9 @@ pub enum InvalidPolicy {
     /// A job needs at least one attempt per task.
     #[error("a job needs at least one attempt per task")]
     NoAttempts,
+    /// The download check timeout is zero or above [`MAX_DOWNLOAD_CHECK_TIMEOUT`].
+    #[error("a download check timeout is above zero and at most 30 seconds, not {0:?}")]
+    DownloadCheckTimeout(Duration),
 }
 
 /// What the router needs: the stores, the delivery set-up, the caller's authentication and the
@@ -129,7 +143,8 @@ impl RequestApi {
     /// Checks `policy` and assembles the API.
     ///
     /// # Errors
-    /// [`InvalidPolicy`] for a ticket lifetime outside 1 second to an hour, or no attempts.
+    /// [`InvalidPolicy`] for a ticket lifetime outside 1 second to an hour, no attempts, or a
+    /// download check timeout outside zero to 30 seconds.
     pub fn new(
         stores: Stores,
         hasher: TicketHasher,
@@ -143,6 +158,13 @@ impl RequestApi {
         }
         if policy.max_attempts == 0 {
             return Err(InvalidPolicy::NoAttempts);
+        }
+        if policy.download_check_timeout.is_zero()
+            || policy.download_check_timeout > MAX_DOWNLOAD_CHECK_TIMEOUT
+        {
+            return Err(InvalidPolicy::DownloadCheckTimeout(
+                policy.download_check_timeout,
+            ));
         }
         Ok(Self {
             jobs: stores.jobs,
@@ -159,7 +181,8 @@ impl RequestApi {
         })
     }
 
-    /// Asks `authorize` before every operation but a download. Without it, every authenticated
+    /// Asks `authorize` before every operation, and before a download when it
+    /// [asks about downloads](Authorize::asks_about_downloads). Without it, every authenticated
     /// caller may perform every operation on its own requests.
     #[must_use]
     pub fn with_authorize(mut self, authorize: Arc<dyn Authorize>) -> Self {

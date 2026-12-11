@@ -454,12 +454,13 @@ want to write those handlers itself: `POST /exports` requests one (or returns th
 progress), `GET /requests` lists the caller's requests, `GET /requests/{job}` follows one of
 them with the volumes still downloadable, `DELETE /requests/{job}` cancels an export, `POST
 /requests/{job}/volumes/{volume}/tickets` mints a ticket, and `GET /downloads/{ticket}` redeems
-it through `Delivery`, streaming the volume or redirecting to a presigned URL. The host nests the
+it through `Delivery`, streaming the volume (one `Range` resumes it, with RFC 9530 digest
+headers) or redirecting to a presigned URL. The host nests the
 router under its own prefix, runs the server, and authenticates callers with its own
 `Authenticate`, which maps a request's head to the subject (and region) it acts for; the router
 checks every job against that subject and answers another subject's job as not found. An
 optional `Authorize` can refuse an operation with the host's own answer (step-up, a feature
-that is off), and an optional `Audit` hears of every change. Errors
+that is off, a ticket whose subject was suspended after it was minted, once it asks about downloads), and an optional `Audit` hears of every change. Errors
 are RFC 9457 problem details that name no subject. `GET /openapi.json` (or
 `RequestApi::openapi()`) is the OpenAPI 3.1 description, derived from the handlers. Erasures are
 not requested here: they are created in the host's own transaction that freezes the subject. See
