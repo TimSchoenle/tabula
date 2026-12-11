@@ -328,7 +328,7 @@ impl TicketStore for MemoryStore {
     }
 
     async fn purge_volumes(&self, job: JobId, now: OffsetDateTime) -> Result<u64, StoreError> {
-        Ok(self.lock()?.purge_artifacts(job, now))
+        Ok(self.lock_at(now)?.purge_artifacts(job, now))
     }
 }
 

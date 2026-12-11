@@ -1723,6 +1723,34 @@ pub async fn an_extension_and_a_failure_are_recorded<S: JobStore + AuditStore + 
     assert_eq!(trail(store, job).await, expected(events));
 }
 
+/// A requested purge is in the job's trail: the in-memory store once changed the artifact without
+/// its audit guard, so `job_audit` never showed the purge.
+pub async fn a_requested_purge_is_audited<S>(store: &S)
+where
+    S: JobStore + ArtifactStore + TicketStore + AuditStore + ?Sized,
+{
+    let assemble = assembling_with_part(store, "disk").await;
+    let job = assemble.job_id;
+    let artifact = volume(job, "disk");
+    let id = artifact.id;
+    let done = Completion {
+        artifacts: vec![artifact],
+        ..Completion::default()
+    };
+    complete(store, &assemble, done).await;
+    assert_eq!(store.purge_volumes(job, t0()).await.expect("purge"), 1);
+    let trail = store.job_audit(job).await.expect("audit");
+    assert!(
+        trail.iter().any(|e| e.action
+            == AuditAction::ArtifactPurged {
+                artifact: id,
+                volume: 1,
+                reason: PurgeReason::Requested,
+            }),
+        "the requested purge is missing from the trail: {trail:?}"
+    );
+}
+
 /// Sweeping deletes the events before the cutoff, of every job, and later events keep rising.
 pub async fn the_trail_sweeps_by_time<S: JobStore + AuditStore + ?Sized>(store: &S) {
     let first = new_job(JobKind::Export, "s1", None);
@@ -2853,7 +2881,8 @@ macro_rules! audit_store_conformance {
             an_extension_and_a_failure_are_recorded,
             the_trail_sweeps_by_time,
             a_restriction_leaves_its_trail,
-            one_transaction_leaves_each_write_in_the_trail
+            one_transaction_leaves_each_write_in_the_trail,
+            a_requested_purge_is_audited
         );
     };
 }

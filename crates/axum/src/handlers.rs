@@ -333,8 +333,8 @@ pub(crate) async fn request_status(
     tag = "requests",
     params(("job" = Uuid, Path, description = "The request's id.")),
     responses(
-        (status = 204, description = "The export is cancelled, or had ended and its volumes are \
-                                      purged."),
+        (status = 204, description = "The export is cancelled. If it had ended, its volumes are \
+                                      purged, unless the store does not implement purging."),
         (status = 401, description = "Not authenticated.", body = Problem,
          content_type = "application/problem+json"),
         (status = 404, description = "The caller has no such request.", body = Problem,
