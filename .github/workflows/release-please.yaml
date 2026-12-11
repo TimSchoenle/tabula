@@ -221,7 +221,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read # to check out the tag
+      contents: write # to publish the config contract on the GitHub release
       packages: write # to push the index to GitHub Container Registry
       id-token: write # cosign keyless signing
     steps:
@@ -229,37 +229,6 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-
-      # The contract check reads a script from the repository.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ needs.release-please.outputs.tag_name }}
-          persist-credentials: false
-
-      # Makes the contract attach below idempotent; it shells out to the `oras` installed further
-      # down. Before Install Cosign, because this action also puts a cosign on PATH and the job's
-      # own pinned cosign must be the one that signs.
-      - name: Install terrace-contract
-        uses: TimSchoenle/actions/actions/terrace/setup@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-terrace-setup-v4.0.9
-        with:
-          # renovate: datasource=github-releases depName=TimSchoenle/terrace-config extractVersion=^terrace-contract-v(?<version>.+)$
-          version: '0.15.0'
-          oras: 'false'
-
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      # Reads one platform's config blob and filesystem out of a multi-platform index.
-      - name: Install Crane
-        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
-
-      # Pinned by version as well: which fallback an OCI 1.0 registry (Docker Hub) gets for
-      # referrers is the client's decision.
-      - name: Install ORAS
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-        with:
-          version: 1.3.0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -329,95 +298,21 @@ jobs:
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
           echo "Multi-platform index digest: ${DIGEST}"
 
-      # Every architecture renders the document from one tree with one set of arguments, so the
-      # copies must be byte-identical; otherwise which one is attached would be arbitrary.
-      - name: Reduce the per-architecture contracts to one
-        run: |
-          set -euo pipefail
-          canonical=""
-          for dir in /tmp/contracts/contract-*; do
-            [ -d "${dir}" ] || continue
-            if [ -z "${canonical}" ]; then
-              canonical="${dir}"
-              continue
-            fi
-            cmp "${canonical}/contract.json"   "${dir}/contract.json"
-            cmp "${canonical}/contract.labels" "${dir}/contract.labels"
-          done
-          if [ -z "${canonical}" ]; then
-            echo "error: no build job exported a config contract." >&2
-            exit 1
-          fi
-          cp "${canonical}/contract.json"   /tmp/contract.json
-          cp "${canonical}/contract.labels" /tmp/contract.labels
-
-      # Every platform in the index (provenance and SBOM manifests are `unknown/unknown`), read
-      # from the registry: labels live in each manifest's own config blob. Nothing is attached or
-      # signed until this passes. `crane config` reports `.config.Labels`.
-      - name: Verify the pushed image against its config contract
-        env:
-          DIGEST: ${{ steps.manifest.outputs.digest }}
-        run: |
-          set -euo pipefail
-          platforms="$(docker buildx imagetools inspect "${DOCKERHUB_REPO}@${DIGEST}" --format '{{json .Manifest}}' \
-            | jq -r '.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)/\(.platform.architecture)"')"
-          if [ -z "${platforms}" ]; then
-            echo "error: ${DIGEST} lists no platforms, so nothing was checked." >&2
-            exit 1
-          fi
-          status=0
-          for platform in ${platforms}; do
-            slug="${platform//\//-}"
-            crane config --platform "${platform}" "${DOCKERHUB_REPO}@${DIGEST}" \
-              | jq -c '.config.Labels' > "labels.${slug}.json"
-            if ! bash .github/scripts/verify-contract-labels.sh \
-                   "labels.${slug}.json" /tmp/contract.labels "${platform}"; then
-              status=1
-              continue
-            fi
-            # The in-image copy and the bytes about to be attached are one document; the path
-            # comes from the label.
-            contract_path="$(jq -r '.["dev.terrace.config.contract.path"]' "labels.${slug}.json")"
-            crane export --platform "${platform}" "${DOCKERHUB_REPO}@${DIGEST}" - \
-              | tar -xO "${contract_path#/}" > "from-image.${slug}.json"
-            if ! cmp "from-image.${slug}.json" /tmp/contract.json; then
-              echo "error: ${platform}: the copy at ${contract_path} is not the document being" >&2
-              echo "       attached to this digest." >&2
-              status=1
-            fi
-          done
-          exit "${status}"
-
-      - name: Sign the images with GitHub OIDC Token
-        env:
-          TAG: ${{ needs.release-please.outputs.tag_name }}
-          DIGEST: ${{ steps.manifest.outputs.digest }}
-        run: |
-          set -euo pipefail
-          cosign sign --yes \
-            "${DOCKERHUB_REPO}:${TAG}@${DIGEST}" \
-            "${GHCR_REPO}:${TAG}@${DIGEST}"
-
-      # Attached to the digest, not a tag, verbatim. `terrace-contract image attach` is
-      # idempotent: a referrer with these bytes is reused, one with other bytes fails the step,
-      # and only a digest with none gets a new one. It prints the referrer's digest, which is what
-      # gets signed; nothing reads `oras discover` back, because Docker Hub's referrers index is
-      # eventually consistent. Registries are named in full: `oras` applies no `docker.io`
-      # default.
-      - name: Attach and sign the config contract on both registries
-        env:
-          DIGEST: ${{ steps.manifest.outputs.digest }}
-        run: |
-          set -euo pipefail
-          for repo in "${DOCKERHUB_REPO}" "${GHCR_REPO}"; do
-            referrer="$(terrace-contract image attach /tmp/contract.json --image "${repo}@${DIGEST}")"
-            if [[ ! "${referrer}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "error: terrace-contract image attach printed '${referrer}' for" >&2
-              echo "       ${repo}@${DIGEST}, which is not a referrer digest. Nothing is signed." >&2
-              exit 1
-            fi
-            cosign sign --yes "${repo}@${referrer}"
-          done
+      # Settles the per-architecture contracts into one (they must be byte-identical), verifies
+      # every platform of both indexes against it, labels and in-image copy alike, and only then
+      # attaches it to each digest as an OCI referrer, signs the indexes and the referrers, and
+      # publishes the document with its checksum on the GitHub release. Re-running is safe: an
+      # existing referrer or asset holding these bytes is reused, one holding other bytes fails.
+      - name: Release the config contract
+        uses: TimSchoenle/actions/actions/terrace/release-contract@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-terrace-release-contract-v1.1.0
+        with:
+          # renovate: datasource=github-releases depName=TimSchoenle/terrace-config extractVersion=^terrace-contract-v(?<version>.+)$
+          version: '0.15.0'
+          contracts: /tmp/contracts
+          images: |
+            ${{ env.DOCKERHUB_REPO }}@${{ steps.manifest.outputs.digest }}
+            ${{ env.GHCR_REPO }}@${{ steps.manifest.outputs.digest }}
+          release_tag: ${{ needs.release-please.outputs.tag_name }}
 
   helm-release:
     environment:
