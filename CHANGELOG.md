@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0](https://github.com/TimSchoenle/tabula/compare/v1.1.0...v1.2.0) (2026-12-11)
+
+
+### Features
+
+* **axum:** ask the host about downloads, resume ranges and send digests ([#80](https://github.com/TimSchoenle/tabula/issues/80)) ([96b1c7f](https://github.com/TimSchoenle/tabula/commit/96b1c7f9be2d50fddb3a3cdf70568646f91d6641))
+* **axum:** show volume details and failure reasons, purge ended exports ([#81](https://github.com/TimSchoenle/tabula/issues/81)) ([7904306](https://github.com/TimSchoenle/tabula/commit/7904306425cacf4e5da3fac9384c8ca10a31f321))
+
 ## [1.1.0](https://github.com/TimSchoenle/tabula/compare/v1.0.0...v1.1.0) (2026-12-11)
 
 

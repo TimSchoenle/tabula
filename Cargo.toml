@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 
 [workspace.package]
 # One version for every crate: they are released together, under one tag. release-please moves it.
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 authors = ["Tim Schönle"]
 # Read by the README pipeline for the one-line description; each crate has its own.
