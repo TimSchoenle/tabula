@@ -480,6 +480,39 @@ pub async fn due_jobs_are_listed_soonest_first<S: JobStore + ?Sized>(store: &S) 
     assert_eq!(limited[0].id, ids[1]);
 }
 
+/// A subject's jobs of both kinds are listed newest first, and another subject's are not.
+pub async fn a_subjects_jobs_are_listed_newest_first<S: JobStore + ?Sized>(store: &S) {
+    let minute = time::Duration::MINUTE;
+    let export = new_job(JobKind::Export, "s1", None);
+    store
+        .create_job(export.clone(), t0())
+        .await
+        .expect("create");
+    store
+        .cancel_job(export.id, t0() + minute)
+        .await
+        .expect("cancel");
+    let erase = new_job(JobKind::Erase, "s1", None);
+    store
+        .create_job(erase.clone(), t0() + minute * 2)
+        .await
+        .expect("create");
+    store
+        .create_job(new_job(JobKind::Export, "s2", None), t0() + minute * 3)
+        .await
+        .expect("create");
+
+    let listed = store.subject_jobs(&subject("s1"), 10).await.expect("list");
+    let ids: Vec<_> = listed.iter().map(|j| j.record.id).collect();
+    assert_eq!(ids, vec![erase.id, export.id], "newest first, only s1's");
+    assert_eq!(listed[1].created_at, t0());
+    assert_eq!(listed[1].finished_at, Some(t0() + minute));
+    assert_eq!(listed[0].finished_at, None);
+    let limited = store.subject_jobs(&subject("s1"), 1).await.expect("list");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].record.id, erase.id);
+}
+
 fn new_restriction(subject_id: &str, purpose: &str, basis: RestrictionBasis) -> NewRestriction {
     let mut restriction = NewRestriction::new(
         subject(subject_id),
@@ -2662,7 +2695,8 @@ macro_rules! job_store_conformance {
             a_dropped_transaction_records_no_erasure,
             a_deadline_extends_once_within_its_limit,
             a_deadline_extension_needs_an_open_job_with_a_deadline,
-            due_jobs_are_listed_soonest_first
+            due_jobs_are_listed_soonest_first,
+            a_subjects_jobs_are_listed_newest_first
         );
     };
     (@each $fresh:expr; $($check:ident),+ $(,)?) => {

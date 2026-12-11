@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 async-trait = { workspace = true }
 # The router only: the host runs the server, so no `tokio`, `http1` or `http2` feature here.
-axum = { version = "0.8", default-features = false, features = ["json"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 futures = { workspace = true }
 http = "1"
 secrecy = { workspace = true }

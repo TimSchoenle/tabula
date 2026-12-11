@@ -317,6 +317,17 @@ pub struct JobRecord {
     pub extension: Option<DeadlineExtension>,
 }
 
+/// One of a subject's jobs, as [`JobStore::subject_jobs`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubjectJob {
+    /// The job.
+    pub record: JobRecord,
+    /// When it was created.
+    pub created_at: OffsetDateTime,
+    /// When it ended; `None` while it runs.
+    pub finished_at: Option<OffsetDateTime>,
+}
+
 /// An open store transaction, handed to the host while an erasure is finalised.
 ///
 /// The host's own writes commit with the store's. It reaches the backend's transaction through
@@ -600,6 +611,22 @@ pub trait JobStore: Send + Sync {
         before: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<JobRecord>, StoreError>;
+
+    /// The subject's jobs of every kind, newest first, at most `limit`. A job whose subject an
+    /// erasure forgot is no longer the subject's.
+    ///
+    /// Provided so that stores written against 1.0 keep compiling; the default answers
+    /// [`StoreError::Backend`]. The stores in this repository implement it.
+    async fn subject_jobs(
+        &self,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<SubjectJob>, StoreError> {
+        let _ = (subject, limit);
+        Err(StoreError::Backend(
+            "this store cannot list a subject's jobs".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]

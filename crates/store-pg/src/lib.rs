@@ -38,8 +38,8 @@ use tabula_core::{
     BLOB_SWEEPS, BlobSweep, ClaimedTask, Completion, CreateOutcome, ExtendOutcome, ExtensionReason,
     FailureKind, Heartbeat, JobId, JobKind, JobPart, JobRecord, JobStatus, JobStore, LeaseId,
     LedgerEntry, NewJob, NewTask, PartRecord, Partition, ReapReport, Region, Settle, StoreError,
-    StoreId, StoreTx, SubjectIdentifiers, SubjectRef, TaskClass, TaskId, TaskPhase, TenantId,
-    WorkerId, WorkerProfile, WrappedKey, next_phase,
+    StoreId, StoreTx, SubjectIdentifiers, SubjectJob, SubjectRef, TaskClass, TaskId, TaskPhase,
+    TenantId, WorkerId, WorkerProfile, WrappedKey, next_phase,
 };
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -2423,6 +2423,39 @@ RETURNING t.id AS "id!", t.lease_id AS "lease_id!", t.job_id AS "job_id!", bump.
         limit: u32,
     ) -> Result<Vec<JobRecord>, StoreError> {
         self.due(before, limit).await
+    }
+
+    async fn subject_jobs(
+        &self,
+        subject: &SubjectRef,
+        limit: u32,
+    ) -> Result<Vec<SubjectJob>, StoreError> {
+        sqlx::query_as!(
+            SummaryRow,
+            "SELECT id, kind, status, error, tasks_total, tasks_done, tenant_id, subject_ref, external_ref,
+                    as_of, created_at, finished_at, delivered_at, deadline, original_deadline,
+                    deadline_extended_at, extension_reason
+             FROM tabula.jobs
+             WHERE tenant_id = $1 AND subject_ref = $2
+             ORDER BY created_at DESC, id DESC
+             LIMIT $3",
+            subject.tenant().as_str(),
+            subject.id(),
+            i64::from(limit),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| {
+            let summary = row.into_summary()?;
+            Ok(SubjectJob {
+                record: summary.record,
+                created_at: summary.created_at,
+                finished_at: summary.finished_at,
+            })
+        })
+        .collect()
     }
 }
 

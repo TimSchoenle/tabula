@@ -29,6 +29,31 @@ pub struct RequestView {
     pub volumes: Vec<VolumeView>,
 }
 
+/// One of the caller's requests in a listing: the request, and when it started and ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
+pub struct RequestSummary {
+    /// The request, as `GET /requests/{job}` answers it.
+    #[serde(flatten)]
+    pub request: RequestView,
+    /// When it was requested.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: OffsetDateTime,
+    /// When it ended; `null` while it runs.
+    #[serde(with = "time::serde::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub finished_at: Option<OffsetDateTime>,
+}
+
+/// The caller's requests, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[non_exhaustive]
+pub struct RequestList {
+    /// At most `limit` requests.
+    pub requests: Vec<RequestSummary>,
+}
+
 /// A volume of an export that can still be downloaded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[non_exhaustive]

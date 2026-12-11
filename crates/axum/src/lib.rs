@@ -4,12 +4,15 @@
 //! [`RequestApi::router`] serves a subject's side of an export: request it, follow it, cancel it,
 //! mint a download ticket for a volume and redeem it. The host mounts the router under a prefix
 //! of its choosing, authenticates callers with its own [`Authenticate`], and runs the server.
+//! An optional [`Authorize`] lets the host refuse an operation with its own answer (a missing
+//! step-up, a feature that is off), and an optional [`Audit`] hears of every change made.
 //! Erasures are followed but not requested here: an erasure is created in the host's own
 //! transaction that freezes the subject.
 //!
 //! | Method | Path | |
 //! |---|---|---|
 //! | `POST` | `/exports` | Requests an export for the caller, or returns the one in progress. |
+//! | `GET` | `/requests` | The caller's requests, newest first. |
 //! | `GET` | `/requests/{job}` | One of the caller's requests, with its downloadable volumes. |
 //! | `DELETE` | `/requests/{job}` | Cancels one of the caller's exports. |
 //! | `POST` | `/requests/{job}/volumes/{volume}/tickets` | Mints a single-use download ticket. |
@@ -22,6 +25,7 @@
 mod auth;
 mod error;
 mod handlers;
+mod policy;
 mod views;
 
 use std::sync::Arc;
@@ -34,7 +38,8 @@ use tabula_core::{BlobStores, Clock, JobStore, KeyProvider, TaskClass, TicketHas
 
 pub use auth::{Authenticate, Caller, Unauthenticated};
 pub use error::Problem;
-pub use views::{ExportCreated, RequestView, TicketView, VolumeView};
+pub use policy::{Audit, Authorize, Denied, Operation, RequestEvent};
+pub use views::{ExportCreated, RequestList, RequestSummary, RequestView, TicketView, VolumeView};
 
 /// Longest ticket lifetime [`RequestPolicy::ticket_ttl`] accepts.
 pub const MAX_TICKET_TTL: Duration = Duration::from_hours(1);
@@ -93,6 +98,8 @@ pub struct RequestApi {
     pub(crate) blobs: Arc<BlobStores>,
     pub(crate) keys: Arc<dyn KeyProvider>,
     pub(crate) auth: Arc<dyn Authenticate>,
+    pub(crate) authorize: Arc<dyn Authorize>,
+    pub(crate) audit: Arc<dyn Audit>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) policy: RequestPolicy,
 }
@@ -145,15 +152,34 @@ impl RequestApi {
             blobs: stores.blobs,
             keys: stores.keys,
             auth,
+            authorize: Arc::new(policy::AllowAll),
+            audit: Arc::new(policy::NoAudit),
             clock,
             policy,
         })
+    }
+
+    /// Asks `authorize` before every operation but a download. Without it, every authenticated
+    /// caller may perform every operation on its own requests.
+    #[must_use]
+    pub fn with_authorize(mut self, authorize: Arc<dyn Authorize>) -> Self {
+        self.authorize = authorize;
+        self
+    }
+
+    /// Reports every change made through the router to `audit`. Without it, nothing is reported
+    /// beyond tabula's own job trail.
+    #[must_use]
+    pub fn with_audit(mut self, audit: Arc<dyn Audit>) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// The router, for the host to nest under its own prefix and serve.
     pub fn router(self) -> Router {
         Router::new()
             .route("/exports", post(handlers::request_export))
+            .route("/requests", get(handlers::list_requests))
             .route(
                 "/requests/{job}",
                 get(handlers::request_status).delete(handlers::cancel_request),
