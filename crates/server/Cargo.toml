@@ -46,8 +46,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-prost-types = "0.14"
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+prost-types = "=0.14.6"
 serde_json = { workspace = true }
 tabula-runtime = { path = "../runtime" }
 tabula-testkit = { path = "../testkit" }
