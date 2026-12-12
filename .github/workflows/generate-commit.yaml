@@ -65,7 +65,7 @@ jobs:
       # committed. No secret: the App key reaches only the commit step.
       - name: Prepare The Generated Files
         id: prepare
-        uses: TimSchoenle/actions/actions/common/prepare-generated-files@29c5a7ffacf228e45dd0320c9d83ce776fc08123 # tag=actions-common-prepare-generated-files-v1.1.3
+        uses: TimSchoenle/actions/actions/common/prepare-generated-files@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-common-prepare-generated-files-v1.1.4
         with:
           check_paths: >-
             deny.toml
@@ -93,7 +93,7 @@ jobs:
       #
       # It gets the patch only when the check succeeded, so a skipped check leaves nothing to commit.
       - name: Commit The Generated Files
-        uses: TimSchoenle/actions/actions/common/commit-prepared-files@29c5a7ffacf228e45dd0320c9d83ce776fc08123 # tag=actions-common-commit-prepared-files-v1.1.2
+        uses: TimSchoenle/actions/actions/common/commit-prepared-files@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-common-commit-prepared-files-v1.1.3
         with:
           directory: ${{ steps.check.outcome == 'success' && steps.prepare.outputs.directory || '' }}
           client_id: ${{ secrets.ACTIONS_MAINTENANCE_APP_ID }}
