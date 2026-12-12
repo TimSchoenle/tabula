@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/TimSchoenle/tabula/compare/v1.2.0...v1.2.1) (2026-12-12)
+
+
+### Dependencies
+
+* **deps:** update rust crate serde to v1.0.230 ([#85](https://github.com/TimSchoenle/tabula/issues/85)) ([437da01](https://github.com/TimSchoenle/tabula/commit/437da01339696d23e1d329cb87fd88db70a62ccb))
+
 ## [1.2.0](https://github.com/TimSchoenle/tabula/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 
