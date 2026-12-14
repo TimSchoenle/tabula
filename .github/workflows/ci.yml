@@ -225,7 +225,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/rust/test@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-rust-test-v2.0.9
+      - uses: TimSchoenle/actions/actions/rust/test@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-test-v2.0.10
         with:
           source_directory: .
           test_arguments: --workspace --locked
@@ -313,7 +313,7 @@ jobs:
         with:
           egress-policy: audit
       - name: Run Coverage
-        uses: TimSchoenle/actions/actions/rust/coverage-codecov@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-rust-coverage-codecov-v2.1.9
+        uses: TimSchoenle/actions/actions/rust/coverage-codecov@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-coverage-codecov-v2.1.10
         with:
           source_directory: .
           test_arguments: --workspace --all-features
@@ -600,7 +600,7 @@ jobs:
       # renamed key or prefix shows up here, as a diff in the pull request that renamed it, before
       # any image is built. `image` is empty: the `image` job checks the built image.
       - name: Check the committed contract and the Dockerfile LABEL region
-        uses: TimSchoenle/actions/actions/rust/config-contract@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-rust-config-contract-v2.0.12
+        uses: TimSchoenle/actions/actions/rust/config-contract@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-config-contract-v2.0.13
         with:
           source_directory: apps/server
           bin: schema
@@ -678,7 +678,7 @@ jobs:
           cache: false
       - name: Verify the image carries the contract labels
         id: contract
-        uses: TimSchoenle/actions/actions/rust/config-contract@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-rust-config-contract-v2.0.12
+        uses: TimSchoenle/actions/actions/rust/config-contract@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-config-contract-v2.0.13
         with:
           source_directory: apps/server
           bin: schema
@@ -763,7 +763,7 @@ jobs:
         with:
           toolchain: nightly
           components: clippy, rust-src
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-fuzz
       - name: Replay the corpus
