@@ -76,7 +76,7 @@ jobs:
       - name: Check The cargo-deny Configurations Only Lost Skip Entries
         id: check
         if: steps.prepare.outputs.proceed == 'true'
-        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-rust-cargo-deny-prune-v1.3.3
+        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-cargo-deny-prune-v1.3.4
         with:
           mode: verify
           base_ref: HEAD

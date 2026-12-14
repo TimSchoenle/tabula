@@ -48,12 +48,12 @@ jobs:
 
       - name: Collect the README payload
         id: variables
-        uses: TimSchoenle/actions/actions/common/readme-variables@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-common-readme-variables-v2.1.12
+        uses: TimSchoenle/actions/actions/common/readme-variables@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-common-readme-variables-v2.1.13
         with:
           branch: ${{ github.event.repository.default_branch }}
 
       - name: Render README.md
-        uses: TimSchoenle/actions/actions/common/render-template@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-common-render-template-v3.0.12
+        uses: TimSchoenle/actions/actions/common/render-template@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-common-render-template-v3.0.13
         with:
           template: .github/templates/README.md.hbs
           output: README.md
@@ -201,12 +201,12 @@ jobs:
       # The release cargo-deny-action runs in ci.yml: another release can disagree about which skip
       # entries are unnecessary.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-deny@0.22.3
 
       - name: Prune resolved cargo-deny skip entries
-        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@007ae8a761c2009c3489bad6ea20baf7df2c3906 # tag=actions-rust-cargo-deny-prune-v1.3.3
+        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-cargo-deny-prune-v1.3.4
         with:
           source_directory: .
 
