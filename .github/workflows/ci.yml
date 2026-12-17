@@ -225,7 +225,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/rust/test@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-test-v2.0.10
+      - uses: TimSchoenle/actions/actions/rust/test@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-test-v2.0.11
         with:
           source_directory: .
           test_arguments: --workspace --locked
@@ -313,7 +313,7 @@ jobs:
         with:
           egress-policy: audit
       - name: Run Coverage
-        uses: TimSchoenle/actions/actions/rust/coverage-codecov@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-coverage-codecov-v2.1.10
+        uses: TimSchoenle/actions/actions/rust/coverage-codecov@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-coverage-codecov-v2.1.11
         with:
           source_directory: .
           test_arguments: --workspace --all-features
@@ -600,7 +600,7 @@ jobs:
       # renamed key or prefix shows up here, as a diff in the pull request that renamed it, before
       # any image is built. `image` is empty: the `image` job checks the built image.
       - name: Check the committed contract and the Dockerfile LABEL region
-        uses: TimSchoenle/actions/actions/rust/config-contract@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-config-contract-v2.0.13
+        uses: TimSchoenle/actions/actions/rust/config-contract@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-config-contract-v2.0.14
         with:
           source_directory: apps/server
           bin: schema
@@ -678,7 +678,7 @@ jobs:
           cache: false
       - name: Verify the image carries the contract labels
         id: contract
-        uses: TimSchoenle/actions/actions/rust/config-contract@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-config-contract-v2.0.13
+        uses: TimSchoenle/actions/actions/rust/config-contract@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-config-contract-v2.0.14
         with:
           source_directory: apps/server
           bin: schema
@@ -711,7 +711,7 @@ jobs:
           printf '%s\n' "${output}"
           printf '%s' "${output}" | grep -q '^cannot load the configuration: '
       - name: Check the image
-        uses: TimSchoenle/actions/actions/docker/image-check@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-docker-image-check-v1.1.24
+        uses: TimSchoenle/actions/actions/docker/image-check@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-docker-image-check-v1.1.25
         with:
           image: tabula-server:test
           platform: ${{ matrix.platform }}
@@ -733,7 +733,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/docker/image-check-summary@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-docker-image-check-summary-v2.0.14
+      - uses: TimSchoenle/actions/actions/docker/image-check-summary@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-docker-image-check-summary-v2.0.15
 
   # `fuzz/` is a workspace of its own on a nightly toolchain, so none of the jobs above touch it.
   #

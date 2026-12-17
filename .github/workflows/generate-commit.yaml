@@ -65,7 +65,7 @@ jobs:
       # committed. No secret: the App key reaches only the commit step.
       - name: Prepare The Generated Files
         id: prepare
-        uses: TimSchoenle/actions/actions/common/prepare-generated-files@4b317a52f9db0db863efd057354526598a0b59a0 # tag=actions-common-prepare-generated-files-v1.1.4
+        uses: TimSchoenle/actions/actions/common/prepare-generated-files@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-prepare-generated-files-v1.1.5
         with:
           check_paths: >-
             deny.toml
@@ -76,7 +76,7 @@ jobs:
       - name: Check The cargo-deny Configurations Only Lost Skip Entries
         id: check
         if: steps.prepare.outputs.proceed == 'true'
-        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@96e7d418d3210ad152af9cb3af87884949ff3529 # tag=actions-rust-cargo-deny-prune-v1.3.4
+        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-cargo-deny-prune-v1.3.5
         with:
           mode: verify
           base_ref: HEAD
