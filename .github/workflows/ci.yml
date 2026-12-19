@@ -169,7 +169,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: rustfmt
       - run: cargo fmt --all --check
@@ -203,7 +203,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/rust/clippy@ded012bb09f11e42381c9b1b7c3ff0dbc09156bf # tag=actions-rust-clippy-v2.0.1
+      - uses: TimSchoenle/actions/actions/rust/clippy@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-rust-clippy-v2.0.2
         with:
           source_directory: .
           clippy_arguments: ${{ matrix.args }}
@@ -225,7 +225,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/rust/test@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-test-v2.0.11
+      - uses: TimSchoenle/actions/actions/rust/test@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-rust-test-v2.0.12
         with:
           source_directory: .
           test_arguments: --workspace --locked
@@ -274,7 +274,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q p7zip-full
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - run: cargo test --workspace --locked --all-features
 
   # Kept apart from `test` and out of `ci`'s `needs`, so a Codecov outage fails this job alone.
@@ -313,7 +313,7 @@ jobs:
         with:
           egress-policy: audit
       - name: Run Coverage
-        uses: TimSchoenle/actions/actions/rust/coverage-codecov@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-coverage-codecov-v2.1.11
+        uses: TimSchoenle/actions/actions/rust/coverage-codecov@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-rust-coverage-codecov-v2.1.12
         with:
           source_directory: .
           test_arguments: --workspace --all-features
@@ -368,7 +368,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/rust/cargo-check@49acdef9979f343817ec2a85ddd25e5f34befc8b # tag=actions-rust-cargo-check-v2.0.0
+      - uses: TimSchoenle/actions/actions/rust/cargo-check@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-rust-cargo-check-v2.0.1
         with:
           source_directory: .
           check_arguments: --lib ${{ matrix.args }}
@@ -391,7 +391,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - run: cargo doc --workspace --no-deps --all-features
       - run: cargo test --doc --workspace
 
@@ -430,7 +430,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: install sqlx-cli
         run: cargo install sqlx-cli --no-default-features --features rustls,postgres --locked --version "$SQLX_CLI_VERSION"
       # `tabula_store_pg::migrate` creates the `tabula` schema and keeps its history in
@@ -487,7 +487,7 @@ jobs:
           persist-credentials: false
       - id: msrv
         run: echo "version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       # `rust-toolchain.toml` would otherwise win over the toolchain installed above.
@@ -511,7 +511,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Build a throwaway crate depending on this checkout by git URL
         run: |
           set -euo pipefail
@@ -549,7 +549,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: clippy
       - name: Test the settings
@@ -673,7 +673,7 @@ jobs:
           cache-from: type=gha,scope=tabula-server-${{ matrix.arch }}
       # Only the generator compiles here. No cache: this job builds a runtime artefact, and a
       # restored cache is writable by any branch.
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache: false
       - name: Verify the image carries the contract labels
@@ -711,7 +711,7 @@ jobs:
           printf '%s\n' "${output}"
           printf '%s' "${output}" | grep -q '^cannot load the configuration: '
       - name: Check the image
-        uses: TimSchoenle/actions/actions/docker/image-check@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-docker-image-check-v1.1.25
+        uses: TimSchoenle/actions/actions/docker/image-check@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-docker-image-check-v1.1.26
         with:
           image: tabula-server:test
           platform: ${{ matrix.platform }}
@@ -733,7 +733,7 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/docker/image-check-summary@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-docker-image-check-summary-v2.0.15
+      - uses: TimSchoenle/actions/actions/docker/image-check-summary@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-docker-image-check-summary-v2.0.16
 
   # `fuzz/` is a workspace of its own on a nightly toolchain, so none of the jobs above touch it.
   #
@@ -759,11 +759,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: nightly
           components: clippy, rust-src
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-fuzz
       - name: Replay the corpus
@@ -829,7 +829,7 @@ jobs:
       - name: check out the merge's base parent
         working-directory: base
         run: git checkout --detach HEAD^1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           rust-src-dir: head
           cache-workspaces: |
@@ -940,7 +940,7 @@ jobs:
             exit 0
           fi
           buf breaking proto --against ".git#tag=$tag,subdir=proto"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: generated code is up to date
         run: |
           set -euo pipefail
