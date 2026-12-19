@@ -2662,7 +2662,7 @@ dependencies = [
  "sha1",
  "sha2",
  "tabula-core",
- "terrace-describe",
+ "terrace-describe 1.1.1",
  "terrace-scalars",
  "thiserror",
  "time",
@@ -2703,7 +2703,7 @@ dependencies = [
  "secrecy",
  "serde",
  "tabula-core",
- "terrace-describe",
+ "terrace-describe 1.1.1",
  "terrace-scalars",
  "thiserror",
  "time",
@@ -2725,7 +2725,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "terrace-describe",
+ "terrace-describe 1.1.1",
  "terrace-scalars",
  "thiserror",
  "time",
@@ -2756,7 +2756,7 @@ dependencies = [
  "sha2",
  "tabula-archive",
  "tabula-core",
- "terrace-describe",
+ "terrace-describe 1.1.1",
  "terrace-scalars",
  "thiserror",
  "time",
@@ -2843,7 +2843,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "tabula-core",
- "terrace-describe",
+ "terrace-describe 1.1.1",
  "terrace-scalars",
  "thiserror",
  "time",
@@ -2873,7 +2873,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "terrace-describe",
+ "terrace-describe 1.1.0",
  "thiserror",
  "tokio",
 ]
@@ -2885,7 +2885,17 @@ source = "git+https://github.com/TimSchoenle/terrace-config?tag=terrace-describe
 dependencies = [
  "serde",
  "serde_json",
- "terrace-describe-macros",
+ "terrace-describe-macros 1.1.0",
+]
+
+[[package]]
+name = "terrace-describe"
+version = "1.1.1"
+source = "git+https://github.com/TimSchoenle/terrace-config?tag=terrace-describe-v1.1.1#dc7f121256d04509b176b2b2a761b1aa2463a962"
+dependencies = [
+ "serde",
+ "serde_json",
+ "terrace-describe-macros 1.1.1",
 ]
 
 [[package]]
@@ -2899,12 +2909,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrace-describe-macros"
+version = "1.1.1"
+source = "git+https://github.com/TimSchoenle/terrace-config?tag=terrace-describe-v1.1.1#dc7f121256d04509b176b2b2a761b1aa2463a962"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "terrace-scalars"
-version = "0.1.0"
-source = "git+https://github.com/TimSchoenle/terrace-config?tag=terrace-scalars-v0.1.0#0a71ddacf1558c0960abe4dd286f98e18a3408aa"
+version = "0.1.1"
+source = "git+https://github.com/TimSchoenle/terrace-config?tag=terrace-scalars-v0.1.1#1f382c423df855d860539838fcd1298e75ff34d4"
 dependencies = [
  "serde",
- "terrace-describe",
+ "terrace-describe 1.1.0",
 ]
 
 [[package]]
