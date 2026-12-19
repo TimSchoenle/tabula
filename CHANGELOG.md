@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.1](https://github.com/TimSchoenle/tabula/compare/v1.2.0...v1.2.1) (2026-12-19)
+
+
+### Dependencies
+
+* **deps:** update rust crate serde to v1.0.230 ([#85](https://github.com/TimSchoenle/tabula/issues/85)) ([437da01](https://github.com/TimSchoenle/tabula/commit/437da01339696d23e1d329cb87fd88db70a62ccb))
+* **deps:** update rust crate tokio to v1.54.2 ([#94](https://github.com/TimSchoenle/tabula/issues/94)) ([2ebaf3a](https://github.com/TimSchoenle/tabula/commit/2ebaf3a2585392a45cf9c8098a78819a2b20826e))
+* **deps:** update rust crate tonic to v0.14.10 ([#90](https://github.com/TimSchoenle/tabula/issues/90)) ([a8ba588](https://github.com/TimSchoenle/tabula/commit/a8ba5889395519f27f9f8b86c9f5ff8682becb22))
+* **deps:** update rust crate tonic to v0.14.10 ([#91](https://github.com/TimSchoenle/tabula/issues/91)) ([5f2034c](https://github.com/TimSchoenle/tabula/commit/5f2034cc70ccc0c744020bbf7648d500a386b5cf))
+* **deps:** update rust crate tonic to v0.14.11 ([#105](https://github.com/TimSchoenle/tabula/issues/105)) ([76828b6](https://github.com/TimSchoenle/tabula/commit/76828b64f6baf6b1977593b22537f10f8c68e0fa))
+* **deps:** update testcontainers (minor) ([#41](https://github.com/TimSchoenle/tabula/issues/41)) ([64b1bbb](https://github.com/TimSchoenle/tabula/commit/64b1bbb54774475fa17df9cd6e5f209bf1a9a210))
+
 ## [1.2.0](https://github.com/TimSchoenle/tabula/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 
