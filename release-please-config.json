@@ -7,7 +7,7 @@
       "release-type": "simple",
       "package-name": "tabula",
       "changelog-path": "CHANGELOG.md",
-      "draft": false,
+      "draft": true,
       "prerelease": false,
       "bump-minor-pre-major": true,
       "extra-files": [
