@@ -36,7 +36,7 @@ jobs:
         language: [actions, rust]
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -46,6 +46,6 @@ jobs:
           persist-credentials: false
 
       - name: Run CodeQL
-        uses: TimSchoenle/actions/actions/security/codeql@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-security-codeql-v1.1.17
+        uses: TimSchoenle/actions/actions/security/codeql@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-security-codeql-v1.1.18
         with:
           language: ${{ matrix.language }}
