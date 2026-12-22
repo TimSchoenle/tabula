@@ -40,9 +40,11 @@ deny = [
 # `crypto-common` line with `crc-fast` under object_store's S3 client; `getrandom`, `hashbrown`,
 # `syn` and `windows-sys` are the usual splits. `foldhash` and `prettyplease` split under the
 # protobuf code generator, which only the `xtask` runs. `untrusted` 0.7 comes with aws-lc-rs's
-# ring-compatible signature API, which jsonwebtoken uses, next to ring's 0.9.
+# ring-compatible signature API, which jsonwebtoken uses, next to ring's 0.9. `block-buffer` 0.10
+# comes with that `digest` 0.10 line, through `sha2` 0.10 in testcontainers' `bollard-llb`.
 skip = [
     { crate = "base64" },
+    { crate = "block-buffer" },
     { crate = "crypto-common" },
     { crate = "digest" },
     { crate = "foldhash" },
