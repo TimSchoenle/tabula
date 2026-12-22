@@ -50,7 +50,12 @@ skip = [
     { crate = "foldhash" },
     { crate = "getrandom" },
     { crate = "hashbrown" },
+    # object_store 0.14.3 moved to parking_lot 0.13; sqlx and governor are still on 0.12.
+    { crate = "lock_api" },
+    { crate = "parking_lot" },
+    { crate = "parking_lot_core" },
     { crate = "prettyplease" },
+    { crate = "redox_syscall" },
     { crate = "syn" },
     { crate = "untrusted" },
     { crate = "windows-sys" },
