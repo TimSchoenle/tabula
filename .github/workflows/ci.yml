@@ -245,7 +245,7 @@ jobs:
       postgres:
         # Digest-pinned like the sqlx job's. Large shared memory: Postgres keeps the statistics of
         # every database there, and the suites create one per test.
-        image: postgres:18@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
+        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -292,7 +292,7 @@ jobs:
       postgres:
         # Digest-pinned like the sqlx job's. Large shared memory: Postgres keeps the statistics of
         # every database there, and the suites create one per test.
-        image: postgres:18@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
+        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -408,7 +408,7 @@ jobs:
     services:
       postgres:
         # Digest-pinned: the cache is only verified against a known database. Renovate moves it.
-        image: postgres:18@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
+        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -763,7 +763,7 @@ jobs:
         with:
           toolchain: nightly
           components: clippy, rust-src
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-fuzz
       - name: Replay the corpus
