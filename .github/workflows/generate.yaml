@@ -48,12 +48,12 @@ jobs:
 
       - name: Collect the README payload
         id: variables
-        uses: TimSchoenle/actions/actions/common/readme-variables@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-readme-variables-v2.1.14
+        uses: TimSchoenle/actions/actions/common/readme-variables@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-readme-variables-v2.1.15
         with:
           branch: ${{ github.event.repository.default_branch }}
 
       - name: Render README.md
-        uses: TimSchoenle/actions/actions/common/render-template@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-render-template-v3.0.14
+        uses: TimSchoenle/actions/actions/common/render-template@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-render-template-v3.0.15
         with:
           template: .github/templates/README.md.hbs
           output: README.md
@@ -61,7 +61,7 @@ jobs:
 
       - name: Create Patch
         id: patch
-        uses: TimSchoenle/actions/actions/common/create-patch@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-create-patch-v2.1.6
+        uses: TimSchoenle/actions/actions/common/create-patch@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-create-patch-v2.1.7
         with:
           artifact_name: docs-readme
           paths: 'README.md'
@@ -116,7 +116,7 @@ jobs:
 
       - name: Create Patch
         id: patch
-        uses: TimSchoenle/actions/actions/common/create-patch@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-create-patch-v2.1.6
+        uses: TimSchoenle/actions/actions/common/create-patch@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-create-patch-v2.1.7
         with:
           artifact_name: update-files-lockfiles
           paths: 'Cargo.lock apps/server/Cargo.lock examples/terrace/Cargo.lock bench/Cargo.lock'
@@ -166,7 +166,7 @@ jobs:
 
       - name: Create Patch
         id: patch
-        uses: TimSchoenle/actions/actions/common/create-patch@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-create-patch-v2.1.6
+        uses: TimSchoenle/actions/actions/common/create-patch@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-create-patch-v2.1.7
         with:
           artifact_name: config-docs
           paths: 'apps/server/docs/config.md apps/server/docs/config.json apps/server/docs/config.contract.json apps/server/config.example.toml'
@@ -201,18 +201,18 @@ jobs:
       # The release cargo-deny-action runs in ci.yml: another release can disagree about which skip
       # entries are unnecessary.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny@0.22.3
 
       - name: Prune resolved cargo-deny skip entries
-        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-rust-cargo-deny-prune-v1.3.5
+        uses: TimSchoenle/actions/actions/rust/cargo-deny-prune@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-rust-cargo-deny-prune-v1.3.6
         with:
           source_directory: .
 
       - name: Create Patch
         id: patch
-        uses: TimSchoenle/actions/actions/common/create-patch@375e94a1206892a72abb6caa2c7cc6109cc2be28 # tag=actions-common-create-patch-v2.1.6
+        uses: TimSchoenle/actions/actions/common/create-patch@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-create-patch-v2.1.7
         with:
           artifact_name: cargo-deny-skips
           paths: 'deny.toml'
@@ -239,6 +239,6 @@ jobs:
             *.blob.core.windows.net:443
 
       - name: Generated Files Verdict
-        uses: TimSchoenle/actions/actions/common/generated-files-verdict@dae42664f547544b445d1a5cefea468bff76a7b2 # tag=actions-common-generated-files-verdict-v1.2.14
+        uses: TimSchoenle/actions/actions/common/generated-files-verdict@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-generated-files-verdict-v1.2.15
         with:
           needs: ${{ toJSON(needs) }}
