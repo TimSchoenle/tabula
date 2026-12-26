@@ -245,7 +245,7 @@ jobs:
       postgres:
         # Digest-pinned like the sqlx job's. Large shared memory: Postgres keeps the statistics of
         # every database there, and the suites create one per test.
-        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        image: postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -292,7 +292,7 @@ jobs:
       postgres:
         # Digest-pinned like the sqlx job's. Large shared memory: Postgres keeps the statistics of
         # every database there, and the suites create one per test.
-        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        image: postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -408,7 +408,7 @@ jobs:
     services:
       postgres:
         # Digest-pinned: the cache is only verified against a known database. Renovate moves it.
-        image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        image: postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
