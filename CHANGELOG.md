@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.2.2](https://github.com/TimSchoenle/tabula/compare/v1.2.1...v1.2.2) (2026-12-26)
+
+
+### Dependencies
+
+* **deps:** update alpine:3.25 docker digest to deacde4 ([#107](https://github.com/TimSchoenle/tabula/issues/107)) ([18cb228](https://github.com/TimSchoenle/tabula/commit/18cb228a340684d7b58d3de36c6d6e7c096736a2))
+* **deps:** update rust crate httpdate to v1.0.4 ([#102](https://github.com/TimSchoenle/tabula/issues/102)) ([f9a425a](https://github.com/TimSchoenle/tabula/commit/f9a425a240a99f84b9ffc50cf17266f8bef8929d))
+* **deps:** update rust crate object_store to v0.14.3 ([#100](https://github.com/TimSchoenle/tabula/issues/100)) ([bb75ed4](https://github.com/TimSchoenle/tabula/commit/bb75ed46f4666867dd0fbaa67ded24adcb6504ce))
+* **deps:** update rust crate rand to v0.10.5 ([#88](https://github.com/TimSchoenle/tabula/issues/88)) ([a76f0dc](https://github.com/TimSchoenle/tabula/commit/a76f0dcab6ac4f955a3a99c36edb482914afad6a))
+* **deps:** update rust crate thiserror to v2.0.22 ([#122](https://github.com/TimSchoenle/tabula/issues/122)) ([7d7d9e4](https://github.com/TimSchoenle/tabula/commit/7d7d9e4d3e9e2d27559f2f02c294a7ace1536620))
+* **deps:** update rust crate tonic to v0.14.11 ([#106](https://github.com/TimSchoenle/tabula/issues/106)) ([dcfc5ca](https://github.com/TimSchoenle/tabula/commit/dcfc5ca64a0b437a0392ab54536fd32404e7889e))
+* **deps:** update rust crate tonic-prost to v0.14.10 ([#93](https://github.com/TimSchoenle/tabula/issues/93)) ([f95e456](https://github.com/TimSchoenle/tabula/commit/f95e456737822685472616000362ce5597736716))
+* **deps:** update rust crate tonic-prost-build to v0.14.11 ([#92](https://github.com/TimSchoenle/tabula/issues/92)) ([f2eff08](https://github.com/TimSchoenle/tabula/commit/f2eff08bf093499d2f8d549592d87033cb4f96d2))
+* **deps:** update rust crate uuid to v1.30.0 ([#121](https://github.com/TimSchoenle/tabula/issues/121)) ([958f9e9](https://github.com/TimSchoenle/tabula/commit/958f9e9bacd68a36011ecdd786b4ae2ccaa81d75))
+* **deps:** update rust crate zip to v9.10.0 ([#109](https://github.com/TimSchoenle/tabula/issues/109)) ([dd7d4ad](https://github.com/TimSchoenle/tabula/commit/dd7d4ad4e50b77ec26f4618d413659d297fe33da))
+* **deps:** update rust crate zip to v9.10.1 ([#120](https://github.com/TimSchoenle/tabula/issues/120)) ([852f996](https://github.com/TimSchoenle/tabula/commit/852f99607b01e3d2b8d4b49f8ed7152ae4a9a5e1))
+* **deps:** update tokio-tracing monorepo (patch) ([#104](https://github.com/TimSchoenle/tabula/issues/104)) ([2205081](https://github.com/TimSchoenle/tabula/commit/220508161af63f8753ecf3dbf149fc8477760eb9))
+
 ## [1.2.1](https://github.com/TimSchoenle/tabula/compare/v1.2.0...v1.2.1) (2026-12-19)
 
 
