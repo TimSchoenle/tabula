@@ -43,8 +43,8 @@ tabula-runtime = { path = "../../crates/runtime", features = ["describe"] }
 tabula-server = { path = "../../crates/server" }
 tabula-store-pg = { path = "../../crates/store-pg", features = ["describe"] }
 # Must pin the release examples/terrace pins, for the same `terrace-describe` tag.
-terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.1", default-features = false, features = ["loader", "schema-cli"] }
-terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-scalars-v0.1.0" }
+terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.2", default-features = false, features = ["loader", "schema-cli"] }
+terrace-scalars = { git = "https://github.com/TimSchoenle/terrace-config", tag = "terrace-scalars-v0.1.1" }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
@@ -56,7 +56,7 @@ uuid = "1"
 
 [dev-dependencies]
 tempfile = "=3.27.0"
-terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.1", default-features = false, features = ["loader", "schema-cli", "testing"] }
+terrace-config = { git = "https://github.com/TimSchoenle/terrace-config", tag = "v0.20.2", default-features = false, features = ["loader", "schema-cli", "testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
