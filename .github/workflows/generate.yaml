@@ -239,6 +239,6 @@ jobs:
             *.blob.core.windows.net:443
 
       - name: Generated Files Verdict
-        uses: TimSchoenle/actions/actions/common/generated-files-verdict@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-common-generated-files-verdict-v1.2.15
+        uses: TimSchoenle/actions/actions/common/generated-files-verdict@a912c7f4ca575ec774c791fb5f9dbb695f82c9e5 # tag=actions-common-generated-files-verdict-v1.2.16
         with:
           needs: ${{ toJSON(needs) }}
