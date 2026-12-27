@@ -225,7 +225,7 @@ jobs:
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/rust/test@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-rust-test-v2.0.14
+      - uses: TimSchoenle/actions/actions/rust/test@a912c7f4ca575ec774c791fb5f9dbb695f82c9e5 # tag=actions-rust-test-v2.0.15
         with:
           source_directory: .
           test_arguments: --workspace --locked
@@ -313,7 +313,7 @@ jobs:
         with:
           egress-policy: audit
       - name: Run Coverage
-        uses: TimSchoenle/actions/actions/rust/coverage-codecov@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-rust-coverage-codecov-v2.1.14
+        uses: TimSchoenle/actions/actions/rust/coverage-codecov@a912c7f4ca575ec774c791fb5f9dbb695f82c9e5 # tag=actions-rust-coverage-codecov-v2.1.15
         with:
           source_directory: .
           test_arguments: --workspace --all-features
@@ -711,7 +711,7 @@ jobs:
           printf '%s\n' "${output}"
           printf '%s' "${output}" | grep -q '^cannot load the configuration: '
       - name: Check the image
-        uses: TimSchoenle/actions/actions/docker/image-check@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-docker-image-check-v1.1.27
+        uses: TimSchoenle/actions/actions/docker/image-check@a912c7f4ca575ec774c791fb5f9dbb695f82c9e5 # tag=actions-docker-image-check-v1.1.28
         with:
           image: tabula-server:test
           platform: ${{ matrix.platform }}
@@ -733,7 +733,7 @@ jobs:
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
-      - uses: TimSchoenle/actions/actions/docker/image-check-summary@6d3a21ef7d78ff5186a0e6adff94d5f73b5802b6 # tag=actions-docker-image-check-summary-v2.0.17
+      - uses: TimSchoenle/actions/actions/docker/image-check-summary@a912c7f4ca575ec774c791fb5f9dbb695f82c9e5 # tag=actions-docker-image-check-summary-v2.0.18
 
   # `fuzz/` is a workspace of its own on a nightly toolchain, so none of the jobs above touch it.
   #
