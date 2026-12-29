@@ -75,6 +75,7 @@ jobs:
           client-id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
           permission-contents: write # the draft GitHub release
+          permission-issues: write # the labels and comment on the release pull request
           permission-pull-requests: write # open and maintain the release pull request
 
       # `draft: true` in `release-please-config.json` is load-bearing and belongs to
@@ -412,6 +413,7 @@ jobs:
           client-id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
           permission-contents: write # the release branch and its commit
+          permission-issues: write # the labels and comment on the release pull request
           permission-pull-requests: write # open and maintain the release pull request
 
       # Only once the version the manifest records has a published release. A release run whose
