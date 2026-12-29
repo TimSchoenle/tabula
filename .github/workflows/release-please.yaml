@@ -134,6 +134,14 @@ jobs:
           ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
 
+      # Local to this checkout, never pushed. The metadata step below reads the ref from git, and the
+      # release's tag does not exist until `publish-release` publishes the draft: a checkout by sha
+      # has no ref at all, and the action fails with "Cannot infer ref from detached HEAD".
+      - name: Tag the checked-out commit
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: git tag "$TAG"
+
       # Downloaded fresh rather than restored from the Actions cache, where a poisoned entry
       # would end up in the published image.
       - name: Set up Docker Buildx
