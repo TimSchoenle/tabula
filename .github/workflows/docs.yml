@@ -4,9 +4,9 @@ name: docs
 # job in generate.yaml renders it and generate-commit.yaml commits the result, so nothing the README
 # quotes about itself is edited by hand.
 #
-# This workflow is the other direction. On every event it renders in `check` mode, writing nothing
-# and failing if the committed README is stale. Without it, editing a README directly would appear to
-# work right up until the next pull request silently reverted it.
+# This workflow is the other direction. On every event but a release-please pull request it renders
+# in `check` mode, writing nothing and failing if the committed README is stale. Without it, editing a
+# README directly would appear to work right up until the next pull request silently reverted it.
 
 on:
   pull_request:
@@ -22,8 +22,13 @@ permissions: {}
 jobs:
   check:
     name: readme
-    # Runs on every event. On a same-repository pull request whose README is stale it fails on
-    # that commit; generate-commit.yaml then pushes the rendered file with the App token, which
+    # Skipped on the release App's release-please pull requests: `Generated Files` checks the README.
+    if: >-
+      !(startsWith(github.head_ref, 'release-please--')
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.id == 248313786)
+    # Runs on every other event. On a same-repository pull request whose README is stale it fails
+    # on that commit; generate-commit.yaml then pushes the rendered file with the App token, which
     # starts a new run where it passes.
     runs-on: ubuntu-latest
     timeout-minutes: 10

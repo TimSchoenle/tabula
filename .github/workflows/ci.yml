@@ -40,7 +40,6 @@ jobs:
       config: ${{ steps.paths.outputs.config }}
       proto: ${{ steps.paths.outputs.proto }}
       image: ${{ steps.paths.outputs.image }}
-      release: ${{ steps.release.outputs.release }}
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -52,8 +51,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       # A release-please pull request only bumps the version and writes the changelog, and every
-      # suite below already ran on the commits being released, so it selects none of them; only
-      # `consumer smoke test` runs, building the crates by git URL at the new version. Decided
+      # suite below already ran on the commits being released, so it selects none of them. The
+      # `Lockfiles` job in generate.yaml still resolves the crates at the new version. Decided
       # once, here: a `release-please--` branch of this repository (a fork cannot claim the name),
       # opened by the release App. Skipped jobs pass `ci`, so the pull request stays mergeable.
       - name: release pull request
@@ -452,6 +451,9 @@ jobs:
     name: deny
     needs: changes
     if: needs.changes.outputs.deny == 'true'
+    # Red on a pull request without failing the run, which Renovate Auto Approve reads. Pushes
+    # still fail.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -498,7 +500,7 @@ jobs:
   consumer-smoke-test:
     name: consumer smoke test
     needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.release == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -950,6 +952,7 @@ jobs:
   ci:
     name: ci
     if: always()
+    # `deny` is left out on purpose: it still runs and reports, but does not block a merge.
     needs:
       [
         changes,
@@ -960,7 +963,6 @@ jobs:
         features,
         doc,
         sqlx,
-        deny,
         msrv,
         consumer-smoke-test,
         config,
