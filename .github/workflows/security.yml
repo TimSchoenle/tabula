@@ -13,8 +13,7 @@ name: security
 # .github/jactionlint.yaml holds the turned-off rules and accepted findings, and the SARIF goes to
 # code scanning under the category jactionlint.
 #
-# Dependency advisories are not here. `cargo deny check` in ci.yml already reports them, without
-# blocking a merge, against
+# Dependency advisories are not here. `cargo deny check` in ci.yml already covers them against
 # the committed `Cargo.lock`, on every push and pull request. Two gates reading two configurations for
 # one advisory database is how they end up disagreeing.
 
