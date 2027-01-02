@@ -33,7 +33,7 @@ time = "0.3"
 
 [dev-dependencies]
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
-gungraun = "=0.20.1"
+gungraun = "=0.20.2"
 
 [[bench]]
 name = "wall"
