@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-archive"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "aead-stream",
  "aes",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-axum"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-blob"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-core"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-proto"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "prost",
  "prost-types",
@@ -2748,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-runtime"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-server"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "tabula-store-pg"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "async-trait",
  "serde",

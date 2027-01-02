@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.3](https://github.com/TimSchoenle/tabula/compare/v1.2.2...v1.2.3) (2027-01-02)
+
+
+### Dependencies
+
+* **deps:** lock file maintenance ([#126](https://github.com/TimSchoenle/tabula/issues/126)) ([1b779c0](https://github.com/TimSchoenle/tabula/commit/1b779c0837b2e34d42ca32e968d3b07d10cad571))
+* **deps:** update rust crate async-trait to v0.1.95 ([#131](https://github.com/TimSchoenle/tabula/issues/131)) ([b6e1483](https://github.com/TimSchoenle/tabula/commit/b6e148319fd818b2ad7ecb06679fa53ccd961431))
+* **deps:** update rust crate flate2 to v1.2.0 ([#134](https://github.com/TimSchoenle/tabula/issues/134)) ([12e9c24](https://github.com/TimSchoenle/tabula/commit/12e9c24e3d4b188ae949fc2e5b4a5d7e4da9a0f7))
+* **deps:** update rust crate reqwest to v0.13.6 ([#139](https://github.com/TimSchoenle/tabula/issues/139)) ([e591188](https://github.com/TimSchoenle/tabula/commit/e5911886f96628620ca18c7b4cbd2057a4318acd))
+* **deps:** update rust crate thiserror to v2.0.26 ([#135](https://github.com/TimSchoenle/tabula/issues/135)) ([c727024](https://github.com/TimSchoenle/tabula/commit/c727024c105fe7ce707332ff580b18b00ef98e45))
+* **deps:** update rust crate thiserror to v2.0.27 ([#137](https://github.com/TimSchoenle/tabula/issues/137)) ([07ec750](https://github.com/TimSchoenle/tabula/commit/07ec7503c352718c9c6242785e899c376b99955b))
+* **deps:** update rust crate tokio to v1.55.0 ([#114](https://github.com/TimSchoenle/tabula/issues/114)) ([c2d92ff](https://github.com/TimSchoenle/tabula/commit/c2d92ffc8064b95b5931884578450baaf2855824))
+
 ## [1.2.2](https://github.com/TimSchoenle/tabula/compare/v1.2.1...v1.2.2) (2026-12-27)
 
 
